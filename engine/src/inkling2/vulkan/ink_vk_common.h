@@ -525,12 +525,22 @@ struct InkVulkanModel {
             // +128MiB slack: sec1 wrap req needs page-rounded map_len +
             // alignment over sec1_bytes; avail==sec1_bytes fails cap0 and
             // the 512MiB retry grid then crosses the embed tensor.
-            uint64_t reserve = sec1_bytes + (1664ull << 20);
+            // Was 1664MiB (Stage-B embed-crossing era, before the reserve_vram
+            // preset below accounted pool->sec1->runner shares). Measured
+            // @512/128 on RTX 5050: 1664->744 experts 9.1tps, 1024->905 9.8,
+            // 512->1025(capped <4GiB) 10.5-11.1. Env INK_VK_POOL_RESERVE_MB overrides.
+            uint64_t reserve = sec1_bytes + (512ull << 20);
             if (const char* ev = std::getenv("INK_VK_POOL_RESERVE_MB"))
                 reserve = sec1_bytes + (std::strtoull(ev, nullptr, 10) << 20);
             uint64_t budget = 0;
             if (!disabled && free0 > reserve) budget = free0 - reserve;
             if (budget > (cap_mb << 20)) budget = cap_mb << 20;
+            // ED_BODY reads body_off as u32 (ink_moe_common.glsl LDU32): pool
+            // slots must stay < 4GiB or stored offsets wrap and resident
+            // experts silently read wrong bytes (measured: 4112MiB pool flips
+            // tokens, 3599MiB correct). Cap claim below 4GiB with margin.
+            const uint64_t pool_u32_cap = 0x100000000ull - (16ull << 20);
+            if (budget > pool_u32_cap) budget = pool_u32_cap;
             if (budget >= (64ull << 20)) {
                 std::vector<uint32_t> order;
                 if (vram_load_order.size() == experts.size() && !vram_load_order.empty())
