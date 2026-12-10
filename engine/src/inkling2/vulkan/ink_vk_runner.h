@@ -172,6 +172,7 @@ struct InkVulkanRunner {
     // prefill, M1 Max), RADV GFX1201 (+14% prefill, RX 9070) and NVIDIA (+11% prefill, RTX 5060 Ti); elsewhere these
     // alias the 4-token pipelines.
     vk::Pipeline p_moe_gu_pf, p_moe_dn_pf;
+    vk::Pipeline p_moe_gu_sh;  // shared-dequant prefill gu (ink_moe_gu_sh): dequant once per expert-row tile, stream all tokens
     vk::Pipeline p_moe_gu_gemm, p_moe_dn_gemm;
     vk::Pipeline p_moe_gu_skgemm, p_moe_dn_skgemm;
     bool all_sf4_ = false, all_sk_ = false;
@@ -484,6 +485,7 @@ struct InkVulkanRunner {
         p_moe_dn        = cx->pipeline(lib_moe, "ink_moe_dn");
         const bool moe_pf8 = is_apple10 || is_nvidia || cx->device_name().find("GFX1201") != std::string::npos;
         p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
+        p_moe_gu_sh     = std::getenv("INK_VK_MOE_SH") ? cx->pipeline(lib_moe, "ink_moe_gu_sh") : p_moe_gu_pf;  // opt-in: v1 slower than situ on RTX 5050 (occupancy), see GAP
         p_moe_gu_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_gu_gemm");
         p_moe_dn_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_dn_gemm");
         p_moe_gu_skgemm = cx->pipeline(lib_moe_pf, "ink_moe_gu_skgemm");
@@ -2963,7 +2965,8 @@ struct InkVulkanRunner {
                     } else {
                         vk::Dispatch d;
                         // vk V1: generic situ kernel covers every codec.
-                        { d.p = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
+                        { const bool use_sh = M >= kMoePfMinM && std::getenv("INK_VK_MOE_SH");
+                          d.p = M == 1 ? &p_moe_gu_m1 : use_sh ? &p_moe_gu_sh : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
                         if (M >= kMoePfMinM && ((all_sk_ && !std::getenv("INK_VK_NO_MOE_GEMM") && !std::getenv("INK_VK_MOE_GEMM_NODN")) || (all_sf4_ && (std::getenv("INK_VK_MOE_GEMM_GU") || std::getenv("INK_VK_MOE_GEMM"))))) { // SK default-on (fixed barrier race 2026-12-10); SF4 stays opt-in
                             d.p = all_sk_ ? &p_moe_gu_skgemm : &p_moe_gu_gemm; d.indirect = nullptr;
@@ -2974,7 +2977,7 @@ struct InkVulkanRunner {
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h)};
                         // situ kernels read IQ tables from SSBO binding 9 (gemm overrides have no such binding)
-                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf)
+                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf || d.p == &p_moe_gu_sh)
                             d.args.push_back(vk::Arg::BAt(b_gridtab, 9));
                         ds.push_back(std::move(d));
                     }
