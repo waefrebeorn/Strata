@@ -1426,11 +1426,10 @@ struct InkVulkanRunner {
                 d.grid[0] = (uint32_t)((N + 15) / 16);
                 d.grid[1] = (uint32_t)((M + 31) / 32);
                 d.tg[0] = 256;
-                if (cx->has_cooperative_matrix() && std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1' &&
-                    std::getenv("INK_VK_LIN_BF16_CM")) {  // v1 slower than bf16_mm (scalar B staging); see GAP
-                    d.p = &p_lin_bf16_cm;  // coopmat GEMM: 128 rows x 16 toks per workgroup
-                    d.grid[0] = (uint32_t)((N + 127) / 128);
-                    d.grid[1] = (uint32_t)((M + 15) / 16);
+                if (cx->has_cooperative_matrix() && std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1') {
+                    d.p = &p_lin_bf16_cm;  // coopmat GEMM v2: 64 rows x 32 toks per workgroup
+                    d.grid[0] = (uint32_t)((N + 63) / 64);
+                    d.grid[1] = (uint32_t)((M + 31) / 32);
                 }
             } else {
                 // vk V1: generic mv kernel covers any M (mm path unported).
