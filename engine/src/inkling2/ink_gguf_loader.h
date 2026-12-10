@@ -744,7 +744,7 @@ struct GgufAdapter {
         // Helper: load a ShortConv weight [C, 4] (lag 3..0) into raw unfolded canonical convention
         auto load_raw_conv = [&](const std::string& gname, int C, bool dynamic, std::vector<float>& out) -> bool {
             if (!read_tensor_f32(*model, gname, out, err)) return false;
-            if (!is_rewrite_layout) {
+            if (!is_rewrite_layout && !std::getenv("STRATA_SCONV_NO_UNFOLD")) {
                 // PR #32187 folded residual + output scale into the weight; unfold to match canonical .strata/HF!
                 const float inv_sc = std::sqrt(static_cast<float>((dynamic ? 2 : 1) * c.sconv_k + 1));
                 for (int ch = 0; ch < C; ++ch) {
@@ -846,7 +846,7 @@ struct GgufAdapter {
                     std::vector<float> kd, vd;
                     if (!read_tensor_f32(*model, nm(b, "shortconv_k_dyn.weight"), kd, err)) return false;
                     if (!read_tensor_f32(*model, nm(b, "shortconv_v_dyn.weight"), vd, err)) return false;
-                    if (!is_rewrite_layout) {
+                    if (!is_rewrite_layout && !std::getenv("STRATA_SCONV_NO_UNFOLD")) {
                         // PR #32187 pre-multiplied dyn_proj by 1/sqrt(9) = 1/3; canonical unfolds by * 3.0!
                         for (float& x : kd) x *= 3.0f;
                         for (float& x : vd) x *= 3.0f;
