@@ -25,27 +25,42 @@ void main() {
     const uint m = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
     const int S = pc.n_blocks + 1;
+    // Single-pass scores (slice3m, mirrors attn_res_mix): ss/inv + all query
+    // dots in one streaming pass per state; identical accumulation order.
+    const float inv_sqrt_d = 1.0 / 48.0;
+    const int nq = pc.n_queries;
     for (int s = 0; s < S; ++s) {
         float ss = 0.0;
+        float dt0 = 0.0, dt1 = 0.0, dt2 = 0.0, dt3 = 0.0;
         for (uint d = tid; d < INK_D; d += 256) {
             const float v = state_at(s, m, d);
             ss += v * v;
+            dt0 += v * qv[d];
+            if (nq > 1) dt1 += v * qv[INK_D + d];
+            if (nq > 2) dt2 += v * qv[2 * INK_D + d];
+            if (nq > 3) dt3 += v * qv[3 * INK_D + d];
         }
         const float tot = ops_tg_sum(ss, tid, 256u);
-        if (tid == 0) inv_s[s] = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
+        const float inv = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
+        if (tid == 0) inv_s[s] = inv;
+        const float sc0 = ops_tg_sum(dt0, tid, 256u) * inv * inv_sqrt_d;
+        if (tid == 0) probs[0][s] = sc0;
+        if (nq > 1) {
+            const float sc1 = ops_tg_sum(dt1, tid, 256u) * inv * inv_sqrt_d;
+            if (tid == 0) probs[1][s] = sc1;
+        }
+        if (nq > 2) {
+            const float sc2 = ops_tg_sum(dt2, tid, 256u) * inv * inv_sqrt_d;
+            if (tid == 0) probs[2][s] = sc2;
+        }
+        if (nq > 3) {
+            const float sc3 = ops_tg_sum(dt3, tid, 256u) * inv * inv_sqrt_d;
+            if (tid == 0) probs[3][s] = sc3;
+        }
     }
     barrier();
-    const float inv_sqrt_d = 1.0 / 48.0;
-    for (int qq = 0; qq < pc.n_queries; ++qq) {
-        const uint qb = uint(qq) * INK_D;
-        for (int s = 0; s < S; ++s) {
-            float dt = 0.0;
-            for (uint d = tid; d < INK_D; d += 256) dt += state_at(s, m, d) * qv[qb + d];
-            const float score = ops_tg_sum(dt, tid, 256u) * inv_s[s] * inv_sqrt_d;
-            if (tid == 0) probs[qq][s] = score;
-        }
-        barrier();
-        if (tid == 0) {
+    if (tid == 0) {
+        for (int qq = 0; qq < nq; ++qq) {
             float mx = -1e30;
             for (int s = 0; s < S; ++s) mx = max(mx, probs[qq][s]);
             float sum = 0.0;
@@ -53,7 +68,9 @@ void main() {
             const float isum = 1.0 / sum;
             for (int s = 0; s < S; ++s) probs[qq][s] *= isum * inv_s[s];
         }
-        barrier();
+    }
+    barrier();
+    for (int qq = 0; qq < nq; ++qq) {
         const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
         float accs[9];  // register cache: norm pass reads registers, not outb (slice3k)
         float ss = 0.0;
