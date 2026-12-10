@@ -402,6 +402,8 @@ struct InkVulkanRunner {
         int cand_k = 0;
         bool operator==(const OutShape&) const = default;
     };
+    OutShape doorbell_shape_{};  // doorbell tape recorded ONCE: key by output shape (argmax/logits/cand tail varies per caller)
+
     // Tape recorded for the predicted next decode step (see overlap_ok).
     vk::Context::Recorded pending_;
     InkBatchStep pending_step_;
@@ -1770,9 +1772,9 @@ struct InkVulkanRunner {
     // the first token's ds, record ONE tape, replay it every token (epoch
     // word bumped host-side per token). The worker thread does all staging
     // concurrently; the host never enters the per-visit loop.
-    double exec_doorbell(const std::vector<vk::Dispatch>& ds, const std::vector<size_t>& visit_marks) {
+    double exec_doorbell(const std::vector<vk::Dispatch>& ds, const std::vector<size_t>& visit_marks, const OutShape& shape) {
         const InkCfg& c = mod->man.c;
-        if (!doorbell_built_) {
+        if (!doorbell_built_ || !(shape == doorbell_shape_)) {
             auto sub = [&](const vk::Dispatch& tmpl, vk::Buffer& bu, vk::Buffer& bo, vk::Buffer& bc,
                            vk::Buffer& bm) {
                 vk::Dispatch d = tmpl;
@@ -1847,8 +1849,9 @@ struct InkVulkanRunner {
                 doorbell_on_ = false;
                 return exec_dispatches(ds);
             }
-            doorbell_tape_ = cx->record_graph(nd);
+            doorbell_tape_ = cx->record_graph(nd);  // old tape's CB/qpool leak on shape switch (rare; correctness first)
             doorbell_built_ = true;
+            doorbell_shape_ = shape;
             doorbell_ready_ = true;
         }
         // Never lap the worker: its sweep for the previous epoch must be
@@ -3523,7 +3526,7 @@ struct InkVulkanRunner {
             return true;
         }
         if (doorbell_on_ && M == 1) {
-            last_gpu_ms = exec_doorbell(ds, visit_marks) * 1e3;
+            last_gpu_ms = exec_doorbell(ds, visit_marks, shape) * 1e3;
         } else if (copylane_on_ && M == 1) {
             last_gpu_ms = exec_copylane(ds, visit_marks) * 1e3;
         } else if (overlap) {
