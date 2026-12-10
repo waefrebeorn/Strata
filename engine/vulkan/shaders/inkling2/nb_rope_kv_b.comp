@@ -1,0 +1,54 @@
+// nb_rope_kv_b.comp — Nanbeige prefill: NORM rope on batched Q/K, store all
+// K/V rows. Grid (n_head, P): WG.y = token position (pos0 offset via PC.pos0).
+// Bindings: 0 Q (rw, token-major [P][n_head*hd]), 1 K (rw [P][n_kv*hd]),
+// 2 V (ro), 3 Kcache (rw), 4 Vcache (rw) — cache pre-offset by Arg per layer.
+// PC: pos0, n_head, n_kv, hd, rope_dim, base, pad0, pad1
+layout(local_size_x = 64) in;
+layout(set=0, binding=0) buffer QB { float q[]; };
+layout(set=0, binding=1) buffer KB { float k[]; };
+layout(set=0, binding=2) readonly buffer VB { float v[]; };
+layout(set=0, binding=3) buffer KCB { float kc[]; };
+layout(set=0, binding=4) buffer VCB { float vc[]; };
+layout(push_constant) uniform PC { int pos0; int n_head; int n_kv; int hd; int rope_dim; float base; int pad0; int pad1; } pc;
+
+void main() {
+    const int h = int(gl_WorkGroupID.x);
+    const int tok = int(gl_WorkGroupID.y);
+    const int tid = int(gl_LocalInvocationIndex.x);
+    if (h >= pc.n_head) return;
+    const int pos = pc.pos0 + tok;
+    const int nrot2 = pc.rope_dim / 2;
+    const int qdim = pc.n_head * pc.hd;
+    const int kvdim = pc.n_kv * pc.hd;
+    // Q rope
+    for (int i = tid; i < nrot2; i += 64) {
+        const float freq = pow(pc.base, -2.0 * float(i) / float(pc.rope_dim));
+        const float ang = float(pos) * freq;
+        const float c = cos(ang), s = sin(ang);
+        const int o0 = tok * qdim + h * pc.hd + 2 * i;
+        const float x0 = q[o0];
+        const float x1 = q[o0 + 1];
+        q[o0]     = x0 * c - x1 * s;
+        q[o0 + 1] = x0 * s + x1 * c;
+    }
+    const int group = pc.n_head / pc.n_kv;
+    const int kvh = h / group;
+    if (h % group == 0) {
+        for (int i = tid; i < nrot2; i += 64) {
+            const float freq = pow(pc.base, -2.0 * float(i) / float(pc.rope_dim));
+            const float ang = float(pos) * freq;
+            const float c = cos(ang), s = sin(ang);
+            const int o0 = tok * kvdim + kvh * pc.hd + 2 * i;
+            const float x0 = k[o0];
+            const float x1 = k[o0 + 1];
+            k[o0]     = x0 * c - x1 * s;
+            k[o0 + 1] = x0 * s + x1 * c;
+        }
+        barrier();
+        const int soff = pos * kvdim + kvh * pc.hd;
+        for (int j = tid; j < pc.hd; j += 64) {
+            kc[soff + j] = k[tok * kvdim + kvh * pc.hd + j];
+            vc[soff + j] = v[tok * kvdim + kvh * pc.hd + j];
+        }
+    }
+}

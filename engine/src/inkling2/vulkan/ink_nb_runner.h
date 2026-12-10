@@ -88,7 +88,7 @@ inline bool nb_run_decode(const std::string& path, int prompt_len, int gen_len, 
     };
     const int lib_ops = build({ "ink_rms_norm", "ink_add", "ink_argmax_rows" });
     const int lib_codec = build({ "ink_linear_q8row_mv" });
-    const int lib_nb = build({ "nb_rope_kv", "nb_attn1", "nb_silu_mul" });
+    const int lib_nb = build({ "nb_rope_kv", "nb_rope_kv_b", "nb_attn1", "nb_silu_mul" });
     if (lib_ops < 0 || lib_codec < 0 || lib_nb < 0) return false;
 
     vk::Pipeline p_rms = cx.pipeline(lib_ops, "ink_rms_norm");
@@ -96,6 +96,7 @@ inline bool nb_run_decode(const std::string& path, int prompt_len, int gen_len, 
     vk::Pipeline p_argmax = cx.pipeline(lib_ops, "ink_argmax_rows");
     vk::Pipeline p_q8mv = cx.pipeline(lib_codec, "ink_linear_q8row_mv");
     vk::Pipeline p_rope = cx.pipeline(lib_nb, "nb_rope_kv");
+    vk::Pipeline p_rope_b = cx.pipeline(lib_nb, "nb_rope_kv_b");
     vk::Pipeline p_attn = cx.pipeline(lib_nb, "nb_attn1");
     vk::Pipeline p_silu = cx.pipeline(lib_nb, "nb_silu_mul");
 
@@ -119,86 +120,112 @@ inline bool nb_run_decode(const std::string& path, int prompt_len, int gen_len, 
     }
     // Activations (host-visible) + KV (device).
     auto act = [&](size_t nfloats) { return cx.alloc(nfloats * 4); };
-    vk::Buffer bx = act(D), bxn = act(D), bq = act(qdim), bk = act(kvdim), bv = act(kvdim);
-    vk::Buffer battn = act(qdim), btmp = act(D);
-    vk::Buffer bgate = act(FF), bup = act(FF), bact = act(FF);
-    vk::Buffer blogits = act((size_t) g.vocab);
-    vk::Buffer bid = act(1);
-    vk::Buffer bzero = act(D); // zeroed by alloc
+    const int P = prompt_len > 0 ? prompt_len : 1; // prefill width (token-major rows)
+    vk::Buffer bx = act((size_t) P * D), bxn = act((size_t) P * D), bq = act((size_t) P * qdim), bk = act((size_t) P * kvdim), bv = act((size_t) P * kvdim);
+    vk::Buffer battn = act((size_t) P * qdim), btmp = act((size_t) P * D);
+    vk::Buffer bgate = act((size_t) P * FF), bup = act((size_t) P * FF), bact = act((size_t) P * FF);
+    vk::Buffer blogits = act((size_t) P * (size_t) g.vocab);
+    vk::Buffer bid = act((size_t) P);
+    vk::Buffer bzero = act((size_t) P * D); // zeroed by alloc (flat copy source)
     const size_t kv_bytes = (size_t) nvirt * (size_t) maxctx * (size_t) kvdim * 4;
     vk::Buffer bkcache = cx.alloc_device(kv_bytes);
     vk::Buffer bvcache = cx.alloc_device(kv_bytes);
     const size_t kv_layer_off = (size_t) maxctx * (size_t) kvdim * 4;
 
-    auto lin = [&](std::vector<vk::Dispatch>& ds, const vk::Buffer& w, const vk::Buffer& x, const vk::Buffer& y, int N, int K) {
+    auto lin = [&](std::vector<vk::Dispatch>& ds, const vk::Buffer& w, const vk::Buffer& x, const vk::Buffer& y, int N, int K, int M) {
         vk::Dispatch d;
         d.p = &p_q8mv;
-        d.args = { nb_b(w), nb_b(x), nb_b(y), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(1) };
+        d.args = { nb_b(w), nb_b(x), nb_b(y), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(M) };
         d.grid[0] = (uint32_t) ((N + 15) / 16);
         d.tg[0] = 256;
         ds.push_back(std::move(d));
     };
-
-    ids.clear();
-    const auto t_start = std::chrono::steady_clock::now();
-    double gen_s = 0.0;
-    int cur = 0;
-    const int total = prompt_len + gen_len - 1; // last argmax is collected, not fed
-    for (int pos = 0; pos < total; ++pos) {
-        cur = pos < prompt_len ? (int) ((1000 + pos * 37) % g.vocab) : ids.back();
-        // Embed (host dequant of one Q8 row).
-        {
-            float* xp = (float*) bx.ptr;
-            const float s = m.embd.sc[(size_t) cur];
-            const int8_t* row = m.embd.w.data() + (size_t) cur * (size_t) D;
-            for (int c = 0; c < D; ++c) xp[c] = (float) row[c] * s;
-        }
-        std::vector<vk::Dispatch> ds;
-        ds.reserve(700);
+    auto embed_row = [&](int tok, int row) {
+        float* xp = (float*) bx.ptr + (size_t) row * (size_t) D;
+        const float s = m.embd.sc[(size_t) tok];
+        const int8_t* r = m.embd.w.data() + (size_t) tok * (size_t) D;
+        for (int c = 0; c < D; ++c) xp[c] = (float) r[c] * s;
+    };
+    // Emit all virtual layers for M tokens at absolute positions [pos0, pos0+M).
+    // batched=0: decode kernels (M must be 1). batched=1: prefill kernels.
+    auto emit_layers = [&](std::vector<vk::Dispatch>& ds, int M, int pos0, int batched) {
         for (int lp = 0; lp < g.n_loops; ++lp) {
             for (int il = 0; il < g.n_layer_phys; ++il) {
                 const int vl = lp * g.n_layer_phys + il;
                 const NbDevLayer& L = dev[(size_t) il];
-                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.attn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
-                lin(ds, L.q.buf, bxn, bq, qdim, D);
-                lin(ds, L.k.buf, bxn, bk, kvdim, D);
-                lin(ds, L.v.buf, bxn, bv, kvdim, D);
-                { vk::Dispatch d; d.p = &p_rope;
-                  d.args = { nb_b(bq), nb_b(bk), nb_b(bv), vk::Arg::B(bkcache, (size_t) vl * kv_layer_off), vk::Arg::B(bvcache, (size_t) vl * kv_layer_off),
-                             vk::Arg::V(pos), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(g.rope_dim), vk::Arg::V(g.rope_base), vk::Arg::V(0), vk::Arg::V(0) };
-                  d.grid[0] = (uint32_t) NH; d.tg[0] = 64; ds.push_back(std::move(d)); }
+                const size_t koff = (size_t) vl * kv_layer_off;
+                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.attn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d)); }
+                lin(ds, L.q.buf, bxn, bq, qdim, D, M);
+                lin(ds, L.k.buf, bxn, bk, kvdim, D, M);
+                lin(ds, L.v.buf, bxn, bv, kvdim, D, M);
+                if (batched) {
+                    vk::Dispatch d; d.p = &p_rope_b;
+                    d.args = { nb_b(bq), nb_b(bk), nb_b(bv), vk::Arg::B(bkcache, koff), vk::Arg::B(bvcache, koff),
+                               vk::Arg::V(pos0), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(g.rope_dim), vk::Arg::V(g.rope_base), vk::Arg::V(0), vk::Arg::V(0) };
+                    d.grid[0] = (uint32_t) NH; d.grid[1] = (uint32_t) M; d.tg[0] = 64; ds.push_back(std::move(d));
+                } else {
+                    vk::Dispatch d; d.p = &p_rope;
+                    d.args = { nb_b(bq), nb_b(bk), nb_b(bv), vk::Arg::B(bkcache, koff), vk::Arg::B(bvcache, koff),
+                               vk::Arg::V(pos0), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(g.rope_dim), vk::Arg::V(g.rope_base), vk::Arg::V(0), vk::Arg::V(0) };
+                    d.grid[0] = (uint32_t) NH; d.tg[0] = 64; ds.push_back(std::move(d));
+                }
                 { vk::Dispatch d; d.p = &p_attn;
-                  d.args = { nb_b(bq), vk::Arg::B(bkcache, (size_t) vl * kv_layer_off), vk::Arg::B(bvcache, (size_t) vl * kv_layer_off), nb_b(battn),
-                             vk::Arg::V(pos + 1), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(1.0f / std::sqrt((float) HD)), vk::Arg::V(0), vk::Arg::V(0), vk::Arg::V(0) };
-                  d.grid[0] = (uint32_t) NH; d.tg[0] = 128; ds.push_back(std::move(d)); }
-                lin(ds, L.o.buf, battn, btmp, D, qdim);
-                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
-                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.ffn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
-                lin(ds, L.gate.buf, bxn, bgate, FF, D);
-                lin(ds, L.up.buf, bxn, bup, FF, D);
-                { vk::Dispatch d; d.p = &p_silu; d.args = { nb_b(bgate), nb_b(bup), nb_b(bact), vk::Arg::V(FF) }; d.grid[0] = (uint32_t) ((FF + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
-                lin(ds, L.down.buf, bact, btmp, D, FF);
-                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
+                  d.args = { nb_b(bq), vk::Arg::B(bkcache, koff), vk::Arg::B(bvcache, koff), nb_b(battn),
+                             vk::Arg::V(pos0 + M), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(1.0f / std::sqrt((float) HD)),
+                             vk::Arg::V(batched ? qdim : 0), vk::Arg::V(batched ? pos0 : 0), vk::Arg::V(batched) };
+                  d.grid[0] = (uint32_t) NH; if (batched) d.grid[1] = (uint32_t) M; d.tg[0] = 128; ds.push_back(std::move(d)); }
+                lin(ds, L.o.buf, battn, btmp, D, qdim, M);
+                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(M * D) }; d.grid[0] = (uint32_t) ((M * D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
+                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.ffn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d)); }
+                lin(ds, L.gate.buf, bxn, bgate, FF, D, M);
+                lin(ds, L.up.buf, bxn, bup, FF, D, M);
+                { vk::Dispatch d; d.p = &p_silu; d.args = { nb_b(bgate), nb_b(bup), nb_b(bact), vk::Arg::V(M * FF) }; d.grid[0] = (uint32_t) ((M * FF + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
+                lin(ds, L.down.buf, bact, btmp, D, FF, M);
+                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(M * D) }; d.grid[0] = (uint32_t) ((M * D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
             }
             if (lp + 1 < g.n_loops && !g.skip_loop_final_norm) {
-                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
-                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bxn), nb_b(bzero), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
+                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d)); }
+                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bxn), nb_b(bzero), nb_b(bx), vk::Arg::V(M * D) }; d.grid[0] = (uint32_t) ((M * D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
             }
         }
-        { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
-        lin(ds, dev_out.buf, bxn, blogits, (int) g.vocab, D);
-        { vk::Dispatch d; d.p = &p_argmax; d.args = { nb_b(blogits), nb_b(bid), vk::Arg::V((int) g.vocab) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
+    };
+    auto emit_head = [&](std::vector<vk::Dispatch>& ds, int M) {
+        { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d)); }
+        lin(ds, dev_out.buf, bxn, blogits, (int) g.vocab, D, M);
+        vk::Dispatch d; d.p = &p_argmax; d.args = { nb_b(blogits), nb_b(bid), vk::Arg::V((int) g.vocab) };
+        d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d));
+    };
+
+    ids.clear();
+    double gen_s = 0.0;
+    int n_decode_steps = 0;
+    // Prefill (one graph): batched over the prompt; argmax row prompt_len-1 seeds decode.
+    if (prompt_len > 0) {
+        for (int i = 0; i < prompt_len; ++i) embed_row((int) ((1000 + i * 37) % g.vocab), i);
+        std::vector<vk::Dispatch> ds;
+        ds.reserve(800);
+        emit_layers(ds, prompt_len, 0, 1);
+        emit_head(ds, prompt_len);
+        cx.run_graph(ds);
+        if (gen_len > 0) ids.push_back(((int*) bid.ptr)[prompt_len - 1]);
+    }
+    if (gen_len > 1 && ids.empty()) { err = "nanbeige: empty prompt cannot seed decode"; return false; }
+    for (int step = 1; step < gen_len; ++step) {
+        const int pos = prompt_len + step - 1;
+        embed_row(ids.back(), 0);
+        std::vector<vk::Dispatch> ds;
+        ds.reserve(700);
+        emit_layers(ds, 1, pos, 0);
+        emit_head(ds, 1);
         const auto ts0 = std::chrono::steady_clock::now();
         cx.run_graph(ds);
         const auto ts1 = std::chrono::steady_clock::now();
-        const int nxt = *(int*) bid.ptr;
-        // Argmax after feeding prompt token prompt_len-1 is generation 0.
-        if (pos >= prompt_len - 1) ids.push_back(nxt);
-        if (pos >= prompt_len) gen_s += std::chrono::duration<double>(ts1 - ts0).count();
-        (void) t_start;
+        gen_s += std::chrono::duration<double>(ts1 - ts0).count();
+        ++n_decode_steps;
+        ids.push_back(((int*) bid.ptr)[0]);
     }
     if ((int) ids.size() != gen_len) { err = "nanbeige: internal token count mismatch"; return false; }
-    if (out_token_s) *out_token_s = gen_len > 0 ? gen_s / gen_len : 0.0;
+    if (out_token_s) *out_token_s = n_decode_steps > 0 ? gen_s / n_decode_steps : 0.0;
     return true;
 }
 
