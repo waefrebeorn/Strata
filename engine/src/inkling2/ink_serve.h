@@ -472,7 +472,7 @@ private:
 // TF_DFLASH2_SUFFIX tune (MIN_MATCH=6; their MAX_MATCH=128 needs >7 verify windows).
 inline int suffix_draft_ids(const std::vector<int32_t>& hist, int max_d, int32_t* out) {
     const int n = static_cast<int>(hist.size());
-    const int MIN_MATCH = 6, MAX_MATCH_SCAN = 32, WINDOW = 8192;
+    const int MIN_MATCH = 16, MAX_MATCH_SCAN = 32, WINDOW = 8192;   /* 16: short matches draft garbage on non-periodic text (measured 9/169 accepted, 2x slowdown) */
     if (n < MIN_MATCH + 1 || max_d <= 0) return 0;
     const int lo = std::max(0, n - WINDOW);
     for (int m = std::min(MAX_MATCH_SCAN, n - 1); m >= MIN_MATCH; --m) {
@@ -604,6 +604,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // Suffix draft source (model-free prompt lookup): STRATA_INK_SUFFIX=1 enables it when no DSpark drafter is present.
     const bool use_suffix = !use_dspark && (cfg.draft_mode != "off") &&
         (std::getenv("STRATA_INK_SUFFIX") && std::getenv("STRATA_INK_SUFFIX")[0] == '1');
+    std::vector<int> suffix_cooldown(4096, 0);   /* per-slot (slots are 0..P-1, P<<4096): skip suffix drafting after an all-reject round */
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
     const bool spec_tree = !(spec_env && std::string(spec_env) == "block");
@@ -1236,6 +1237,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
             !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
             auto& rq = reqs[sole_slot];
+            if (!use_dspark && suffix_cooldown[rq.slot] > 0) suffix_cooldown[rq.slot]--;   /* suffix cooldown tick */
             // 2a. Zero-D2H fused greedy Beam Tree speculative step (when greedy, no penalties, and headroom >= 12)
             if (use_dspark && spec_tree && rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
                 int32_t emitted[32]{};
@@ -1339,10 +1341,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             int32_t draft_ids[64]{};
             std::string derr;
             const int max_d = use_dspark ? std::min(7, rq.max_new - rq.generated - 1)
-                                         : std::min({63, rq.max_new - rq.generated - 1, eff_max_ctx - rq.cur_pos - 2});
+                                         : std::min(63, std::min(rq.max_new - rq.generated - 1, eff_max_ctx - rq.cur_pos - 2));
             const double gov_b0 = now_s();
             int nd = use_dspark ? backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr)
-                                : suffix_draft_ids(rq.hist, max_d, draft_ids);
+                                : (suffix_cooldown[rq.slot] > 0 ? 0 : suffix_draft_ids(rq.hist, max_d, draft_ids));
             if (nd > 0) {
                 backend.snapshot_slot(rq.slot);
                 batch.clear();
@@ -1403,6 +1405,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         backend.rollback_slot(rq.slot, rq.cur_pos + accepted);
                     }
                     rq.cur_pos += accepted;
+                    if (!use_dspark && accepted <= 1) suffix_cooldown[rq.slot] = 8;   /* all-reject round: stop drafting garbage for a while */
                     if (spec_adapt) gov_step(rq, accepted, (now_s() - gov_b0) * 1000.0);
                 } else if (fin) {
                     finish_req(rq, fin);
