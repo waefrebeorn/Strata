@@ -1,0 +1,115 @@
+// ink_moe_dn_cm_m1.comp - M<=8 decode variant of dn_cm (slot-direct grid, mtile 0). - cooperative-matrix MoE down projection prefill
+// (exact GGUF dn codes 20=Q2_0, 24=NVFP4 type40). Same tiling as
+// ink_moe_gu_cm: workgroup = 1 expert x 16 pairs x 128 output cols
+// (8 subgroups x 16 cols); K loop (1152) staged fp16 in shared, MMA
+// 16x16x16. Writes y_pairs[pid*2304+col] = (H.W) * ds * topk_w[pid],
+// identical contract to ink_moe_dn.comp.
+// Grid: x = 18 (2304 cols / 128), y = expert_slot * 32 + mtile.
+
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
+
+shared float16_t shA[8 * 256];
+shared float16_t shB[8 * 256];
+shared float shC[8 * 256];
+
+void deq8_dn(uint dn_code, int c, uint rb, uint col8, float w8[8]) {
+    if (dn_code == 20u) {  // Q2_0: blk 18B/64, w = d*(q2-1)
+        const uint bb = rb + (col8 >> 6) * 18u;
+        const float d = SEC4HF(c, bb);
+        const uint e0 = col8 & 63u;
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint e = e0 + j;
+            const uint q = (uint(S4B(c, bb + 2u + (e >> 2))) >> (2u * (e & 3u))) & 3u;
+            w8[j] = d * (float(q) - 1.0);
+        }
+    } else {  // NVFP4: blk 36B/64, sub = (col&63)>>4, hf = bit3 of within
+        const uint within = col8 & 63u;
+        const uint bb = rb + (col8 >> 6) * 36u;
+        const uint sub = within >> 4, sh = ((within >> 3) & 1u) * 4u;
+        const float d = ink_ue4m3_raw(uint(S4B(c, bb + sub)));
+        const uint qoff = 4u + sub * 8u;
+        for (uint j = 0u; j < 8u; ++j)
+            w8[j] = d * moe_e2m1((uint(S4B(c, bb + qoff + j)) >> sh) & 15u);
+    }
+}
+
+void main() {
+    const uint slot = gl_WorkGroupID.y;  // m1 variant: slot-direct grid (host: 9|18 x n_experts), mtile 0
+    const uint mt = 0u;
+    if (slot >= meta[0]) return;
+    const int e = uexp[slot], off = uoff[slot], n = ucnt[slot];
+    const uint dn_code = ED_DN(exb, e);
+    if (dn_code != 20u && dn_code != 24u) return;  // host gates layer homogeneity
+    const int m0 = int(mt) * 16;
+    if (m0 >= n) return;
+    const int mm = min(16, n - m0);
+
+    const int c = int(ED_CHUNK(exb, e));
+    const uint body = ED_BODY(exb, e);
+    const uint dn_off = ED_DNOFF(exb, e);
+    const float ds = SEC4F32(c, body + 24u);
+    const uint rowb = dn_code == 20u ? 324u : 648u;
+
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int nbase = int(gl_WorkGroupID.x) * 128;
+    const int cols_g = nbase + int(sg) * 16;
+
+    uint pidv[16];
+    for (int t = 0; t < 16; ++t) pidv[t] = t < mm ? uint(pair_list[off + m0 + t]) : 0u;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    const uint sgo = sg * 256u;
+    for (int k0 = 0; k0 < 1152; k0 += 16) {
+        // stage activations H[pair][k] fp16: 2 vec4 loads per lane
+        {
+            const uint t = lane >> 1, vv = lane & 1u;
+            if (int(t) < mm) {
+                const uint xb = pidv[t] * 1152u + uint(k0) + vv * 8u;
+                const vec4 x0 = h4[xb >> 2];
+                const vec4 x1 = h4[(xb >> 2) + 1u];
+                const uint dst = sgo + t * 16u + vv * 8u;
+                shA[dst + 0u] = float16_t(x0.x); shA[dst + 1u] = float16_t(x0.y);
+                shA[dst + 2u] = float16_t(x0.z); shA[dst + 3u] = float16_t(x0.w);
+                shA[dst + 4u] = float16_t(x1.x); shA[dst + 5u] = float16_t(x1.y);
+                shA[dst + 6u] = float16_t(x1.z); shA[dst + 7u] = float16_t(x1.w);
+            }
+        }
+        // stage weights [k][col]: lane = (col_local, colgroup), one 8-unit each
+        {
+            const uint rl = lane >> 1, cg2 = lane & 1u;
+            const uint rb = body + dn_off + uint(cols_g + int(rl)) * rowb;
+            float w8[8];
+            deq8_dn(dn_code, c, rb, uint(k0) + cg2 * 8u, w8);
+            for (uint jj = 0; jj < 8u; ++jj)
+                shB[sgo + (cg2 * 8u + jj) * 16u + rl] = float16_t(w8[jj]);
+        }
+        subgroupBarrier();
+        coopMatLoad(A, shA, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(B, shB, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
+        C = coopMatMulAdd(A, B, C);
+        subgroupBarrier();
+    }
+
+    coopMatStore(C, shC, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    for (uint idx = gl_LocalInvocationIndex; idx < 2048u; idx += 256u) {
+        const uint sg2 = idx >> 8, el = idx & 255u;
+        const uint t = el >> 4, nn = el & 15u;
+        if (int(t) >= mm) continue;
+        const uint pid = pidv[t];
+        const uint col = uint(nbase + int(sg2) * 16 + int(nn));
+        y_pairs[pid * 2304u + col] = shC[idx] * ds * topk_w[pid];
+    }
+}

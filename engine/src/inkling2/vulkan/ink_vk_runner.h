@@ -175,6 +175,7 @@ struct InkVulkanRunner {
     vk::Pipeline p_moe_gu_sh;  // shared-dequant prefill gu (ink_moe_gu_sh): dequant once per expert-row tile, stream all tokens
     vk::Pipeline p_moe_gu_cm;  // cooperative-matrix prefill gu (ink_moe_gu_cm, IQ2_XXS layers): tensor-core MMA tiles
     vk::Pipeline p_moe_dn_cm;  // cooperative-matrix prefill dn (ink_moe_dn_cm, Q2_0/NVFP4 layers)
+    vk::Pipeline p_moe_gu_cm_m1, p_moe_dn_cm_m1;  // M<=8 decode variants (slot-direct grid, early-out on inactive slots)
     vk::Pipeline p_moe_gu_gemm, p_moe_dn_gemm;
     vk::Pipeline p_moe_gu_skgemm, p_moe_dn_skgemm;
     bool all_sf4_ = false, all_sk_ = false;
@@ -492,6 +493,8 @@ struct InkVulkanRunner {
         p_moe_gu_sh     = std::getenv("INK_VK_MOE_SH") ? cx->pipeline(lib_moe, "ink_moe_gu_sh") : p_moe_gu_pf;  // opt-in: v1 slower than situ on RTX 5050 (occupancy), see GAP
         p_moe_gu_cm     = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_gu_cm") : p_moe_gu_pf;
         p_moe_dn_cm     = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_dn_cm") : p_moe_gu_pf;
+        p_moe_gu_cm_m1  = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_gu_cm_m1") : p_moe_gu_pf;
+        p_moe_dn_cm_m1  = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_dn_cm_m1") : p_moe_gu_pf;
         p_moe_gu_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_gu_gemm");
         p_moe_dn_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_dn_gemm");
         p_moe_gu_skgemm = cx->pipeline(lib_moe_pf, "ink_moe_gu_skgemm");
@@ -2996,12 +2999,18 @@ struct InkVulkanRunner {
                             d.p = &p_moe_gu_cm; d.indirect = nullptr;
                             d.grid[0] = 9; d.grid[1] = (uint32_t)(c.n_experts * 32); d.grid[2] = 1;
                         }
+                        if (M <= 8 && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21 || layer_homog_gu[ip] == 22 || layer_homog_gu[ip] == 23) && cx->has_cooperative_matrix() &&
+                            std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1' &&
+                            (!std::getenv("INK_VK_MOE_CM_MASK") || (std::atoi(std::getenv("INK_VK_MOE_CM_MASK")) & (1 << (layer_homog_gu[ip] - 20))))) {
+                            d.p = &p_moe_gu_cm_m1; d.indirect = nullptr;  // decode: slot-direct grid, inactive slots early-out
+                            d.grid[0] = 9; d.grid[1] = (uint32_t)c.n_experts; d.grid[2] = 1;
+                        }
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h)};
                         // situ kernels read IQ tables from SSBO binding 9 (gemm overrides have no such binding)
-                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf || d.p == &p_moe_gu_sh || d.p == &p_moe_gu_cm)
+                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf || d.p == &p_moe_gu_sh || d.p == &p_moe_gu_cm || d.p == &p_moe_gu_cm_m1)
                             d.args.push_back(vk::Arg::BAt(b_gridtab, 9));
                         ds.push_back(std::move(d));
                     }
@@ -3033,6 +3042,12 @@ struct InkVulkanRunner {
                             (!std::getenv("INK_VK_MOE_CM_MASK") || (std::atoi(std::getenv("INK_VK_MOE_CM_MASK")) & (layer_homog_dn[ip] == 20 ? 16 : 32)))) {
                             d.p = &p_moe_dn_cm; d.indirect = nullptr;
                             d.grid[0] = 18; d.grid[1] = (uint32_t)(c.n_experts * 32); d.grid[2] = 1;
+                        }
+                        if (M <= 8 && (layer_homog_dn[ip] == 20 || layer_homog_dn[ip] == 24) && cx->has_cooperative_matrix() &&
+                            std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1' &&
+                            (!std::getenv("INK_VK_MOE_CM_MASK") || (std::atoi(std::getenv("INK_VK_MOE_CM_MASK")) & (layer_homog_dn[ip] == 20 ? 16 : 32)))) {
+                            d.p = &p_moe_dn_cm_m1; d.indirect = nullptr;
+                            d.grid[0] = 18; d.grid[1] = (uint32_t)c.n_experts; d.grid[2] = 1;
                         }
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_topk_w),
