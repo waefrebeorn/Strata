@@ -1,0 +1,81 @@
+// ink_moe_dn_sh.comp - slice3m: Q2_0 dn with cooperative shared h staging.
+// Bit-identical to situ gguf_w2 by construction: same unit loop, same
+// per-unit dot order and accumulation sequence; only h source (shared
+// staging of the 8-pid chunk) differs from global h4 reads.
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
+
+shared vec4 sh_h[8 * 288];  // 8 pids x 288 vec4 (1152 floats)
+
+void main() {
+    const int yy = int(gl_WorkGroupID.y);
+    if (yy >= int(meta[0])) return;
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int rp = int(gl_WorkGroupID.x) * 8 + int(sg);
+    if (rp >= 1152) return;
+
+    const int e = uexp[yy], off = uoff[yy], n = ucnt[yy];
+    const uint dn_code = ED_DN(exb, e);
+    if (dn_code != 20u) return;  // Q2_0 only (host-gated)
+    const int c = int(ED_CHUNK(exb, e));
+    const uint body = ED_BODY(exb, e);
+    const uint dn_off = ED_DNOFF(exb, e);
+    const float ds = SEC4F32(c, body + 24u);
+    const uint rowb = 324u;
+    const uint r0b = body + dn_off + uint(rp) * 2u * rowb;
+    const uint r1b = r0b + rowb;
+    const uint tid256 = gl_LocalInvocationIndex;
+
+    for (int t0 = 0; t0 < n; t0 += 8) {
+        const int mm = min(8, n - t0);
+        uint pid[8];
+        float a0[8], a1[8];
+        for (int i = 0; i < 8; ++i) {
+            pid[i] = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
+            a0[i] = 0.0; a1[i] = 0.0;
+        }
+        barrier();
+        for (uint idx = tid256; idx < 2304u; idx += 256u) {
+            const uint i = idx / 288u;
+            const uint rem = idx % 288u;
+            sh_h[idx] = (int(i) < mm) ? h4[pid[i] * 288u + rem] : vec4(0.0);
+        }
+        barrier();
+        for (int unit = int(lane); unit < 288; unit += 32) {
+            const bool is_r1 = unit >= 144;
+            const uint col = uint(is_r1 ? unit - 144 : unit) * 8u;
+            const uint blk = col >> 6, within = col & 63u;
+            const uint b0 = (is_r1 ? r1b : r0b) + blk * 18u;
+            const float d = SEC4HF(c, b0);
+            const vec4 w0 = vec4(q2_0_elem(c, b0, within, d), q2_0_elem(c, b0, within + 1u, d),
+                                 q2_0_elem(c, b0, within + 2u, d), q2_0_elem(c, b0, within + 3u, d));
+            const vec4 w1 = vec4(q2_0_elem(c, b0, within + 4u, d), q2_0_elem(c, b0, within + 5u, d),
+                                 q2_0_elem(c, b0, within + 6u, d), q2_0_elem(c, b0, within + 7u, d));
+            for (int i = 0; i < 8; ++i) {
+                if (i >= mm) break;
+                const vec4 x0 = sh_h[i * 288 + int(col >> 2)];
+                const vec4 x1 = sh_h[i * 288 + int(col >> 2) + 1];
+                const float val = dot(w0, x0) + dot(w1, x1);
+                if (is_r1) a1[i] += val; else a0[i] += val;
+            }
+        }
+        for (int i = 0; i < mm; ++i) { a0[i] *= ds; a1[i] *= ds; }
+        for (int i = 0; i < 8; ++i) {
+            if (i >= mm) break;
+            const float v0 = simd_sum(a0[i]);
+            const float v1 = simd_sum(a1[i]);
+            if (lane == 0u) {
+                const float rw = topk_w[pid[i]];
+                const uint yb = pid[i] * 2304u + uint(2 * rp);
+                y_pairs[yb] = v0 * rw;
+                y_pairs[yb + 1u] = v1 * rw;
+            }
+        }
+    }
+}

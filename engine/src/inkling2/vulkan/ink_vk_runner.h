@@ -178,6 +178,7 @@ struct InkVulkanRunner {
     vk::Pipeline p_moe_gu_cm_m1, p_moe_dn_cm_m1;  // M<=8 decode variants (slot-direct grid, early-out on inactive slots)
     vk::Pipeline p_moe_gu_reg, p_q8_act;          // slice3m register-reuse gu + Q8 act staging
     vk::Pipeline p_moe_dn_reg;                    // slice3m register-reuse dn (Q2_0)
+    vk::Pipeline p_moe_dn_sh;                     // slice3m exact dn + shared h staging (Q2_0)
     vk::Pipeline p_moe_gu_gemm, p_moe_dn_gemm;
     vk::Pipeline p_moe_gu_skgemm, p_moe_dn_skgemm;
     bool all_sf4_ = false, all_sk_ = false;
@@ -502,6 +503,7 @@ struct InkVulkanRunner {
         p_moe_gu_reg    = cx->has_shader_integer_dot_product() ? cx->pipeline(lib_moe, "ink_moe_gu_reg") : p_moe_gu_pf;  // slice3m DP4A (opt-in)
         p_q8_act        = cx->pipeline(lib_moe, "ink_q8_act");
         p_moe_dn_reg    = cx->has_shader_integer_dot_product() ? cx->pipeline(lib_moe, "ink_moe_dn_reg") : p_moe_gu_pf;
+        p_moe_dn_sh     = cx->pipeline(lib_moe, "ink_moe_dn_sh");
         p_moe_gu_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_gu_gemm");
         p_moe_dn_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_dn_gemm");
         p_moe_gu_skgemm = cx->pipeline(lib_moe_pf, "ink_moe_gu_skgemm");
@@ -3084,6 +3086,11 @@ struct InkVulkanRunner {
                             qa.args = {vk::Arg::B(b_moe_h), vk::Arg::B(b_q8h), vk::Arg::V(M * 8), vk::Arg::V(36)};
                             ds.push_back(std::move(qa));
                             d.p = &p_moe_dn_reg;  // indirect via b_moe_meta, same as situ dn
+                        }
+                        if (M >= kMoePfMinM && layer_homog_dn[ip] == 20 &&
+                            std::getenv("INK_VK_MOE_DNSH") && std::getenv("INK_VK_MOE_DNSH")[0] == '1') {
+                            // slice3m: exact situ dn math, h staged in shared (Q2_0 layers)
+                            d.p = &p_moe_dn_sh;  // indirect via b_moe_meta, same as situ dn
                         }
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_topk_w),
