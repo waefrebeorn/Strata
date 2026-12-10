@@ -30,6 +30,7 @@
 #include "strata/core/ink_names.hpp"
 #include "strata/core/mapped_pages.hpp"
 #include "ink_q8f_pack.h"
+#include "ink_nb_loader.h"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
@@ -388,6 +389,15 @@ struct GgufAdapter {
 
         const auto& meta = model->meta();
         const auto* arch_v = meta.get("general.architecture");
+        if (arch_v && arch_v->s == "nanbeige") {
+            /* Nanbeige runner (strata-vk base) is built slice-by-slice on this probe;
+             * until it lands this must fail loudly, not as a bogus inkling arch error. */
+            nb_detail::NbGeom ng; std::string perr, census;
+            if (!nb_detail::probe_nanbeige(*model, ng, perr, &census)) { err = perr; return false; }
+            fprintf(stderr, "%s", census.c_str());
+            err = "nanbeige: strata-vk runner not yet implemented (geometry probe OK)";
+            return false;
+        }
         if (!arch_v || (arch_v->s != "inkling2" && arch_v->s != "inkling2_loop")) {
             err = "GGUF architecture is '" + (arch_v ? arch_v->s : std::string("(missing)")) +
                   "', expected 'inkling2' or 'inkling2_loop'";
