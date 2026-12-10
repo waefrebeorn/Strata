@@ -1,0 +1,31 @@
+// ink_q8_act.comp - grid (ceil(M*72/8),1,1), 256 threads (8 subgroups).
+// Quantizes float x[M][2304] to Q8_1_G32 blocks: per (token, 32-block):
+// word0 = scale (f32 bits), words1..8 = 32 int8 codes. Lossy (opt-in class).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XB { float x[]; };
+layout(set=0, binding=1) buffer QB { uint qb[]; };
+layout(push_constant) uniform PC { int M; } pc;
+
+void main() {
+    const uint sg = gl_LocalInvocationIndex >> 5u;
+    const uint lane = gl_LocalInvocationIndex & 31u;
+    const uint blk = gl_WorkGroupID.x * 8u + sg;  // (token, block) index
+    if (blk >= uint(pc.M) * 72u) return;
+    const uint tok = blk / 72u, b32 = blk % 72u;
+    const uint base = tok * 2304u + b32 * 32u;
+    const float mx = subgroupMax(abs(x[base + lane]));
+    const float scale = mx > 0.0 ? mx / 127.0 : 0.0;
+    if (lane == 0u) {
+        const uint dst = blk * 9u;
+        qb[dst] = floatBitsToUint(scale);
+        for (uint wq = 0u; wq < 8u; ++wq) {
+            uint w = 0u;
+            for (uint t = 0u; t < 4u; ++t) {
+                int cc = 0;
+                if (scale > 0.0) cc = clamp(int(round(x[base + wq * 4u + t] / scale)), -127, 127);
+                w |= uint(cc & 255) << (8u * t);
+            }
+            qb[dst + 1u + wq] = w;
+        }
+    }
+}

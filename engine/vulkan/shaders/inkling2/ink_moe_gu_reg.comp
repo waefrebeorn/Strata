@@ -1,0 +1,92 @@
+// ink_moe_gu_reg.comp - slice3m register-reuse gate/up (CUDA dp4a structure).
+// grid (144, n_slots) indirect like situ, 256 threads (8 subgroups = 8 rows).
+// Activations come Q8_1_G32-quantized (binding 2 = ink_q8_act output words).
+// IQ1_S (gu_code 20) only in v1; other codes early-out (host routes homog-20).
+// Math mirrors CUDA ink_gguf_row_dot_multi IQ1_S branch: ternary grid bytes
+// via int dot (DP4A) against int8 activation codes; delta via activation sum.
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=10) readonly buffer ActB { uint act[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) readonly buffer ITab { uint itab[]; };
+
+int sx8(uint b) { int v = int(b); return v < 128 ? v : v - 256; }
+ivec4 i8x4(uint w) {
+    return ivec4(sx8(w & 255u), sx8((w >> 8) & 255u), sx8((w >> 16) & 255u), sx8((w >> 24) & 255u));
+}
+
+void main() {
+    const int y = int(gl_WorkGroupID.y);
+    if (y >= int(meta[0])) return;
+    const uint sg = gl_LocalInvocationIndex >> 5u, lane = gl_LocalInvocationIndex & 31u;
+    const int r = int(gl_WorkGroupID.x) * 8 + int(sg);
+    if (r >= 1152) return;
+
+    const int e = uexp[y], off = uoff[y], n = ucnt[y];
+    const uint gu_code = ED_GU(exb, e);
+    if (gu_code != 20u) return;  // IQ1_S only (v1)
+    const uint dn_code = ED_DN(exb, e);
+    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u && dn_code != 24u);
+    const int c = int(ED_CHUNK(exb, e));
+    const uint body = ED_BODY(exb, e);
+    const uint flags = SEC4U32(c, body + 12u);
+    const float gs = SEC4F32(c, body + 16u);
+    const float us = SEC4F32(c, body + 20u);
+    const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
+    const uint rowb = 450u;
+    uint rg, ru;
+    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
+    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
+
+    const uint sub = lane >> 2u;    // 32-elem sub-block within 256-block
+    const uint l4 = lane & 3u;      // 8-elem chunk
+
+    for (int t0 = 0; t0 < n; t0 += 8) {
+        const int mm = min(8, n - t0);
+        uint pid[8], tk[8];
+        float ag[8], au[8];
+        for (int i = 0; i < 8; ++i) {
+            const uint p = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
+            pid[i] = p; tk[i] = p >> 3;
+            ag[i] = 0.0; au[i] = 0.0;
+        }
+        for (uint b = 0u; b < 9u; ++b) {
+            const uint bg = rg + b * 50u;
+            const uint bu = ru + b * 50u;
+            const uint qhg = uint(S4B(c, bg + 34u + 2u * sub)) | (uint(S4B(c, bg + 35u + 2u * sub)) << 8);
+            const uint qhu = uint(S4B(c, bu + 34u + 2u * sub)) | (uint(S4B(c, bu + 35u + 2u * sub)) << 8);
+            const float dlg = SEC4HF(c, bg) * float(2 * int((qhg >> 12) & 7u) + 1);
+            const float dlu = SEC4HF(c, bu) * float(2 * int((qhu >> 12) & 7u) + 1);
+            const float deltag = ((qhg & 0x8000u) != 0u) ? -0.125 : 0.125;
+            const float deltau = ((qhu & 0x8000u) != 0u) ? -0.125 : 0.125;
+            const uint idxg = uint(S4B(c, bg + 2u + sub * 4u + l4)) | (((qhg >> (3u * l4)) & 7u) << 8);
+            const uint idxu = uint(S4B(c, bu + 2u + sub * 4u + l4)) | (((qhu >> (3u * l4)) & 7u) << 8);
+            const ivec4 wg0 = i8x4(itab[idxg]);
+            const ivec4 wg1 = i8x4(itab[2048u + idxg]);
+            const ivec4 wu0 = i8x4(itab[idxu]);
+            const ivec4 wu1 = i8x4(itab[2048u + idxu]);
+            for (int i = 0; i < 8; ++i) {
+                if (i >= mm) break;
+                const uint ab = (tk[i] * 72u + b * 8u + sub) * 9u;
+                const float ad = uintBitsToFloat(act[ab]);
+                const vec4 xa0 = vec4(i8x4(act[ab + 1u + l4 * 2u]));
+                const vec4 xa1 = vec4(i8x4(act[ab + 2u + l4 * 2u]));
+                const float xsum = dot(vec4(1.0), xa0) + dot(vec4(1.0), xa1);
+                const float isg = fma(deltag, xsum, dot(vec4(wg0), xa0) + dot(vec4(wg1), xa1));
+                const float isu = fma(deltau, xsum, dot(vec4(wu0), xa0) + dot(vec4(wu1), xa1));
+                ag[i] = fma(dlg * ad, isg, ag[i]);
+                au[i] = fma(dlu * ad, isu, au[i]);
+            }
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (i >= mm) break;
+            const float g = simd_sum(ag[i]) * gs;
+            const float u = simd_sum(au[i]) * us;
+            if (lane == 0u) h_act[pid[i] * 1152u + uint(r)] = situ_act(g, u) * inv_sq;
+        }
+    }
+}

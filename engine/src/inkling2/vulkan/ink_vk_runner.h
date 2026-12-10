@@ -176,6 +176,7 @@ struct InkVulkanRunner {
     vk::Pipeline p_moe_gu_cm;  // cooperative-matrix prefill gu (ink_moe_gu_cm, IQ2_XXS layers): tensor-core MMA tiles
     vk::Pipeline p_moe_dn_cm;  // cooperative-matrix prefill dn (ink_moe_dn_cm, Q2_0/NVFP4 layers)
     vk::Pipeline p_moe_gu_cm_m1, p_moe_dn_cm_m1;  // M<=8 decode variants (slot-direct grid, early-out on inactive slots)
+    vk::Pipeline p_moe_gu_reg, p_q8_act;          // slice3m register-reuse gu + Q8 act staging
     vk::Pipeline p_moe_gu_gemm, p_moe_dn_gemm;
     vk::Pipeline p_moe_gu_skgemm, p_moe_dn_skgemm;
     bool all_sf4_ = false, all_sk_ = false;
@@ -374,6 +375,7 @@ struct InkVulkanRunner {
     }
     vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
     vk::Buffer b_gridtab; // IQ grid/sign tables SSBO (gu_situ binding 9)
+    vk::Buffer b_q8act;   // Q8_1_G32 staging for gu_reg: [2048 tok][72 blk][9 words]
     vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
     vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
     vk::Buffer b_taps4;                   // [4, max_batch, 2304] for DSpark taps [5, 23, 41, 48]
@@ -495,6 +497,8 @@ struct InkVulkanRunner {
         p_moe_dn_cm     = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_dn_cm") : p_moe_gu_pf;
         p_moe_gu_cm_m1  = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_gu_cm_m1") : p_moe_gu_pf;
         p_moe_dn_cm_m1  = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_dn_cm_m1") : p_moe_gu_pf;
+        p_moe_gu_reg    = cx->pipeline(lib_moe, "ink_moe_gu_reg");  // slice3m: register-reuse dp4a-structure (opt-in)
+        p_q8_act        = cx->pipeline(lib_moe, "ink_q8_act");
         p_moe_gu_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_gu_gemm");
         p_moe_dn_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_dn_gemm");
         p_moe_gu_skgemm = cx->pipeline(lib_moe_pf, "ink_moe_gu_skgemm");
@@ -883,6 +887,7 @@ struct InkVulkanRunner {
         b_moe_meta  = cx->alloc_device(16 * 4);
         b_moe_tiles = cx->alloc_device((MB * c.top_k / 32 + 256) * 8);
         b_gridtab   = cx->alloc_device(sizeof(kInkMoeGridTab));
+        b_q8act     = cx->alloc_device(2048 * 72 * 9 * 4);
         cx->transfer({vk::Context::write(b_gridtab, 0, kInkMoeGridTab, sizeof(kInkMoeGridTab))});
         b_moe_h     = cx->alloc_device(MB * c.top_k * c.inter * 4);
         b_moe_yp    = cx->alloc_device(MB * c.top_k * D * 4);
@@ -2999,6 +3004,18 @@ struct InkVulkanRunner {
                             d.p = &p_moe_gu_cm; d.indirect = nullptr;
                             d.grid[0] = 9; d.grid[1] = (uint32_t)(c.n_experts * 32); d.grid[2] = 1;
                         }
+                        if (M >= kMoePfMinM && layer_homog_gu[ip] == 20 && M <= 2048 &&
+                            std::getenv("INK_VK_MOE_REG") && std::getenv("INK_VK_MOE_REG")[0] == '1') {
+                            // slice3m: Q8-stage activations, then register-reuse gu (IQ1_S layers)
+                            vk::Dispatch qa;
+                            qa.barrier = true;
+                            qa.p = &p_q8_act;
+                            qa.grid[0] = (uint32_t)((M * 72 + 7) / 8); qa.grid[1] = 1; qa.grid[2] = 1;
+                            qa.tg[0] = 256;
+                            qa.args = {vk::Arg::B(b_mlp_in), vk::Arg::B(b_q8act), vk::Arg::V(M)};
+                            ds.push_back(std::move(qa));
+                            d.p = &p_moe_gu_reg;  // indirect via b_moe_meta, same as situ
+                        }
                         if (M <= 8 && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21 || layer_homog_gu[ip] == 22 || layer_homog_gu[ip] == 23) && cx->has_cooperative_matrix() &&
                             std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1' &&
                             (!std::getenv("INK_VK_MOE_CM_MASK") || (std::atoi(std::getenv("INK_VK_MOE_CM_MASK")) & (1 << (layer_homog_gu[ip] - 20))))) {
@@ -3010,8 +3027,10 @@ struct InkVulkanRunner {
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h)};
                         // situ kernels read IQ tables from SSBO binding 9 (gemm overrides have no such binding)
-                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf || d.p == &p_moe_gu_sh || d.p == &p_moe_gu_cm || d.p == &p_moe_gu_cm_m1)
+                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf || d.p == &p_moe_gu_sh || d.p == &p_moe_gu_cm || d.p == &p_moe_gu_cm_m1 || d.p == &p_moe_gu_reg)
                             d.args.push_back(vk::Arg::BAt(b_gridtab, 9));
+                        if (d.p == &p_moe_gu_reg)
+                            d.args.push_back(vk::Arg::BAt(b_q8act, 10));
                         ds.push_back(std::move(d));
                     }
                     if (m5.active && !m5.exact && layer_all_rco_dn[ip]) {
