@@ -4,15 +4,15 @@
 layout(local_size_x = 256) in;
 layout(set=0, binding=0) readonly buffer XB { float x[]; };
 layout(set=0, binding=1) buffer QB { uint qb[]; };
-layout(push_constant) uniform PC { int M; } pc;
+layout(push_constant) uniform PC { int M; int BPT; } pc;
 
 void main() {
     const uint sg = gl_LocalInvocationIndex >> 5u;
     const uint lane = gl_LocalInvocationIndex & 31u;
     const uint blk = gl_WorkGroupID.x * 8u + sg;  // (token, block) index
-    if (blk >= uint(pc.M) * 72u) return;
-    const uint tok = blk / 72u, b32 = blk % 72u;
-    const uint base = tok * 2304u + b32 * 32u;
+    if (blk >= uint(pc.M) * uint(pc.BPT)) return;
+    const uint tok = blk / uint(pc.BPT), b32 = blk % uint(pc.BPT);
+    const uint base = tok * uint(pc.BPT) * 32u + b32 * 32u;
     const float mx = subgroupMax(abs(x[base + lane]));
     const float scale = mx > 0.0 ? mx / 127.0 : 0.0;
     if (lane == 0u) {

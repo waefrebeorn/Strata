@@ -177,6 +177,7 @@ struct InkVulkanRunner {
     vk::Pipeline p_moe_dn_cm;  // cooperative-matrix prefill dn (ink_moe_dn_cm, Q2_0/NVFP4 layers)
     vk::Pipeline p_moe_gu_cm_m1, p_moe_dn_cm_m1;  // M<=8 decode variants (slot-direct grid, early-out on inactive slots)
     vk::Pipeline p_moe_gu_reg, p_q8_act;          // slice3m register-reuse gu + Q8 act staging
+    vk::Pipeline p_moe_dn_reg;                    // slice3m register-reuse dn (Q2_0)
     vk::Pipeline p_moe_gu_gemm, p_moe_dn_gemm;
     vk::Pipeline p_moe_gu_skgemm, p_moe_dn_skgemm;
     bool all_sf4_ = false, all_sk_ = false;
@@ -376,6 +377,7 @@ struct InkVulkanRunner {
     vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
     vk::Buffer b_gridtab; // IQ grid/sign tables SSBO (gu_situ binding 9)
     vk::Buffer b_q8act;   // Q8_1_G32 staging for gu_reg: [2048 tok][72 blk][9 words]
+    vk::Buffer b_q8h;     // Q8_1_G32 staging for dn_reg: [4096 pid][36 blk][9 words]
     vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
     vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
     vk::Buffer b_taps4;                   // [4, max_batch, 2304] for DSpark taps [5, 23, 41, 48]
@@ -499,6 +501,7 @@ struct InkVulkanRunner {
         p_moe_dn_cm_m1  = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_dn_cm_m1") : p_moe_gu_pf;
         p_moe_gu_reg    = cx->pipeline(lib_moe, "ink_moe_gu_reg");  // slice3m: register-reuse dp4a-structure (opt-in)
         p_q8_act        = cx->pipeline(lib_moe, "ink_q8_act");
+        p_moe_dn_reg    = cx->pipeline(lib_moe, "ink_moe_dn_reg");
         p_moe_gu_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_gu_gemm");
         p_moe_dn_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_dn_gemm");
         p_moe_gu_skgemm = cx->pipeline(lib_moe_pf, "ink_moe_gu_skgemm");
@@ -888,6 +891,7 @@ struct InkVulkanRunner {
         b_moe_tiles = cx->alloc_device((MB * c.top_k / 32 + 256) * 8);
         b_gridtab   = cx->alloc_device(sizeof(kInkMoeGridTab));
         b_q8act     = cx->alloc_device(2048 * 72 * 9 * 4);
+        b_q8h       = cx->alloc_device(4096 * 36 * 9 * 4);
         cx->transfer({vk::Context::write(b_gridtab, 0, kInkMoeGridTab, sizeof(kInkMoeGridTab))});
         b_moe_h     = cx->alloc_device(MB * c.top_k * c.inter * 4);
         b_moe_yp    = cx->alloc_device(MB * c.top_k * D * 4);
@@ -3012,7 +3016,7 @@ struct InkVulkanRunner {
                             qa.p = &p_q8_act;
                             qa.grid[0] = (uint32_t)((M * 72 + 7) / 8); qa.grid[1] = 1; qa.grid[2] = 1;
                             qa.tg[0] = 256;
-                            qa.args = {vk::Arg::B(b_mlp_in), vk::Arg::B(b_q8act), vk::Arg::V(M)};
+                            qa.args = {vk::Arg::B(b_mlp_in), vk::Arg::B(b_q8act), vk::Arg::V(M), vk::Arg::V(72)};
                             ds.push_back(std::move(qa));
                             d.p = &p_moe_gu_reg;  // indirect via b_moe_meta, same as situ
                         }
@@ -3068,10 +3072,25 @@ struct InkVulkanRunner {
                             d.p = &p_moe_dn_cm_m1; d.indirect = nullptr;
                             d.grid[0] = 18; d.grid[1] = (uint32_t)c.n_experts; d.grid[2] = 1;
                         }
+                        if (M >= kMoePfMinM && layer_homog_dn[ip] == 20 && M <= 512 &&
+                            std::getenv("INK_VK_MOE_REG") && std::getenv("INK_VK_MOE_REG")[0] == '1' &&
+                            std::getenv("INK_VK_MOE_DNREG") && std::getenv("INK_VK_MOE_DNREG")[0] == '1') {
+                            // slice3m: Q8-stage h activations, then register-reuse dn (Q2_0 layers)
+                            vk::Dispatch qa;
+                            qa.barrier = true;
+                            qa.p = &p_q8_act;
+                            qa.grid[0] = (uint32_t)((M * 8 * 36 + 7) / 8); qa.grid[1] = 1; qa.grid[2] = 1;
+                            qa.tg[0] = 256;
+                            qa.args = {vk::Arg::B(b_moe_h), vk::Arg::B(b_q8h), vk::Arg::V(M * 8), vk::Arg::V(36)};
+                            ds.push_back(std::move(qa));
+                            d.p = &p_moe_dn_reg;  // indirect via b_moe_meta, same as situ dn
+                        }
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_topk_w),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp)};
+                        if (d.p == &p_moe_dn_reg)
+                            d.args.push_back(vk::Arg::BAt(b_q8h, 10));
                         ds.push_back(std::move(d));
                     }
                 }
