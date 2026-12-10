@@ -133,7 +133,7 @@ static int cmd_selfcheck(const std::string& model_path, bool force_cpu, bool ver
 }
 
 static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark,
-                     bool max_ctx_explicit = false) {
+                     bool max_ctx_explicit = false, const char* gen_out = nullptr) {
     InkModelFile mf;
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) {
@@ -250,7 +250,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     // FNV-1a over the greedy ids of the plain decode loop: a build that changes no token keeps the fingerprint.
     uint64_t ids_fp = 1469598103934665603ull;
     int ids_n = 0;
-    auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; };
+    std::vector<int32_t> gen_ids; // --gen-out payload (parallel=1 plain loop semantics)
+    auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; gen_ids.push_back(t); };
     int total_gen = 0;
     if (use_dspark && P == 1) {
         int cur_pos = prompt_len;
@@ -401,6 +402,14 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
     fprintf(stderr, "[bench] ids fingerprint %016llx (%d ids, total_gen=%d)\n",
             static_cast<unsigned long long>(ids_fp), ids_n, total_gen);
+    if (gen_out) {
+        FILE* gf = std::fopen(gen_out, "w");
+        if (!gf) { fprintf(stderr, "gen-out: cannot open %s\n", gen_out); return 1; }
+        for (size_t gi = 0; gi < gen_ids.size(); ++gi)
+            std::fprintf(gf, "%s%d", gi ? " " : "", gen_ids[gi]);
+        std::fprintf(gf, "\n");
+        std::fclose(gf);
+    }
     return 0;
 }
 
@@ -1095,6 +1104,7 @@ int main(int argc, char** argv) {
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
+    std::string bench_gen_out;
     bool bench_ctx_explicit = false;
     float cli_temp = 0.0f;
 
@@ -1261,6 +1271,8 @@ int main(int argc, char** argv) {
             bench_prompt = std::atoi(next().c_str());
         } else if (a == "--gen") {
             bench_gen = std::atoi(next().c_str());
+        } else if (a == "--gen-out") {
+            bench_gen_out = next();
         } else if (a == "--prompt-ids") {
             prompt_ids_str = next();
             if (!prompt_ids_str.empty() && prompt_ids_str[0] == '@') {   // @file: the ids in a text file
@@ -1463,7 +1475,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit);
+    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit, bench_gen_out.empty() ? nullptr : bench_gen_out.c_str());
 
     if (cfg.model_path.empty()) {
         fprintf(stderr, "error: --native <model.strata|hf_dir|model.gguf> is required\n");
