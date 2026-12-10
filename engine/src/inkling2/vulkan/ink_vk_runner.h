@@ -3008,7 +3008,7 @@ struct InkVulkanRunner {
                             d.p = &p_moe_gu_cm; d.indirect = nullptr;
                             d.grid[0] = 9; d.grid[1] = (uint32_t)(c.n_experts * 32); d.grid[2] = 1;
                         }
-                        if (M >= kMoePfMinM && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21) && M <= 2048 &&
+                        if (M >= kMoePfMinM && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21 || layer_homog_gu[ip] == 22) && M <= 2048 &&
                             std::getenv("INK_VK_MOE_REG") && std::getenv("INK_VK_MOE_REG")[0] == '1') {
                             // slice3m: Q8-stage activations, then register-reuse gu (IQ1_S layers)
                             vk::Dispatch qa;
