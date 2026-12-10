@@ -395,7 +395,15 @@ struct GgufAdapter {
             nb_detail::NbGeom ng; std::string perr, census;
             if (!nb_detail::probe_nanbeige(*model, ng, perr, &census)) { err = perr; return false; }
             fprintf(stderr, "%s", census.c_str());
-            err = "nanbeige: strata-vk runner not yet implemented (geometry probe OK)";
+            {   /* slice 2: full Q8ROW transcode load (runner lands next slice) */
+                nb_detail::NbModel nbm;
+                const auto _t0 = std::chrono::steady_clock::now();
+                if (!nb_detail::load_nanbeige(path, nbm, perr)) { err = perr; return false; }
+                const double _dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - _t0).count();
+                fprintf(stderr, "[nanbeige] transcode OK: %.2f MiB Q8ROW int8 in %.2fs (embd %dx%d)\n",
+                        nb_detail::nb_q8_bytes(nbm) / 1048576.0, _dt, nbm.embd.rows, nbm.embd.cols);
+            }
+            err = "nanbeige: strata-vk runner not yet implemented (load OK)";
             return false;
         }
         if (!arch_v || (arch_v->s != "inkling2" && arch_v->s != "inkling2_loop")) {
