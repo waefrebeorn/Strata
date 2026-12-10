@@ -1386,6 +1386,12 @@ struct InkVulkanRunner {
                 d.p = &p_lin_bf16_mv;
                 d.grid[0] = (uint32_t)((N + 15) / 16);
                 d.tg[0] = 256;
+            } else if ((K & 63) == 0 && !std::getenv("INK_VK_NO_BF16_MM")) {
+                // WuBu: tiled mm — token blocks of 32 across grid.y.
+                d.p = &p_lin_bf16_mm;
+                d.grid[0] = (uint32_t)((N + 15) / 16);
+                d.grid[1] = (uint32_t)((M + 31) / 32);
+                d.tg[0] = 256;
             } else {
                 // vk V1: generic mv kernel covers any M (mm path unported).
                 d.p = &p_lin_bf16_mv;

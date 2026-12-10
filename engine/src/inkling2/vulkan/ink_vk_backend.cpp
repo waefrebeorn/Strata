@@ -83,7 +83,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     };
     // Codecs family (queried from lib_codecs).
     static const char* kCodecs[] = {
-        "ink_argmax_part_reduce", "ink_linear_bf16_mv", "ink_linear_bf16_mv1",
+        "ink_argmax_part_reduce", "ink_linear_bf16_mv", "ink_linear_bf16_mv1", "ink_linear_bf16_mm",
         "ink_linear_f32", "ink_linear_q8row_mv", "ink_linear_q8row_mv1",
         "ink_linear_sk_mv_2", "ink_linear_sk_mv_3", "ink_linear_sk_mv_4",
         "ink_linear_sk_mv_5", "ink_linear_sk_mv_6", "ink_linear_sk_mv_8",
@@ -139,7 +139,8 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // 16 measured +7% prefill over 8 on RADV GFX1201 (RX 9070, decode-id fingerprint identical); M1 Max loses
     // at 16, so the block stays 8 everywhere else.
     const std::string moe_pf_tb =
-        cx->device_name().find("GFX1201") != std::string::npos ? "16" : "8";
+        std::getenv("INK_VK_MOE_TB") ? std::getenv("INK_VK_MOE_TB")
+        : (cx->device_name().find("GFX1201") != std::string::npos ? "16" : "8");
     lib_moe_pf = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB " + moe_pf_tb + "\n" + moe_src);
     if (lib_moe_pf < 0) { err = "moe prefill GLSL: " + err; return false; }
     // M=1 decode copy with one token per weight pass (MOE_TB 1): drops the 4-token register

@@ -1,0 +1,59 @@
+// ink_linear_bf16_mm.comp - WuBu: shared-memory tiled BF16 GEMM for prefill.
+// Block: 64 output rows x 32 tokens. 256 threads = 8 subgroups; subgroup s
+// owns rows [s*8, s*8+8), lane owns token lane. K tiles of 64 staged in
+// shared (x padded to 65 floats to avoid bank conflicts on lane reads).
+// Requires K % 64 == 0 (caller falls back to mv otherwise).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { uint16_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+shared float xs[32][65];
+shared uint16_t ws[64][64];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const int row0 = int(gl_WorkGroupID.x) * 64;
+    const int tok0 = int(gl_WorkGroupID.y) * 32;
+    const int rows_here = min(64, pc.N - row0);
+    const int toks_here = min(32, pc.M - tok0);
+    if (rows_here <= 0 || toks_here <= 0) return;
+
+    float acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0;
+
+    for (int k0 = 0; k0 < pc.K; k0 += 64) {
+        // stage x tile [tok][64]: 32*64 floats / 256 threads = 8 each
+        for (int i = int(tid); i < 32 * 64; i += 256) {
+            const int t = i >> 6, kk = i & 63;
+            xs[t][kk] = (t < toks_here) ? x[uint(tok0 + t) * uint(pc.K) + uint(k0 + kk)] : 0.0;
+        }
+        // stage w tile [64 rows][64]: 64*64 bf16 / 256 = 16 each
+        for (int i = int(tid); i < 64 * 64; i += 256) {
+            const int r = i >> 6, kk = i & 63;
+            ws[r][kk] = (r < rows_here) ? w[uint(row0 + r) * uint(pc.K) + uint(k0 + kk)] : uint16_t(0);
+        }
+        barrier();
+        const int my_tok = int(lane);
+        const int my_row0 = int(sg) * 8;
+        for (int kk = 0; kk < 64; ++kk) {
+            const float xv = (my_tok < toks_here) ? xs[my_tok][kk] : 0.0;
+            for (int i = 0; i < 8; ++i) {
+                const int r = my_row0 + i;
+                if (r < rows_here)
+                    acc[i] += bf16_to_f32(uint(ws[r][kk])) * xv;
+            }
+        }
+        barrier();
+    }
+    if (int(lane) < toks_here) {
+        const int my_row0 = int(sg) * 8;
+        for (int i = 0; i < 8; ++i) {
+            const int r = my_row0 + i;
+            if (r < rows_here)
+                y[uint(tok0 + int(lane)) * uint(pc.N) + uint(row0 + r)] = acc[i];
+        }
+    }
+}
