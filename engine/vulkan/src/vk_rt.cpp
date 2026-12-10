@@ -81,6 +81,18 @@ struct Context::Impl {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t qfamily = 0;
     VkCommandPool pool = VK_NULL_HANDLE;
+    // WuBu Stage C transfer queue (dedicated DMA family preferred)
+    VkQueue xqueue = VK_NULL_HANDLE;
+    VkCommandPool xpool = VK_NULL_HANDLE;
+    VkEvent pre_wait = VK_NULL_HANDLE;  // carries a VkEvent handle (void*)
+    struct XferSlot {
+        VkEvent ev = VK_NULL_HANDLE;  // set at copy-CB end (sync2 absent in loader headers)
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        Buffer stage;
+    };
+    std::vector<XferSlot> xslots;
+    size_t xslot_at = 0;
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties mem_props{};
     std::vector<VkDeviceSize> heap_budget;  // VK_EXT_memory_budget (or heap size)
@@ -238,6 +250,23 @@ Context::Context() : impl_(new Impl) {
     for (uint32_t q = 0; q < n_qf; ++q)
         if (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT) { i.qfamily = q; break; }
     qci.queueFamilyIndex = i.qfamily;
+    // WuBu Stage C: second queue on a transfer-capable family (dedicated DMA
+    // family preferred; else a second queue on the compute family).
+    uint32_t xf = UINT32_MAX, xi = 0;
+    for (uint32_t q = 0; q < n_qf; ++q)
+        if (q != i.qfamily && (qf[q].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+            !(qf[q].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { xf = q; xi = 0; break; }
+    if (xf == UINT32_MAX && qf[i.qfamily].queueCount >= 2) { xf = i.qfamily; xi = 1; }
+    VkDeviceQueueCreateInfo xqci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    float xprio = 0.5f;
+    VkDeviceQueueCreateInfo qcis[2];
+    if (xf != UINT32_MAX) {
+        xqci.queueFamilyIndex = xf;
+        xqci.queueCount = 1;
+        xqci.pQueuePriorities = &xprio;
+        qcis[0] = qci;
+        qcis[1] = xqci;
+    }
 
     const char* dev_exts[] = {
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
@@ -254,8 +283,8 @@ Context::Context() : impl_(new Impl) {
 #endif
     };
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
+    dci.queueCreateInfoCount = (xf != UINT32_MAX) ? 2 : 1;
+    dci.pQueueCreateInfos = qcis;
     std::vector<const char*> have_exts;
     bool budget_ext = false;
     {
@@ -421,6 +450,24 @@ Context::Context() : impl_(new Impl) {
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = i.qfamily;
     vk_check(vkCreateCommandPool(i.dev, &pci, nullptr, &i.pool), "vkCreateCommandPool");
+    if (xf != UINT32_MAX) {
+        vkGetDeviceQueue(i.dev, xf, xi, &i.xqueue);
+        VkCommandPoolCreateInfo xpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        xpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        xpci.queueFamilyIndex = xf;
+        if (vkCreateCommandPool(i.dev, &xpci, nullptr, &i.xpool) == VK_SUCCESS) {
+            i.xslots.resize(8);
+            for (auto& sl : i.xslots) {
+                VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+                vkCreateEvent(i.dev, &eci, nullptr, &sl.ev);
+            }
+            if (!i.xslots[0].ev) { i.xqueue = VK_NULL_HANDLE; i.xslots.clear(); }
+        } else {
+            i.xqueue = VK_NULL_HANDLE;
+        }
+    }
+    fprintf(stderr, "strata-vk: transfer queue %s (family %u idx %u)\n",
+            i.xqueue ? "on" : "off", xf, xi);
 }
 
 Context::~Context() {
@@ -2057,6 +2104,148 @@ void Context::transfer(const std::vector<Transfer>& ops) {
     if (own_stage) free(stage);
 }
 
+void* Context::transfer_async_slot(const std::vector<Transfer>& ops, int slot_idx) {
+    Impl& i = *impl_;
+    if (!i.xqueue || i.xslots.empty()) {
+        // No DMA queue: run synchronously; caller treats nullptr as done.
+        size_t n = 0;
+        for (const auto& t : ops) n += t.n;
+        if (n) transfer(ops);
+        return nullptr;
+    }
+    // Stage + emit exactly like transfer(), but on the transfer queue with
+    // a per-slot staging buffer and semaphore signaling (no fence wait).
+    std::vector<const Transfer*> gpu;
+    size_t staged = 0;
+    for (const Transfer& t : ops) {
+        if (t.kind == Transfer::Read) { transfer(ops); return nullptr; }  // unsupported async
+        const bool needs_gpu = (t.dst && !t.dst->ptr) || (t.src && !t.src->ptr);
+        if (needs_gpu) {
+            gpu.push_back(&t);
+            if (t.kind == Transfer::Write) staged += t.n;
+        }
+    }
+    if (gpu.empty() && staged == 0) return nullptr;
+    auto& slot = i.xslots[(size_t)(slot_idx >= 0 ? slot_idx : (int)i.xslot_at++) % i.xslots.size()];
+    if (slot.fence) {
+        vkWaitForFences(i.dev, 1, &slot.fence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(i.dev, slot.fence, nullptr);
+        slot.fence = VK_NULL_HANDLE;
+        if (slot.cb) { vkFreeCommandBuffers(i.dev, i.xpool, 1, &slot.cb); slot.cb = VK_NULL_HANDLE; }
+    }
+    if (staged > slot.stage.bytes) {
+        if (slot.stage.handle) free(slot.stage);
+        slot.stage = staged ? alloc(staged) : Buffer{};
+    }
+    const Buffer& stage = slot.stage;
+    auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
+        const BufferImpl* bi = (const BufferImpl*)b->handle;
+        local = off;
+        if (b->chunks && !b->chunks->empty()) {
+            size_t idx = b->stride ? off / b->stride : 0;
+            if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
+            bi = (const BufferImpl*)(*b->chunks)[idx];
+            local = off - idx * b->stride;
+        }
+        vb = bi->buf;
+        return bi->size > local ? (size_t)(bi->size - local) : 0;
+    };
+    size_t cb_at = 0;
+    {
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = i.xpool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        vk_check(vkAllocateCommandBuffers(i.dev, &cai, &slot.cb), "xfer_async cb");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(slot.cb, &bi), "xfer_async begin");
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(slot.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             1, &mb, 0, nullptr, 0, nullptr);
+        auto emit = [&](const Buffer* dst, size_t doff, const Buffer* src, size_t soff, size_t n) {
+            while (n) {
+                VkBuffer db, sbuf = VK_NULL_HANDLE;
+                VkDeviceSize dl, sl = 0;
+                size_t take = std::min(n, piece(dst, doff, db, dl));
+                if (src) take = std::min(take, piece(src, soff, sbuf, sl));
+                if (!take) fatal("transfer_async", "range runs past the end of a buffer");
+                if (src) {
+                    VkBufferCopy r{sl, dl, take};
+                    vkCmdCopyBuffer(slot.cb, sbuf, db, 1, &r);
+                } else {
+                    vkCmdFillBuffer(slot.cb, db, dl, take, 0);
+                }
+                n -= take; doff += take; soff += take;
+            }
+        };
+        for (const Transfer* t : gpu) {
+            switch (t->kind) {
+                case Transfer::Zero: emit(t->dst, t->dst_off, nullptr, 0, t->n); break;
+                case Transfer::Copy: emit(t->dst, t->dst_off, t->src, t->src_off, t->n); break;
+                case Transfer::Write: {
+                    // host -> slot stage (host-visible mapping walk)
+                    size_t done = 0;
+                    while (done < t->n) {
+                        uint8_t* base;
+                        size_t avail = t->n - done;
+                        if (stage.ptr) {
+                            base = (uint8_t*)stage.ptr + cb_at + done;
+                        } else {
+                            size_t idx = stage.stride ? (cb_at + done) / stage.stride : 0;
+                            BufferImpl* pi = (BufferImpl*)(*stage.chunks)[idx];
+                            size_t local = (cb_at + done) - idx * stage.stride;
+                            base = (uint8_t*)pi->mapped + local;
+                            avail = std::min(avail, (size_t)pi->size - local);
+                        }
+                        std::memcpy(base, (const uint8_t*)t->host_src + done, avail);
+                        done += avail;
+                    }
+                    emit(t->dst, t->dst_off, &stage, cb_at, t->n);
+                    cb_at += t->n;
+                    break;
+                }
+                default: break;
+            }
+        }
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(slot.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkResetEvent(i.dev, slot.ev);
+        vkCmdSetEvent(slot.cb, slot.ev, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vk_check(vkEndCommandBuffer(slot.cb), "xfer_async end");
+    }
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vk_check(vkCreateFence(i.dev, &fci, nullptr, &slot.fence), "xfer_async fence");
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &slot.cb;
+    vk_check(vkQueueSubmit(i.xqueue, 1, &si, slot.fence), "xfer_async submit");
+    return (void*)slot.ev;
+}
+
+void* Context::transfer_async(const std::vector<Transfer>& ops) {
+    return transfer_async_slot(ops, -1);
+}
+
+void* Context::xfer_event(int slot) {
+    Impl& i = *impl_;
+    if (!i.xqueue || i.xslots.empty()) return nullptr;
+    return (void*)i.xslots[(size_t)slot % i.xslots.size()].ev;
+}
+
+bool Context::xfer_event_set(int slot) {
+    Impl& i = *impl_;
+    if (!i.xqueue || i.xslots.empty()) return true;
+    const VkEvent ev = i.xslots[(size_t)slot % i.xslots.size()].ev;
+    return !ev || vkGetEventStatus(i.dev, ev) == VK_EVENT_SET;
+}
+
+void Context::set_pre_wait(void* sem) { impl_->pre_wait = (VkEvent)sem; }
+
 void Context::reserve_transfer(size_t bytes) {
     // UMA: alloc_device buffers are mapped, so transfer() never stages
     if (bytes <= xfer_stage_.bytes || !has_pure_device_local(*impl_)) return;
@@ -2396,6 +2585,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &bi);
 
+    // WuBu Stage C: consumer CB waits the async-copy event up front.
+    if (i.pre_wait) {
+        VkEvent ev = i.pre_wait;
+        vkCmdWaitEvents(cb, 1, &ev, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
+        i.pre_wait = VK_NULL_HANDLE;
+    }
+
     // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
     // plus a COMPUTE_SHADER stamp after each; durations attribute to the
     // pipeline name after the fence.
@@ -2429,6 +2626,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
             fatal("run_graph", "dispatch of unbound pipeline: " +
                               (d.p ? d.p->name : std::string("(null)")));
         require_fit(d);
+        if (d.wait_ev) {
+            VkEvent ev = (VkEvent)d.wait_ev;
+            vkCmdWaitEvents(cb, 1, &ev, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
+        }
         PipelineImpl* p = (PipelineImpl*)d.p->handle;
         if (d.barrier && k) {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -2633,6 +2835,18 @@ double Context::wait(Recorded& r) {
     vkDestroyFence(i.dev, fence, nullptr);
     r.fence = nullptr;
     discard(r);
+    return gpu;
+}
+
+double Context::wait_keep(Recorded& r) {
+    if (!r.cb || !r.fence) return 0;
+    Impl& i = *impl_;
+    VkFence fence = (VkFence)r.fence;
+    vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    --i.tapes_in_flight;
+    const double gpu = now_s() - r.t_submit;
+    vkDestroyFence(i.dev, fence, nullptr);
+    r.fence = nullptr;
     return gpu;
 }
 

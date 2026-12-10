@@ -111,6 +111,7 @@ struct Dispatch {
     const Buffer* indirect = nullptr; // grid read from a GPU buffer (vkCmdDispatchIndirect)
     size_t ind_off = 0;
     bool barrier = true;              // vkCmdPipelineBarrier before this dispatch
+    void* wait_ev = nullptr;          // WuBu Stage C2: vkCmdWaitEvents before this dispatch (VkEvent)
 };
 
 struct FlatArg {
@@ -227,6 +228,19 @@ public:
     }
     void transfer(const std::vector<Transfer>& ops);
     void reserve_transfer(size_t bytes);
+    // WuBu Stage C: async host->device copies on a dedicated transfer queue.
+    // Returns a binary-semaphore handle (void*) signaled when the copies
+    // complete; nullptr = completed synchronously (no transfer queue, or
+    // nothing to copy). Contract: the consumer CB waiting on the semaphore
+    // must be waited (fence) before the slot pool cycles (8 deep).
+    void* transfer_async(const std::vector<Transfer>& ops);
+    // Slot-addressed variant (deterministic event per slot for tape baking)
+    void* transfer_async_slot(const std::vector<Transfer>& ops, int slot);
+    void* xfer_event(int slot);  // event handle for slot (nullptr if no xfer queue)
+    bool xfer_event_set(int slot);  // WuBu C2: vkGetEventStatus == SET (host poll)
+    // Next record_graph bakes a vkCmdWaitSemaphores on this semaphore at CB
+    // start (consumed by the recording). nullptr clears.
+    void set_pre_wait(void* sem);
     uint64_t allocated() const { return allocated_; }
     // Metal-parity shims (Vulkan has no residency/family distinctions):
     Buffer alloc_untracked(size_t bytes) { return alloc(bytes); }
@@ -256,6 +270,7 @@ public:
     Recorded record_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1);
     void submit(Recorded& r);
     double wait(Recorded& r);
+    double wait_keep(Recorded& r);  // WuBu: wait without discarding the CB (persistent tapes)
     void discard(Recorded& r);
     double run_graph_flat(const FlatDispatch* ds, size_t count);
     // Second-queue async graph: same guarantee as run_graph_async.

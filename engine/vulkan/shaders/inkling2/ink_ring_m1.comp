@@ -1,0 +1,25 @@
+// ink_ring_m1.comp - WuBu doorbell ring: mirror the M=1 MoE plan to a
+// host-visible buffer and publish the epoch flag the CPU worker spins on.
+// grid (1), 32 threads. Mirror slot layout (40 uints at arg offset):
+//   [0..8) uexp, [8..16) uoff, [16..24) ucnt, [24..40) meta
+layout(local_size_x = 32) in;
+layout(set=0, binding=0) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=1) readonly buffer Meta { uint mt[]; };
+layout(set=0, binding=2) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=3) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=4) writeonly buffer Mirror { uint mir[]; };
+layout(set=0, binding=5) buffer Flags { uint flg[]; };
+layout(set=0, binding=6) readonly buffer Epoch { uint ep[]; };
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < 8u) {
+        mir[lane] = uint(uexp[lane]);
+        mir[8u + lane] = uint(uoff[lane]);
+        mir[16u + lane] = uint(ucnt[lane]);
+    }
+    if (lane < 16u) mir[24u + lane] = mt[lane];
+    barrier();
+    memoryBarrierBuffer();
+    if (lane == 0) atomicExchange(flg[0], ep[0]);
+}

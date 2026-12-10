@@ -1,0 +1,13 @@
+// ink_spin.comp - WuBu doorbell spin: block this workgroup until the host
+// worker publishes flags[0] >= epoch (host-visible coherent word).
+// grid (1), 32 threads; only lane 0 spins, others exit immediately.
+layout(local_size_x = 32) in;
+layout(set=0, binding=0) buffer Flags { uint flg[]; };
+layout(set=0, binding=1) readonly buffer Epoch { uint ep[]; };
+
+void main() {
+    if (gl_LocalInvocationIndex != 0u) return;
+    uint want = ep[0];
+    while (atomicAdd(flg[0], 0u) < want) {
+    }
+}

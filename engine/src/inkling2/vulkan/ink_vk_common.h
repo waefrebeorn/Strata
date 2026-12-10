@@ -775,6 +775,62 @@ struct InkVulkanModel {
         return swaps;
     }
 
+    // WuBu Stage C copy lane: stage the routed cold experts of layer `ip`
+    // into pool slots (victims = lowest-freq residents NOT in the routed
+    // set), flip the device table, and submit host->pool copies async.
+    // Returns the completion semaphore (nullptr = nothing staged). Host
+    // table state is updated synchronously; the device table write rides
+    // the same async batch (ordered before the copies' semaphore).
+    void* stage_experts_async(vk::Context& cx, int ip, const std::vector<int>& routed,
+                              const std::vector<uint32_t>* freq, int slot) {
+        if (!pool_on_ || ip < 0 || ip >= man.c.n_phys) return nullptr;
+        const size_t ne = man.c.n_experts;
+        std::vector<char> inroute(ne, 0);
+        for (int e : routed)
+            if (e >= 0 && e < (int)ne) inroute[e] = 1;
+        std::vector<uint32_t> victims;
+        for (size_t e = 0; e < ne; ++e) {
+            const size_t g = (size_t)ip * ne + e;
+            if (g >= experts.size() || inroute[e]) continue;
+            if (pool_off_of_[g] != UINT64_MAX) victims.push_back((uint32_t)g);
+        }
+        std::sort(victims.begin(), victims.end(), [&](uint32_t a, uint32_t b) {
+            const uint32_t fa = freq && a < freq->size() ? (*freq)[a] : 0;
+            const uint32_t fb = freq && b < freq->size() ? (*freq)[b] : 0;
+            return fa < fb;
+        });
+        std::vector<vk::Context::Transfer> ops;
+        size_t vi = 0;
+        for (int e : routed) {
+            if (e < 0 || e >= (int)ne) continue;
+            const size_t g = (size_t)ip * ne + e;
+            if (pool_off_of_[g] != UINT64_MAX) continue;  // already resident
+            bool staged_one = false;
+            while (vi < victims.size()) {
+                const uint32_t rg = victims[vi++];
+                if (exp_body_bytes_[g] != exp_body_bytes_[rg]) continue;
+                const uint64_t pslot = pool_off_of_[rg];
+                // Device-side copy from the expert's home piece (no host
+                // staging memcpy: pieces are imported/mapped or device-local)
+                ops.push_back(vk::Context::copy(pool_buf_, pslot, sec4_piece_bufs[orig_chunk_[g]],
+                                                (size_t)orig_off_[g], (size_t)exp_body_bytes_[g]));
+                experts[g].chunk_idx = pool_piece_idx_;
+                experts[g].body_off = pslot;
+                experts[rg].chunk_idx = orig_chunk_[rg];
+                experts[rg].body_off = orig_off_[rg];
+                pool_off_of_[g] = pslot;
+                pool_off_of_[rg] = UINT64_MAX;
+                staged_one = true;
+                break;
+            }
+            (void)staged_one;
+        }
+        if (ops.empty()) return nullptr;
+        ops.push_back(vk::Context::write(expert_dev_buf, 0, experts.data(),
+                                         experts.size() * sizeof(InkExpertDev)));
+        return cx.transfer_async_slot(ops, slot);
+    }
+
 #ifdef INK_VK_WITH_MODEL_FILE
     // Unified Apple Silicon Vulkan loader for Community/Unsloth .gguf and Official HF .safetensors via InkModelFile.
     // Streams & transcodes GGUF_RAW experts into anonymous page-aligned Unified Memory (zero temp files on disk!).

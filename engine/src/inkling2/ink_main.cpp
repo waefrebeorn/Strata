@@ -260,6 +260,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                     0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
                 if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                 if (n_emit > 0) {
+                    for (int ei = 0; ei < n_emit; ++ei) fp_tok(emitted[ei]);
                     next_tok[0] = emitted[n_emit - 1];
                     cur_pos += n_emit;
                     total_gen += n_emit;
@@ -276,6 +277,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
             int32_t best = 0;
             for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
             next_tok[0] = best;
+            fp_tok(best);
             ++total_gen;
         }
     } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
@@ -323,6 +325,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 int32_t best = 0;
                 for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                 next_tok[s] = best;
+                fp_tok(best);
                 ++slot_pos[s];
                 ++slot_gen[s];
                 ++total_gen;
@@ -346,6 +349,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 int32_t best = 0;
                 for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                 next_tok[s] = best;
+                fp_tok(best);
                 ++slot_pos[s];
                 ++slot_gen[s];
                 ++total_gen;
@@ -392,7 +396,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
-    if (ids_n) printf("[bench] decode ids fingerprint %016llx (%d ids)\n", static_cast<unsigned long long>(ids_fp), ids_n);
+    fprintf(stderr, "[bench] ids fingerprint %016llx (%d ids, total_gen=%d)\n",
+            static_cast<unsigned long long>(ids_fp), ids_n, total_gen);
     return 0;
 }
 

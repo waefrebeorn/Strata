@@ -79,6 +79,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         "ink_relpos_tree_gqa_splitk", "ink_logits_top128_part",
         "ink_logits_top128_reduce", "ink_kv_norm_store_fp8",
         "ink_kv_tree_commit_fp8",
+        "ink_ring_m1", "ink_spin",
     };
     // Codecs family (queried from lib_codecs).
     static const char* kCodecs[] = {

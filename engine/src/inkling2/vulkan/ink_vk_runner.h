@@ -17,7 +17,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <atomic>
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include <random>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -170,6 +175,7 @@ struct InkVulkanRunner {
     // means the 4-token register block is dead weight. Bound on RADV GFX1201 (M=1 decode +7%) and
     // NVIDIA (RTX 5060 Ti decode +4%), byte-identical dumps; elsewhere these alias the 4-token pipelines.
     vk::Pipeline p_moe_gu_m1, p_moe_dn_m1;
+    vk::Pipeline p_ring_, p_spin_;  // WuBu doorbell (Stage C2)
     // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
     static constexpr int kMoePfMinM = 128;
     vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
@@ -263,6 +269,105 @@ struct InkVulkanRunner {
     uint64_t adapt_tok_ = 0;
     int adapt_every_ = 16;
     bool adapt_on_ = false;
+    // WuBu Stage C copy lane: segmented decode (plan readback -> async
+    // staging -> resident subset now, cold subset after copy fence)
+    bool copylane_on_ = false;
+    vk::Buffer b_uexp_s_, b_uoff_s_, b_ucnt_s_, b_meta_s_;
+    struct SegTapes {
+        vk::Context::Recorded a, b1, b2, tail, tailw;
+        bool have = false;
+    };
+    std::vector<SegTapes> seg_tapes_;
+    // WuBu Stage C2 doorbell: host worker + host-visible plan mirror/flags
+    bool doorbell_on_ = false;
+    vk::Buffer b_mirror_, b_flags_, b_ready_, b_epoch_, b_done_;
+    vk::Buffer b_uexp_r_, b_uoff_r_, b_ucnt_r_, b_meta_r_;
+    vk::Buffer b_uexp_c_, b_uoff_c_, b_ucnt_c_, b_meta_c_;
+    vk::Context::Recorded doorbell_tape_;
+    bool doorbell_built_ = false;
+    uint32_t doorbell_epoch_ = 0;
+    std::thread worker_;
+    std::atomic<bool> worker_stop_{false};
+    std::atomic<uint32_t> worker_sweep_done_{0};
+    std::atomic<bool> doorbell_ready_{false};
+    std::vector<char> doorbell_ring_;  // per-visit: tape has a ring dispatch
+
+    ~InkVulkanRunner() {
+        worker_stop_ = true;
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void doorbell_worker() {
+        const InkCfg& c = mod->man.c;
+        std::vector<int32_t> uexp(c.top_k), uoff(c.top_k), ucnt(c.top_k);
+        std::vector<uint32_t> meta(16);
+        uint32_t epoch = 0;
+        while (!worker_stop_ && !doorbell_ready_.load()) _mm_pause();
+        while (!worker_stop_) {
+            ++epoch;
+            for (int v = 0; v < c.n_visits; ++v) {
+                if (v < (int)doorbell_ring_.size() && !doorbell_ring_[v]) {
+                    // MoE-less tail span: no ring/spin in tape; just complete.
+                    *(volatile uint32_t*)((uint32_t*)b_done_.ptr + v) = epoch;
+                    *(volatile uint32_t*)((uint32_t*)b_ready_.ptr + v) = epoch;
+                    continue;
+                }
+                const volatile uint32_t* fl = (const volatile uint32_t*)b_flags_.ptr + v;
+                while (!worker_stop_ && *fl < epoch) {
+                    _mm_pause();
+                }
+                if (worker_stop_) return;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t* mir = (const uint32_t*)b_mirror_.ptr + (size_t)v * 40;
+                for (int k = 0; k < c.top_k; ++k) uexp[k] = (int32_t)mir[k];
+                for (int k = 0; k < c.top_k; ++k) uoff[k] = (int32_t)mir[8 + k];
+                for (int k = 0; k < c.top_k; ++k) ucnt[k] = (int32_t)mir[16 + k];
+                for (int k = 0; k < 16; ++k) meta[k] = mir[24 + k];
+                const int ip = c.phys_for_visit(v);
+                const int nu = std::max(0, std::min<int>((int)meta[0], c.top_k));
+                std::vector<int> routed, res_i, cold_i;
+                for (int i = 0; i < nu; ++i) {
+                    const int e = uexp[i];
+                    if (e < 0 || e >= c.n_experts || ip < 0) { cold_i.push_back(i); continue; }
+                    routed.push_back(e);
+                    const bool res =
+                        mod->pool_off_of_[(size_t)ip * c.n_experts + e] != ~0ull;
+                    (res ? res_i : cold_i).push_back(i);
+                }
+                void* stage_ev = nullptr;
+                if (ip >= 0 && !cold_i.empty())
+                    stage_ev = mod->stage_experts_async(*cx, ip, routed,
+                                                        adapt_on_ ? &adapt_freq_ : nullptr, v);
+                auto write_set = [&](const std::vector<int>& idxs, vk::Buffer& bu, vk::Buffer& bo,
+                                     vk::Buffer& bc, vk::Buffer& bm) {
+                    int32_t* pu = (int32_t*)bu.ptr;
+                    int32_t* po = (int32_t*)bo.ptr;
+                    int32_t* pc = (int32_t*)bc.ptr;
+                    uint32_t* pm = (uint32_t*)bm.ptr;
+                    for (size_t i = 0; i < idxs.size(); ++i) {
+                        pu[i] = uexp[idxs[i]];
+                        po[i] = uoff[idxs[i]];
+                        pc[i] = ucnt[idxs[i]];
+                    }
+                    for (int k = 0; k < 16; ++k) pm[k] = meta[k];
+                    pm[0] = (uint32_t)idxs.size();
+                    pm[3] = (uint32_t)idxs.size();
+                };
+                write_set(res_i, b_uexp_r_, b_uoff_r_, b_ucnt_r_, b_meta_r_);
+                write_set(cold_i, b_uexp_c_, b_uoff_c_, b_ucnt_c_, b_meta_c_);
+                // no-op stage returns nullptr and never sets the slot event.
+                if (stage_ev) {
+                    while (!worker_stop_ && !cx->xfer_event_set(v)) {
+                        _mm_pause();
+                    }
+                }
+                *(volatile uint32_t*)((uint32_t*)b_done_.ptr + v) = epoch;
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile uint32_t*)((uint32_t*)b_ready_.ptr + v) = epoch;
+            }
+            worker_sweep_done_ = epoch;
+        }
+    }
     vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
     vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
     vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
@@ -379,6 +484,8 @@ struct InkVulkanRunner {
         const bool moe_m1 = is_radv || is_nvidia;
         p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
         p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
+        p_ring_         = cx->pipeline(lib_ops, "ink_ring_m1");
+        p_spin_         = cx->pipeline(lib_ops, "ink_spin");
         p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
         p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
         p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
@@ -702,6 +809,37 @@ struct InkVulkanRunner {
             if (const char* e = std::getenv("INK_VK_ADAPT_EVERY"))
                 adapt_every_ = std::max(1, std::atoi(e));
             fprintf(stderr, "[ink_vk] adapt pool: ON (every %d tok)\n", adapt_every_);
+        }
+        copylane_on_ = mod->pool_on_ && std::getenv("INK_VK_COPYLANE") &&
+                       std::getenv("INK_VK_COPYLANE")[0] == '1';
+        if (copylane_on_) {
+            b_uexp_s_ = cx->alloc_device((size_t)c.top_k * 4);
+            b_uoff_s_ = cx->alloc_device((size_t)c.top_k * 4);
+            b_ucnt_s_ = cx->alloc_device((size_t)c.top_k * 4);
+            b_meta_s_ = cx->alloc_device(16 * 4);
+            fprintf(stderr, "[ink_vk] copy lane: ON (segmented decode)\n");
+        }
+        doorbell_on_ = mod->pool_on_ && std::getenv("INK_VK_DOORBELL") &&
+                       std::getenv("INK_VK_DOORBELL")[0] == '1';
+        if (doorbell_on_) {
+            copylane_on_ = false;
+            b_mirror_ = cx->alloc((size_t)c.n_visits * 40 * 4);
+            b_flags_  = cx->alloc((size_t)c.n_visits * 4);
+            b_ready_  = cx->alloc((size_t)c.n_visits * 4);
+            b_epoch_  = cx->alloc(4);
+            b_done_   = cx->alloc((size_t)c.n_visits * 4);
+            b_uexp_r_ = cx->alloc((size_t)c.top_k * 4);
+            b_uoff_r_ = cx->alloc((size_t)c.top_k * 4);
+            b_ucnt_r_ = cx->alloc((size_t)c.top_k * 4);
+            b_meta_r_ = cx->alloc(16 * 4);
+            b_uexp_c_ = cx->alloc((size_t)c.top_k * 4);
+            b_uoff_c_ = cx->alloc((size_t)c.top_k * 4);
+            b_ucnt_c_ = cx->alloc((size_t)c.top_k * 4);
+            b_meta_c_ = cx->alloc(16 * 4);
+            for (vk::Buffer* fb : {&b_flags_, &b_done_, &b_ready_})
+                if (fb->ptr) memset(fb->ptr, 0, (size_t)c.n_visits * 4);
+            worker_ = std::thread([this] { doorbell_worker(); });
+            fprintf(stderr, "[ink_vk] doorbell: ON (in-graph staging)\n");
         }
         b_moe_uexp  = cx->alloc_device(c.n_experts * 4);
         b_moe_uoff  = cx->alloc_device(c.n_experts * 4);
@@ -1402,6 +1540,220 @@ struct InkVulkanRunner {
             return cx->run_graph_flat(flat_ds_.data(), flat_ds_.size());
         }
         return cx->run_graph(ds);
+    }
+
+    // WuBu Stage C: segmented copy-lane decode. Per visit: run the cached
+    // segA tape (through router+plan), read the plan back, partition routed
+    // experts by current residency, stage cold ones async (transfer queue,
+    // deterministic per-visit slot), run the resident gu/dn subset tape
+    // immediately (overlaps the copies), then the cold subset tape (waits
+    // the copy event baked at record time) or the tail tape. Subset
+    // dispatches rebase uexp/uoff/ucnt/meta onto scratch buffers; pair
+    // indices stay absolute, so accumulators need no fixup. Segment tapes
+    // are recorded once (buffers are stable across tokens; positions reach
+    // kernels through staged buffers, not push constants).
+    double exec_copylane(const std::vector<vk::Dispatch>& ds, const std::vector<size_t>& visit_marks) {
+        const InkCfg& c = mod->man.c;
+        double gpu = 0;
+        auto submit_wait = [&](vk::Context::Recorded& t) {
+            if (!t.cb) return;
+            cx->submit(t);
+            gpu += cx->wait(t);
+        };
+        auto slice_run = [&](size_t a, size_t b) {
+            if (b > a)
+                gpu += cx->run_graph(std::vector<vk::Dispatch>(ds.begin() + a, ds.begin() + b));
+        };
+        if ((int)seg_tapes_.size() != c.n_visits) seg_tapes_.assign(c.n_visits, SegTapes{});
+        std::vector<int32_t> uexp(c.top_k), uoff(c.top_k), ucnt(c.top_k);
+        std::vector<uint32_t> meta(16);
+        for (int v = 0; v < c.n_visits; ++v) {
+            const size_t vs = visit_marks[v];
+            const size_t ve = (v + 1 < (int)visit_marks.size()) ? visit_marks[v + 1] : ds.size();
+            const int ip = c.phys_for_visit(v);
+            size_t gu = vs, dn = vs;
+            for (size_t k = vs; k < ve; ++k) {
+                if (ds[k].p == &p_moe_gu_m1 && gu == vs) gu = k;
+                if (ds[k].p == &p_moe_dn_m1) dn = k;
+            }
+            if (gu == vs || dn == vs || dn < gu) { slice_run(vs, ve); continue; }
+            auto& st = seg_tapes_[v];
+            if (!st.have) {
+                auto sub = [&](const vk::Dispatch& tmpl) {
+                    vk::Dispatch d = tmpl;
+                    for (auto& a : d.args) {
+                        if (a.buf == &b_moe_uexp) a.buf = &b_uexp_s_;
+                        else if (a.buf == &b_moe_uoff) a.buf = &b_uoff_s_;
+                        else if (a.buf == &b_moe_ucnt) a.buf = &b_ucnt_s_;
+                        else if (a.buf == &b_moe_meta) a.buf = &b_meta_s_;
+                    }
+                    d.indirect = &b_meta_s_;
+                    return d;
+                };
+                auto slice = [&](size_t a, size_t b) {
+                    return std::vector<vk::Dispatch>(ds.begin() + a, ds.begin() + b);
+                };
+                st.a = cx->record_graph(slice(vs, gu));
+                std::vector<vk::Dispatch> b1{sub(ds[gu]), sub(ds[dn])};
+                st.b1 = cx->record_graph(b1);
+                std::vector<vk::Dispatch> b2 = b1;
+                auto tail = slice(dn + 1, ve);
+                b2.insert(b2.end(), tail.begin(), tail.end());
+                cx->set_pre_wait(cx->xfer_event(v));
+                st.b2 = cx->record_graph(b2);
+                cx->set_pre_wait(nullptr);
+                st.tail = cx->record_graph(tail);
+                cx->set_pre_wait(cx->xfer_event(v));
+                st.tailw = cx->record_graph(tail);
+                cx->set_pre_wait(nullptr);
+                st.have = true;
+            }
+            submit_wait(st.a);
+            cx->transfer({vk::Context::read(b_moe_uexp, 0, uexp.data(), uexp.size() * 4),
+                          vk::Context::read(b_moe_uoff, 0, uoff.data(), uoff.size() * 4),
+                          vk::Context::read(b_moe_ucnt, 0, ucnt.data(), ucnt.size() * 4),
+                          vk::Context::read(b_moe_meta, 0, meta.data(), meta.size() * 4)});
+            const int nu = std::max(0, std::min<int>((int)meta[0], c.top_k));
+            std::vector<int> routed, res_i, cold_i;
+            for (int i = 0; i < nu; ++i) {
+                const int e = uexp[i];
+                if (e < 0 || e >= c.n_experts || ip < 0) { cold_i.push_back(i); continue; }
+                routed.push_back(e);
+                const bool res = mod->pool_off_of_[(size_t)ip * c.n_experts + e] != ~0ull;
+                (res ? res_i : cold_i).push_back(i);
+            }
+            void* sem = (ip >= 0 && !cold_i.empty())
+                            ? mod->stage_experts_async(*cx, ip, routed,
+                                                       adapt_on_ ? &adapt_freq_ : nullptr, v)
+                            : nullptr;
+            auto write_subsets = [&](const std::vector<int>& idxs) {
+                std::vector<int32_t> su(idxs.size()), so(idxs.size()), sc(idxs.size());
+                for (size_t i = 0; i < idxs.size(); ++i) {
+                    su[i] = uexp[idxs[i]];
+                    so[i] = uoff[idxs[i]];
+                    sc[i] = ucnt[idxs[i]];
+                }
+                std::vector<uint32_t> sm = meta;
+                sm[0] = (uint32_t)idxs.size();
+                sm[3] = (uint32_t)idxs.size();
+                cx->transfer({vk::Context::write(b_uexp_s_, 0, su.data(), su.size() * 4),
+                              vk::Context::write(b_uoff_s_, 0, so.data(), so.size() * 4),
+                              vk::Context::write(b_ucnt_s_, 0, sc.data(), sc.size() * 4),
+                              vk::Context::write(b_meta_s_, 0, sm.data(), sm.size() * 4)});
+            };
+            if (!res_i.empty()) {
+                write_subsets(res_i);
+                submit_wait(st.b1);
+            }
+            if (!cold_i.empty()) {
+                write_subsets(cold_i);
+                if (sem) {
+                    submit_wait(st.b2);  // cold gu/dn + tail, event-waiting
+                } else {
+                    submit_wait(st.b1);
+                    // tail tape may be empty (record_graph of 0 -> cb null)
+                    submit_wait(st.tail);
+                }
+            } else if (sem) {
+                submit_wait(st.tailw);
+            } else {
+                submit_wait(st.tail);
+            }
+        }
+        return gpu;
+    }
+
+    // WuBu Stage C2 doorbell exec: splice ring/spin/subset dispatches into
+    // the first token's ds, record ONE tape, replay it every token (epoch
+    // word bumped host-side per token). The worker thread does all staging
+    // concurrently; the host never enters the per-visit loop.
+    double exec_doorbell(const std::vector<vk::Dispatch>& ds, const std::vector<size_t>& visit_marks) {
+        const InkCfg& c = mod->man.c;
+        if (!doorbell_built_) {
+            auto sub = [&](const vk::Dispatch& tmpl, vk::Buffer& bu, vk::Buffer& bo, vk::Buffer& bc,
+                           vk::Buffer& bm) {
+                vk::Dispatch d = tmpl;
+                for (auto& a : d.args) {
+                    if (a.buf == &b_moe_uexp) a.buf = &bu;
+                    else if (a.buf == &b_moe_uoff) a.buf = &bo;
+                    else if (a.buf == &b_moe_ucnt) a.buf = &bc;
+                    else if (a.buf == &b_moe_meta) a.buf = &bm;
+                }
+                d.indirect = &bm;
+                return d;
+            };
+            std::vector<vk::Dispatch> nd;
+            nd.reserve(ds.size() + (size_t)c.n_visits * 3);
+            doorbell_ring_.assign((size_t)c.n_visits, 1);
+            for (size_t k = 0; k < visit_marks[0] && k < ds.size(); ++k) nd.push_back(ds[k]);
+            bool shape_ok = true;
+            for (int v = 0; v < c.n_visits && shape_ok; ++v) {
+                const size_t vs = visit_marks[v];
+                const size_t ve = (v + 1 < (int)visit_marks.size()) ? visit_marks[v + 1] : ds.size();
+                size_t plan = vs, gu = vs, dn = vs;
+                for (size_t k = vs; k < ve; ++k) {
+                    if (ds[k].p == &p_router_topk8_plan_m1) plan = k;
+                    if (ds[k].p == &p_moe_gu_m1 && gu == vs) gu = k;
+                    if (ds[k].p == &p_moe_dn_m1) dn = k;
+                }
+                if (gu == vs) {  // MoE-less span (final tail): pass through
+                    doorbell_ring_[v] = 0;
+                    for (size_t k = vs; k < ve; ++k) nd.push_back(ds[k]);
+                    continue;
+                }
+                if (plan == vs || dn == vs || dn < gu) {
+                    fprintf(stderr, "[ink_vk] doorbell shape v=%d vs=%zu plan=%zu gu=%zu dn=%zu ve=%zu\n",
+                            v, vs, plan, gu, dn, ve);
+                    shape_ok = false;
+                    break;
+                }
+                for (size_t k = vs; k <= plan; ++k) nd.push_back(ds[k]);
+                {
+                    vk::Dispatch ring;
+                    ring.p = &p_ring_;
+                    ring.grid[0] = 1;
+                    ring.tg[0] = 32;
+                    ring.args = {vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_uoff),
+                                 vk::Arg::B(b_moe_ucnt),
+                                 vk::Arg::B(b_mirror_, (size_t)v * 40 * 4),
+                                 vk::Arg::B(b_flags_, (size_t)v * 4), vk::Arg::B(b_epoch_)};
+                    nd.push_back(std::move(ring));
+                    vk::Dispatch spin;
+                    spin.p = &p_spin_;
+                    spin.grid[0] = 1;
+                    spin.tg[0] = 32;
+                    spin.args = {vk::Arg::B(b_ready_, (size_t)v * 4), vk::Arg::B(b_epoch_)};
+                    nd.push_back(std::move(spin));
+                }
+                nd.push_back(sub(ds[gu], b_uexp_r_, b_uoff_r_, b_ucnt_r_, b_meta_r_));
+                nd.push_back(sub(ds[dn], b_uexp_r_, b_uoff_r_, b_ucnt_r_, b_meta_r_));
+                {
+                    vk::Dispatch spin_done;
+                    spin_done.p = &p_spin_;
+                    spin_done.grid[0] = 1;
+                    spin_done.tg[0] = 32;
+                    spin_done.args = {vk::Arg::B(b_done_, (size_t)v * 4), vk::Arg::B(b_epoch_)};
+                    nd.push_back(std::move(spin_done));
+                    nd.push_back(sub(ds[gu], b_uexp_c_, b_uoff_c_, b_ucnt_c_, b_meta_c_));
+                }
+                nd.push_back(sub(ds[dn], b_uexp_c_, b_uoff_c_, b_ucnt_c_, b_meta_c_));
+                for (size_t k = dn + 1; k < ve; ++k) nd.push_back(ds[k]);
+            }
+            if (!shape_ok) {
+                fprintf(stderr, "[ink_vk] doorbell: unexpected ds shape; disabling\n");
+                doorbell_on_ = false;
+                return exec_dispatches(ds);
+            }
+            doorbell_tape_ = cx->record_graph(nd);
+            doorbell_built_ = true;
+            doorbell_ready_ = true;
+        }
+        // Never lap the worker: its sweep for the previous epoch must be
+        // complete before this tape's rings overwrite flags/mirror/scratch.
+        while (worker_sweep_done_.load() < doorbell_epoch_) _mm_pause();
+        *(uint32_t*)b_epoch_.ptr = ++doorbell_epoch_;
+        cx->submit(doorbell_tape_);
+        return cx->wait_keep(doorbell_tape_);
     }
 
     void push_f32_to_f16(std::vector<vk::Dispatch>& ds, const vk::Arg& src, const vk::Arg& dst, int n_floats, bool barrier = true) {
@@ -2951,7 +3303,7 @@ struct InkVulkanRunner {
         const int D = c.hidden;
         const int M_stride = M * D;
         const bool is_tree = step.is_tree;
-        const bool overlap = overlap_ok(step);
+        const bool overlap = overlap_ok(step) && !copylane_on_ && !doorbell_on_;
         const OutShape shape{logits_out != nullptr, argmax_out != nullptr, cand_out ? cand_out->K : 0};
         std::vector<vk::Dispatch> ds;
         std::vector<size_t> visit_marks;
@@ -3055,7 +3407,11 @@ struct InkVulkanRunner {
             fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
             return true;
         }
-        if (overlap) {
+        if (doorbell_on_ && M == 1) {
+            last_gpu_ms = exec_doorbell(ds, visit_marks) * 1e3;
+        } else if (copylane_on_ && M == 1) {
+            last_gpu_ms = exec_copylane(ds, visit_marks) * 1e3;
+        } else if (overlap) {
             if (!tape.cb) tape = cx->record_graph(ds);
             cx->submit(tape);
             InkBatchStep next = step;
