@@ -1,5 +1,9 @@
 // ink_attn_res_mix.comp - port of ink_metal_ops.metal:ink_attn_res_mix
 // grid (M,1,1), 256 threads
+// Loop restructure (slice3m): scores for all queries computed in ONE state
+// pass -- ss/inv_s are qq-independent and were recomputed per query; state
+// loads drop nq-fold in the score pass. Per-thread accumulation order and
+// reduction order are unchanged, so results are bit-identical.
 layout(local_size_x = 256) in;
 layout(set=0, binding=0) readonly buffer Blocks { float blk[]; };
 layout(set=0, binding=1) readonly buffer CurB { float cur[]; };
@@ -22,30 +26,42 @@ void main() {
     const uint m = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
     const int S = pc.n_blocks + 1;
-
-    // Fused pass (WuBu): per state s, one load feeds both the RMS sum and the
-    // per-query dot products (inv_s known right after the ss reduction; every
-    // thread holds tot, so inv is a register value -- identical math/order to
-    // the previous two-pass version, one fewer full state pass).
     const float inv_sqrt_d = 1.0 / 48.0;
-    for (int qq = 0; qq < pc.n_queries; ++qq) {
-        const uint qb = uint(qq) * INK_D;
-        for (int s = 0; s < S; ++s) {
-            float ss = 0.0;
-            float dt = 0.0;
-            for (uint d = tid; d < INK_D; d += 256) {
-                const float v = state_at(s, m, d);
-                ss += v * v;
-                dt += v * qv[qb + d];
-            }
-            const float tot = ops_tg_sum(ss, tid, 256u);
-            const float inv = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
-            if (tid == 0) inv_s[s] = inv;
-            const float score = ops_tg_sum(dt, tid, 256u) * inv * inv_sqrt_d;
-            if (tid == 0) probs[qq][s] = score;
+    const int nq = pc.n_queries;
+
+    // Phase 1: scores for every query in a single streaming pass per state.
+    for (int s = 0; s < S; ++s) {
+        float ss = 0.0;
+        float dt0 = 0.0, dt1 = 0.0, dt2 = 0.0, dt3 = 0.0;
+        for (uint d = tid; d < INK_D; d += 256) {
+            const float v = state_at(s, m, d);
+            ss += v * v;
+            dt0 += v * qv[d];
+            if (nq > 1) dt1 += v * qv[INK_D + d];
+            if (nq > 2) dt2 += v * qv[2 * INK_D + d];
+            if (nq > 3) dt3 += v * qv[3 * INK_D + d];
         }
-        barrier();
-        if (tid == 0) {
+        const float tot = ops_tg_sum(ss, tid, 256u);
+        const float inv = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
+        if (tid == 0) inv_s[s] = inv;
+        const float sc0 = ops_tg_sum(dt0, tid, 256u) * inv * inv_sqrt_d;
+        if (tid == 0) probs[0][s] = sc0;
+        if (nq > 1) {
+            const float sc1 = ops_tg_sum(dt1, tid, 256u) * inv * inv_sqrt_d;
+            if (tid == 0) probs[1][s] = sc1;
+        }
+        if (nq > 2) {
+            const float sc2 = ops_tg_sum(dt2, tid, 256u) * inv * inv_sqrt_d;
+            if (tid == 0) probs[2][s] = sc2;
+        }
+        if (nq > 3) {
+            const float sc3 = ops_tg_sum(dt3, tid, 256u) * inv * inv_sqrt_d;
+            if (tid == 0) probs[3][s] = sc3;
+        }
+    }
+    barrier();
+    if (tid == 0) {
+        for (int qq = 0; qq < nq; ++qq) {
             float mx = -1e30;
             for (int s = 0; s < S; ++s) mx = max(mx, probs[qq][s]);
             float sum = 0.0;
@@ -53,9 +69,12 @@ void main() {
             const float isum = 1.0 / sum;
             for (int s = 0; s < S; ++s) probs[qq][s] *= isum * inv_s[s];
         }
-        barrier();
+    }
+    barrier();
 
-    const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
+    // Phase 2: weighted accumulate per query (unchanged).
+    for (int qq = 0; qq < nq; ++qq) {
+        const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
         for (uint d = tid; d < INK_D; d += 256) {
             float acc = 0.0;
             for (int s = 0; s < S; ++s) acc = fma(probs[qq][s], state_at(s, m, d), acc);
