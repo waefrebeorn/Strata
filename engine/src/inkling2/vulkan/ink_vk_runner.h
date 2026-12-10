@@ -277,11 +277,6 @@ struct InkVulkanRunner {
     // staging -> resident subset now, cold subset after copy fence)
     bool copylane_on_ = false;
     vk::Buffer b_uexp_s_, b_uoff_s_, b_ucnt_s_, b_meta_s_;
-    struct SegTapes {
-        vk::Context::Recorded a, b1, b2, tail, tailw;
-        bool have = false;
-    };
-    std::vector<SegTapes> seg_tapes_;
     // WuBu Stage C2 doorbell: host worker + host-visible plan mirror/flags
     bool doorbell_on_ = false;
     vk::Buffer b_mirror_, b_flags_, b_ready_, b_epoch_, b_done_;
@@ -1660,7 +1655,7 @@ struct InkVulkanRunner {
     double exec_copylane(const std::vector<vk::Dispatch>& ds, const std::vector<size_t>& visit_marks) {
         const InkCfg& c = mod->man.c;
         double gpu = 0;
-        auto submit_wait = [&](vk::Context::Recorded& t) {
+        auto submit_wait = [&](vk::Context::Recorded t) {
             if (!t.cb) return;
             cx->submit(t);
             gpu += cx->wait(t);
@@ -1669,9 +1664,12 @@ struct InkVulkanRunner {
             if (b > a)
                 gpu += cx->run_graph(std::vector<vk::Dispatch>(ds.begin() + a, ds.begin() + b));
         };
-        if ((int)seg_tapes_.size() != c.n_visits) seg_tapes_.assign(c.n_visits, SegTapes{});
         std::vector<int32_t> uexp(c.top_k), uoff(c.top_k), ucnt(c.top_k);
         std::vector<uint32_t> meta(16);
+        // Prefix dispatches (embed/norm before visit 0) belong to no visit
+        // span; doorbell copies them into nd explicitly. Missing here made
+        // every copylane decode token wrong (deterministic from token 1).
+        if (!visit_marks.empty() && visit_marks[0] > 0) slice_run(0, visit_marks[0]);
         for (int v = 0; v < c.n_visits; ++v) {
             const size_t vs = visit_marks[v];
             const size_t ve = (v + 1 < (int)visit_marks.size()) ? visit_marks[v + 1] : ds.size();
@@ -1682,38 +1680,29 @@ struct InkVulkanRunner {
                 if (ds[k].p == &p_moe_dn_m1) dn = k;
             }
             if (gu == vs || dn == vs || dn < gu) { slice_run(vs, ve); continue; }
-            auto& st = seg_tapes_[v];
-            if (!st.have) {
-                auto sub = [&](const vk::Dispatch& tmpl) {
-                    vk::Dispatch d = tmpl;
-                    for (auto& a : d.args) {
-                        if (a.buf == &b_moe_uexp) a.buf = &b_uexp_s_;
-                        else if (a.buf == &b_moe_uoff) a.buf = &b_uoff_s_;
-                        else if (a.buf == &b_moe_ucnt) a.buf = &b_ucnt_s_;
-                        else if (a.buf == &b_moe_meta) a.buf = &b_meta_s_;
-                    }
-                    d.indirect = &b_meta_s_;
-                    return d;
-                };
-                auto slice = [&](size_t a, size_t b) {
-                    return std::vector<vk::Dispatch>(ds.begin() + a, ds.begin() + b);
-                };
-                st.a = cx->record_graph(slice(vs, gu));
-                std::vector<vk::Dispatch> b1{sub(ds[gu]), sub(ds[dn])};
-                st.b1 = cx->record_graph(b1);
-                std::vector<vk::Dispatch> b2 = b1;
-                auto tail = slice(dn + 1, ve);
-                b2.insert(b2.end(), tail.begin(), tail.end());
-                cx->set_pre_wait(cx->xfer_event(v));
-                st.b2 = cx->record_graph(b2);
-                cx->set_pre_wait(nullptr);
-                st.tail = cx->record_graph(tail);
-                cx->set_pre_wait(cx->xfer_event(v));
-                st.tailw = cx->record_graph(tail);
-                cx->set_pre_wait(nullptr);
-                st.have = true;
-            }
-            submit_wait(st.a);
+            auto sub = [&](const vk::Dispatch& tmpl) {
+                vk::Dispatch d = tmpl;
+                for (auto& a : d.args) {
+                    if (a.buf == &b_moe_uexp) a.buf = &b_uexp_s_;
+                    else if (a.buf == &b_moe_uoff) a.buf = &b_uoff_s_;
+                    else if (a.buf == &b_moe_ucnt) a.buf = &b_ucnt_s_;
+                    else if (a.buf == &b_moe_meta) a.buf = &b_meta_s_;
+                }
+                d.indirect = &b_meta_s_;
+                return d;
+            };
+            auto slice = [&](size_t a, size_t b) {
+                return std::vector<vk::Dispatch>(ds.begin() + a, ds.begin() + b);
+            };
+            // All copylane spans are recorded fresh per step: replaying a
+            // cached tape (attn span, then gu+dn subset tape) produced wrong
+            // tokens deterministically (stale per-step pushes in the attn
+            // span; descriptor-cache interplay for the subset tape).
+            // Verified by bisect probes 2026-12-10. Copylane is opt-in;
+            // doorbell remains the fast default path.
+            vk::Context::Recorded b1rec =
+                cx->record_graph(std::vector<vk::Dispatch>{sub(ds[gu]), sub(ds[dn])});
+            slice_run(vs, gu);
             cx->transfer({vk::Context::read(b_moe_uexp, 0, uexp.data(), uexp.size() * 4),
                           vk::Context::read(b_moe_uoff, 0, uoff.data(), uoff.size() * 4),
                           vk::Context::read(b_moe_ucnt, 0, ucnt.data(), ucnt.size() * 4),
@@ -1749,21 +1738,29 @@ struct InkVulkanRunner {
             };
             if (!res_i.empty()) {
                 write_subsets(res_i);
-                submit_wait(st.b1);
+                submit_wait(b1rec);
             }
+            auto rec_fresh = [&](const std::vector<vk::Dispatch>& disp, bool wait_ev) {
+                if (wait_ev) cx->set_pre_wait(cx->xfer_event(v));
+                vk::Context::Recorded rec = cx->record_graph(disp);
+                if (wait_ev) cx->set_pre_wait(nullptr);
+                return rec;
+            };
             if (!cold_i.empty()) {
                 write_subsets(cold_i);
                 if (sem) {
-                    submit_wait(st.b2);  // cold gu/dn + tail, event-waiting
+                    std::vector<vk::Dispatch> b2{sub(ds[gu]), sub(ds[dn])};
+                    auto tl = slice(dn + 1, ve);
+                    b2.insert(b2.end(), tl.begin(), tl.end());
+                    submit_wait(rec_fresh(b2, true));  // cold gu/dn + tail, event-waiting
                 } else {
-                    submit_wait(st.b1);
-                    // tail tape may be empty (record_graph of 0 -> cb null)
-                    submit_wait(st.tail);
+                    submit_wait(b1rec);
+                    submit_wait(rec_fresh(slice(dn + 1, ve), false));
                 }
             } else if (sem) {
-                submit_wait(st.tailw);
+                submit_wait(rec_fresh(slice(dn + 1, ve), true));
             } else {
-                submit_wait(st.tail);
+                submit_wait(rec_fresh(slice(dn + 1, ve), false));
             }
         }
         return gpu;
