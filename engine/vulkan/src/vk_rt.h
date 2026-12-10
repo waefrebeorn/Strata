@@ -175,6 +175,7 @@ public:
     uint64_t physical_memory_bytes() const;      // host RAM (sysconf), the UMA pool on Apple Silicon
     uint64_t recommended_working_set() const;    // device memory heap size
     uint64_t vram_free() const;                  // free bytes in the VRAM-only heap; 0 on UMA (no such heap)
+    void reserve_vram(uint64_t bytes);           // placement reserve on pure-DL heaps (max-merged)
     uint64_t max_buffer_length() const;          // maxStorageBufferRange
 
     // Runtime compile: .comp GLSL files (+ prelude defines) -> SPIR-V module

@@ -257,6 +257,12 @@ struct InkVulkanRunner {
     vk::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
     vk::Buffer b_sinks, b_gate_attn, b_attn_out, b_attn_part_o, b_attn_part_ml, b_wo_raw, b_wo;
     vk::Buffer b_mlp_in, b_r_logits, b_topk_idx, b_topk_w;
+    // WuBu adapt-pool: per-visit topk history + routing frequency window
+    vk::Buffer b_topk_hist_;
+    std::vector<uint32_t> adapt_freq_;
+    uint64_t adapt_tok_ = 0;
+    int adapt_every_ = 16;
+    bool adapt_on_ = false;
     vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
     vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
     vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
@@ -685,6 +691,18 @@ struct InkVulkanRunner {
         b_r_logits  = cx->alloc_device(MB * c.n_experts * 4);
         b_topk_idx  = cx->alloc_device(MB * c.top_k * 4);
         b_topk_w    = cx->alloc_device(MB * c.top_k * 4);
+        // WuBu adapt-pool (default ON when the expert pool is active, like
+        // CUDA STRATA_ADAPT_FETCH default on sm120 <=16GiB; INK_VK_ADAPT_POOL=0 off)
+        adapt_on_ = mod->pool_on_;
+        if (const char* e = std::getenv("INK_VK_ADAPT_POOL"))
+            adapt_on_ = (e[0] != '0') && mod->pool_on_;
+        if (adapt_on_) {
+            b_topk_hist_ = cx->alloc_device((size_t)c.n_visits * c.top_k * 4);
+            adapt_freq_.assign((size_t)c.n_phys * c.n_experts, 0);
+            if (const char* e = std::getenv("INK_VK_ADAPT_EVERY"))
+                adapt_every_ = std::max(1, std::atoi(e));
+            fprintf(stderr, "[ink_vk] adapt pool: ON (every %d tok)\n", adapt_every_);
+        }
         b_moe_uexp  = cx->alloc_device(c.n_experts * 4);
         b_moe_uoff  = cx->alloc_device(c.n_experts * 4);
         b_moe_ucnt  = cx->alloc_device(c.n_experts * 4);
@@ -2416,7 +2434,9 @@ struct InkVulkanRunner {
                     vk::Dispatch d;
                     d.p = &p_router_topk8_plan_m1; d.grid[0] = 1; d.tg[0] = 128;
                     d.args = {vk::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
-                              vk::Arg::B(b_topk_idx), vk::Arg::B(b_topk_w),
+                              (adapt_on_ ? vk::Arg::B(b_topk_hist_, (size_t)visit * c.top_k * 4)
+                                         : vk::Arg::B(b_topk_idx)),
+                              vk::Arg::B(b_topk_w),
                               vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                               vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::V(c.route_scale)};
                     ds.push_back(std::move(d));
@@ -2438,7 +2458,7 @@ struct InkVulkanRunner {
                         ds.push_back(std::move(d));
                     }
                 }
-                const bool use_moe_mm = false;  // vk V1: moe mm kernels unported
+                const bool use_moe_mm = (std::getenv("INK_VK_MOE_MM") && std::getenv("INK_VK_MOE_MM")[0] == '1');  // WuBu: was hardcoded false (vk V1); mm pipelines are created at init -- A/B measured
                 if (use_moe_mm) {
                     {
                         vk::Dispatch d;
@@ -3097,6 +3117,32 @@ struct InkVulkanRunner {
             }
         }
 
+        if (adapt_on_ && M == 1) {
+            std::vector<int32_t> hist((size_t)c.n_visits * c.top_k);
+            cx->transfer({vk::Context::read(b_topk_hist_, 0, hist.data(),
+                                            hist.size() * sizeof(int32_t))});
+            for (int v = 0; v < c.n_visits; ++v) {
+                const int ip = c.phys_for_visit(v);
+                if (ip < 0 || ip >= c.n_phys) continue;
+                for (int k = 0; k < c.top_k; ++k) {
+                    const int32_t e = hist[(size_t)v * c.top_k + k];
+                    if (e >= 0 && e < c.n_experts)
+                        adapt_freq_[(size_t)ip * c.n_experts + e]++;
+                }
+            }
+            if (++adapt_tok_ >= (uint64_t)adapt_every_) {
+                const size_t sw = mod->adapt_pool_swaps(*cx, adapt_freq_);
+                uint64_t tot = 0, hit = 0;
+                for (size_t g = 0; g < adapt_freq_.size(); ++g) {
+                    tot += adapt_freq_[g];
+                    if (mod->pool_off_of_[g] != ~0ull) hit += adapt_freq_[g];
+                    adapt_freq_[g] /= 2;
+                }
+                fprintf(stderr, "[ink_vk] adapt: %zu swaps, pool hit %.1f%%\n", sw,
+                        tot ? 100.0 * (double)hit / (double)tot : 0.0);
+                adapt_tok_ = 0;
+            }
+        }
         if (step.compute_logits && n_lg > 0) {
             if (logits_out) {
                 cx->transfer({vk::Context::read(b_logits, 0, logits_out, (size_t)n_lg * c.vocab_unpadded * sizeof(float))});

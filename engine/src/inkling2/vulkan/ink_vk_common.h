@@ -353,6 +353,13 @@ struct InkVulkanModel {
     vk::Buffer rel_proj_t_f16_buf;        // [24 * 1025 * 16] FP16 transposed (L1-hot for Vulkan 4 FlashAttention-2!)
     std::vector<InkExpertDev> experts;     // [24 * 128] indexed by layer * 128 + expert_id
     std::vector<uint16_t> vram_load_order; // [3072] 3x loop-weighted priority order from Section 3
+    // WuBu Stage B pool state (persisted for adapt swaps; see adapt_pool_swaps)
+    vk::Buffer pool_buf_;
+    std::vector<uint64_t> pool_off_of_, exp_body_bytes_, orig_off_;
+    std::vector<uint16_t> orig_chunk_;
+    uint64_t pool_bytes_total_ = 0;
+    uint16_t pool_piece_idx_ = 0;
+    bool pool_on_ = false;
     double t_load = 0.0;
 
     // Offsets into static_sconv_buf (in floats) per physical layer
@@ -486,6 +493,7 @@ struct InkVulkanModel {
     // Wrap Section 1 and Section 4 as separate page-aligned zero-copy Vulkan buffers, splitting Section 4
     // into up to kMaxSec4Chunks buffers when Section 4 > maxBufferLength (fixes #6630 out-of-bounds sec4 read!).
     bool wrap_model_buffers(vk::Context& cx, const std::vector<uint64_t>& exp_body_bytes, std::string& err) {
+        exp_body_bytes_ = exp_body_bytes;
         const uint64_t pg = 16384ull;
         const uint64_t hw_max_buf = (cx.max_buffer_length() / pg) * pg;
         uint64_t eff_max_buf = hw_max_buf;
@@ -494,6 +502,82 @@ struct InkVulkanModel {
             if (mb >= 256ull) {
                 const uint64_t cap = ((mb << 20) / pg) * pg;
                 if (cap < eff_max_buf) eff_max_buf = cap;
+            }
+        }
+
+        // WuBu Stage B: device-local hot-expert pool. On discrete GPUs the
+        // sec4 wraps below overflow the heap into host-mirror pieces and the
+        // GPU reads experts over PCIe (~32 GB/s measured here vs ~250 GB/s
+        // VRAM). Claim pool bytes FIRST (by load-order priority), copy bodies
+        // from the arena, point resident InkExpertDev entries at the pool
+        // piece; cold experts stay in the wraps. INK_VK_EXPERT_POOL_MB caps
+        // (0=off); unset = auto from vram_free() - trunk - workspace reserve.
+        // UMA (vram_free()==0) stays off exactly as before.
+        pool_off_of_.assign(experts.size(), UINT64_MAX);
+        {
+            uint64_t cap_mb = ~0ull;
+            bool disabled = false;
+            if (const char* ev = std::getenv("INK_VK_EXPERT_POOL_MB")) {
+                const uint64_t mb = std::strtoull(ev, nullptr, 10);
+                if (mb == 0) disabled = true; else cap_mb = mb;
+            }
+            const uint64_t free0 = cx.vram_free();
+            // +128MiB slack: sec1 wrap req needs page-rounded map_len +
+            // alignment over sec1_bytes; avail==sec1_bytes fails cap0 and
+            // the 512MiB retry grid then crosses the embed tensor.
+            uint64_t reserve = sec1_bytes + (1664ull << 20);
+            if (const char* ev = std::getenv("INK_VK_POOL_RESERVE_MB"))
+                reserve = sec1_bytes + (std::strtoull(ev, nullptr, 10) << 20);
+            uint64_t budget = 0;
+            if (!disabled && free0 > reserve) budget = free0 - reserve;
+            if (budget > (cap_mb << 20)) budget = cap_mb << 20;
+            if (budget >= (64ull << 20)) {
+                std::vector<uint32_t> order;
+                if (vram_load_order.size() == experts.size() && !vram_load_order.empty())
+                    for (uint16_t g : vram_load_order)
+                        if (g < experts.size()) order.push_back(g);
+                if (order.empty()) {
+                    const size_t ne = man.c.n_experts ? man.c.n_experts : 128;
+                    for (size_t e = 0; e < ne; ++e)
+                        for (size_t g = e; g < experts.size(); g += ne)
+                            order.push_back((uint32_t)g);
+                }
+                uint64_t pool_bytes = 0;
+                for (uint32_t g : order) {
+                    const uint64_t eb = (g < exp_body_bytes.size()) ? exp_body_bytes[g] : 0;
+                    if (!eb) continue;
+                    const uint64_t slot = (pool_bytes + 63ull) & ~63ull;
+                    if (slot + eb > budget) continue;
+                    pool_off_of_[g] = slot;
+                    pool_bytes = slot + eb;
+                }
+                if (pool_bytes >= (64ull << 20)) {
+                    // Preset the reserve BEFORE claiming: picks then account
+                    // pool (now) -> sec1 wrap (next) -> runner headroom (kept),
+                    // instead of sec4 wraps eating the runner's share.
+                    if (free0 > pool_bytes + sec1_bytes + (128ull << 20))
+                        cx.reserve_vram(free0 - pool_bytes - sec1_bytes - (128ull << 20));
+                    pool_buf_ = cx.alloc_device(pool_bytes);
+                    std::vector<vk::Context::Transfer> ws;
+                    for (size_t g = 0; g < experts.size(); ++g) {
+                        if (pool_off_of_[g] == UINT64_MAX) continue;
+                        ws.push_back(vk::Context::write(pool_buf_, pool_off_of_[g],
+                            base + sec4_off + experts[g].body_off,
+                            (size_t)exp_body_bytes[g]));
+                        if (ws.size() >= 16) { cx.transfer(ws); ws.clear(); }
+                    }
+                    if (!ws.empty()) cx.transfer(ws);
+                    size_t n_res = 0;
+                    for (uint64_t v : pool_off_of_) if (v != UINT64_MAX) ++n_res;
+                    pool_bytes_total_ = pool_bytes;
+                    pool_on_ = pool_buf_.handle != nullptr;
+                    orig_chunk_.assign(experts.size(), 0);
+                    orig_off_.assign(experts.size(), 0);
+                    fprintf(stderr,
+                        "[ink_vk] expert pool: %.2f MiB claimed device-local, %zu/%zu experts resident (free0=%.2f GiB)\n",
+                        pool_bytes_total_ / 1048576.0, n_res, experts.size(),
+                        free0 / 1073741824.0);
+                }
             }
         }
 
@@ -580,6 +664,14 @@ struct InkVulkanModel {
                 piece_abs.push_back(ps);
             }
         }
+        if (pool_buf_.handle) {
+            vk::Buffer pb;
+            pb.handle = pool_buf_.handle;
+            pb.ptr = nullptr;
+            pb.bytes = pool_bytes_total_;
+            pool_piece_idx_ = (uint16_t)sec4_piece_bufs.size();
+            sec4_piece_bufs.push_back(pb);
+        }
         if (sec4_piece_bufs.size() > kMaxSec4Pieces) {
             err = "Section 4 spans " + std::to_string(sec4_piece_bufs.size()) +
                   " dl-wrap pieces, over the sec4[] descriptor array size (" +
@@ -609,6 +701,12 @@ struct InkVulkanModel {
                       std::to_string(abs_end) + ") does not fit any Vulkan sec4 piece";
                 return false;
             }
+            if (pool_on_ && pool_off_of_[gid] != UINT64_MAX) {
+                orig_chunk_[gid] = experts[gid].chunk_idx;
+                orig_off_[gid] = experts[gid].body_off;
+                experts[gid].chunk_idx = pool_piece_idx_;
+                experts[gid].body_off = pool_off_of_[gid];
+            }
         }
         if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
             fprintf(stderr,
@@ -617,6 +715,64 @@ struct InkVulkanModel {
                     n_sec4_chunks, eff_max_buf / 1073741824.0, overlap / 1048576.0);
         }
         return true;
+    }
+
+    // WuBu Stage B+: frequency-adaptive pool admission (Strata CUDA
+    // STRATA_ADAPT_FETCH analog). Runner feeds per-window routing counts
+    // (gid space). Swap = copy cold body into the evicted resident's pool
+    // slot (same-size only; expert bodies are uniform within a layer) and
+    // flip both InkExpertDev entries. The tape re-records itself: changed
+    // (buffer,offset) descriptors miss the record_graph cache key.
+    size_t adapt_pool_swaps(vk::Context& cx, const std::vector<uint32_t>& freq) {
+        if (!pool_on_ || freq.size() != experts.size()) return 0;
+        uint64_t margin_x100 = 150;
+        if (const char* e = std::getenv("INK_VK_ADAPT_MARGIN_X100"))
+            margin_x100 = std::strtoull(e, nullptr, 10);
+        uint32_t min_hits = 2;
+        if (const char* e = std::getenv("INK_VK_ADAPT_MIN"))
+            min_hits = (uint32_t)std::strtoul(e, nullptr, 10);
+        size_t swaps = 0;
+        const size_t ne = man.c.n_experts;
+        std::vector<vk::Context::Transfer> ws;
+        for (size_t L = 0; L < man.c.n_phys; ++L) {
+            std::vector<uint32_t> res, cold;
+            for (size_t e = 0; e < ne; ++e) {
+                const size_t g = L * ne + e;
+                if (g >= experts.size()) continue;
+                if (pool_off_of_[g] != UINT64_MAX) res.push_back((uint32_t)g);
+                else cold.push_back((uint32_t)g);
+            }
+            std::sort(res.begin(), res.end(),
+                      [&](uint32_t a, uint32_t b) { return freq[a] < freq[b]; });
+            std::sort(cold.begin(), cold.end(),
+                      [&](uint32_t a, uint32_t b) { return freq[a] > freq[b]; });
+            size_t ri = 0;
+            for (uint32_t cg : cold) {
+                if (ri >= res.size()) break;
+                if (freq[cg] < min_hits) break;
+                const uint32_t rg = res[ri];
+                if ((uint64_t)freq[cg] * 100 <= (uint64_t)freq[rg] * margin_x100) break;
+                if (exp_body_bytes_[cg] != exp_body_bytes_[rg]) { ++ri; continue; }
+                const uint64_t slot = pool_off_of_[rg];
+                const uint8_t* srcp = (const uint8_t*)sec4_piece_bufs[orig_chunk_[cg]].ptr + orig_off_[cg];
+                ws.push_back(vk::Context::write(pool_buf_, slot, srcp,
+                                                 (size_t)exp_body_bytes_[cg]));
+                experts[cg].chunk_idx = pool_piece_idx_;
+                experts[cg].body_off = slot;
+                experts[rg].chunk_idx = orig_chunk_[rg];
+                experts[rg].body_off = orig_off_[rg];
+                pool_off_of_[cg] = slot;
+                pool_off_of_[rg] = UINT64_MAX;
+                ++ri;
+                ++swaps;
+            }
+        }
+        if (swaps) {
+            cx.transfer(ws);
+            cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(),
+                                             experts.size() * sizeof(InkExpertDev))});
+        }
+        return swaps;
     }
 
 #ifdef INK_VK_WITH_MODEL_FILE

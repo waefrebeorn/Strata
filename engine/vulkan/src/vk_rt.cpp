@@ -503,6 +503,22 @@ uint64_t Context::vram_free() const {
     return best;
 }
 
+void Context::reserve_vram(uint64_t bytes) {
+    Impl& i = *impl_;
+    for (uint32_t h = 0; h < i.mem_props.memoryHeapCount; ++h) {
+        bool pure_dl = false;
+        for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t)
+            if (i.mem_props.memoryTypes[t].heapIndex == h)
+                pure_dl = pure_dl ||
+                    ((i.mem_props.memoryTypes[t].propertyFlags &
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                     !(i.mem_props.memoryTypes[t].propertyFlags &
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+        if (pure_dl && h < i.heap_reserve.size())
+            i.heap_reserve[h] = std::max<VkDeviceSize>(i.heap_reserve[h], bytes);
+    }
+}
+
 // A memory type whose heap cannot hold  bytes is never the right pick: on small-BAR
 // dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
 // Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus
@@ -1246,26 +1262,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
                 }
                 if (pool_ok) continue;
             }
-            VkMemoryAllocateInfo cmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            cmai.allocationSize = creq.size;
-            cmai.memoryTypeIndex = pick_mem_type(i, creq.memoryTypeBits, creq.size);
-            if (cmai.memoryTypeIndex == UINT32_MAX) {
-                vkDestroyBuffer(i.dev, cb->buf, nullptr);
-                delete cb;
-                ok = false;
-                break;
+            // WuBu fix: poison + re-pick on failure (was: pick once, any
+            // vkAllocate failure killed the mirror -- "host mirror refused"
+            // fatal on a full NVIDIA heap0 when the pick landed t4).
+            uint32_t mt = UINT32_MAX;
+            bool bound_m = false;
+            for (int tries = 0; tries < 8 && !bound_m; ++tries) {
+                mt = pick_mem_type(i, creq.memoryTypeBits, creq.size);
+                if (mt == UINT32_MAX) break;
+                VkMemoryAllocateInfo cmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                cmai.allocationSize = creq.size;
+                cmai.memoryTypeIndex = mt;
+                cb->mem = VK_NULL_HANDLE;
+                if (vkAllocateMemory(i.dev, &cmai, nullptr, &cb->mem) == VK_SUCCESS &&
+                    vkBindBufferMemory(i.dev, cb->buf, cb->mem, 0) == VK_SUCCESS) {
+                    bound_m = true;
+                    break;
+                }
+                if (cb->mem) { vkFreeMemory(i.dev, cb->mem, nullptr); cb->mem = VK_NULL_HANDLE; }
+                const uint32_t ph = i.mem_props.memoryTypes[mt].heapIndex;
+                const VkDeviceSize pu = ph < i.heap_used.size() ? i.heap_used[ph] : 0;
+                if (ph < i.heap_budget.size())
+                    i.heap_budget[ph] = pu + creq.size - 1;
             }
-            if (vkAllocateMemory(i.dev, &cmai, nullptr, &cb->mem) != VK_SUCCESS ||
-                vkBindBufferMemory(i.dev, cb->buf, cb->mem, 0) != VK_SUCCESS) {
+            if (!bound_m) {
                 vkDestroyBuffer(i.dev, cb->buf, nullptr);
                 delete cb;
                 ok = false;
                 break;
             }
             cb->alloc_size = creq.size;
-            cb->mem_type = cmai.memoryTypeIndex;
+            cb->mem_type = mt;
             {
-                uint32_t ch = i.mem_props.memoryTypes[cmai.memoryTypeIndex].heapIndex;
+                uint32_t ch = i.mem_props.memoryTypes[mt].heapIndex;
                 if (ch < i.heap_used.size()) i.heap_used[ch] += creq.size;
             }
             subs.push_back(cb);
