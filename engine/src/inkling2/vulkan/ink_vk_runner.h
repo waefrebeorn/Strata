@@ -1462,8 +1462,8 @@ struct InkVulkanRunner {
                 d.tg[0] = 256;
                 if (cx->has_cooperative_matrix() && std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1') {
                     d.p = &p_lin_f32_cm;
-                    d.grid[0] = (uint32_t)((N + 127) / 128);
-                    d.grid[1] = (uint32_t)((M + 15) / 16);
+                    d.grid[0] = (uint32_t)((N + 63) / 64);
+                    d.grid[1] = (uint32_t)((M + 31) / 32);
                 }
             } else {
                 d.p = &p_lin_f32;
