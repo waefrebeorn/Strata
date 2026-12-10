@@ -472,7 +472,7 @@ private:
 // TF_DFLASH2_SUFFIX tune (MIN_MATCH=6; their MAX_MATCH=128 needs >7 verify windows).
 inline int suffix_draft_ids(const std::vector<int32_t>& hist, int max_d, int32_t* out) {
     const int n = static_cast<int>(hist.size());
-    const int MIN_MATCH = 16, MAX_MATCH_SCAN = 32, WINDOW = 8192;   /* 16: short matches draft garbage on non-periodic text (measured 9/169 accepted, 2x slowdown) */
+    const int MIN_MATCH = 6, MAX_MATCH_SCAN = 32, WINDOW = 8192;   /* MIN6+cap7 (slice2i-f): edit 14/31 identical 1.05x, periodic 41/41 2.31x. Pre-cap MIN6 '2x slowdown' was the M>8 verify flip (slice2i-e), not match quality */
     if (n < MIN_MATCH + 1 || max_d <= 0) return 0;
     const int lo = std::max(0, n - WINDOW);
     for (int m = std::min(MAX_MATCH_SCAN, n - 1); m >= MIN_MATCH; --m) {
