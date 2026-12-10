@@ -2892,7 +2892,7 @@ struct InkVulkanRunner {
                         // vk V1: generic situ kernel covers every codec.
                         { d.p = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        if (M >= kMoePfMinM && std::getenv("INK_VK_MOE_GEMM") && (all_sk_ || all_sf4_)) {
+                        if (M >= kMoePfMinM && ((all_sk_ && !std::getenv("INK_VK_NO_MOE_GEMM") && !std::getenv("INK_VK_MOE_GEMM_NODN")) || (all_sf4_ && (std::getenv("INK_VK_MOE_GEMM_GU") || std::getenv("INK_VK_MOE_GEMM"))))) { // SK default-on (fixed barrier race 2026-12-10); SF4 stays opt-in
                             d.p = all_sk_ ? &p_moe_gu_skgemm : &p_moe_gu_gemm; d.indirect = nullptr;
                             d.grid[0] = 36; d.grid[1] = (uint32_t)(M / 4 + 1024); d.grid[2] = 1;
                         }
@@ -2921,7 +2921,7 @@ struct InkVulkanRunner {
                         // vk V1: generic situ dn kernel covers every codec.
                         d.p = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        if (M >= kMoePfMinM && std::getenv("INK_VK_MOE_GEMM") && (all_sk_ || all_sf4_)) {
+                        if (M >= kMoePfMinM && ((all_sk_ && !std::getenv("INK_VK_NO_MOE_GEMM") && !std::getenv("INK_VK_MOE_GEMM_NOGU")) || (all_sf4_ && (std::getenv("INK_VK_MOE_GEMM_DN") || std::getenv("INK_VK_MOE_GEMM"))))) {
                             d.p = all_sk_ ? &p_moe_dn_skgemm : &p_moe_dn_gemm; d.indirect = nullptr;
                             d.grid[0] = 36; d.grid[1] = (uint32_t)(M / 4 + 1024); d.grid[2] = 1;
                         }

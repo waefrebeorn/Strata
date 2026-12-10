@@ -43,6 +43,7 @@ void main() {
         const uint p = (t < cntb) ? uint(pair_list[off + t0 + t]) : 0u;
         pidsh[t] = p; tksh[t] = p >> 3;
     }
+    barrier(); // pair staging must be visible before xs reads tksh
 
     float ag[4] = float[4](0.0, 0.0, 0.0, 0.0);
     float au[4] = float[4](0.0, 0.0, 0.0, 0.0);

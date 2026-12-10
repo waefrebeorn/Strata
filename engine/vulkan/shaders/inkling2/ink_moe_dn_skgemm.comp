@@ -40,6 +40,7 @@ void main() {
     for (int t = int(tid); t < 32; t += 256) {
         pidsh[t] = (t < cntb) ? uint(pair_list[off + t0 + t]) : 0u;
     }
+    barrier(); // pair staging must be visible before xs reads pidsh
 
     float acc[8];
     for (int i = 0; i < 8; ++i) acc[i] = 0.0;
