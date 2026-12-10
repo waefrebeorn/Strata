@@ -840,8 +840,11 @@ struct InkVulkanRunner {
             b_meta_s_ = cx->alloc_device(16 * 4);
             fprintf(stderr, "[ink_vk] copy lane: ON (segmented decode)\n");
         }
-        doorbell_on_ = mod->pool_on_ && std::getenv("INK_VK_DOORBELL") &&
-                       std::getenv("INK_VK_DOORBELL")[0] == '1';
+        // Doorbell default ON with pool (measured +10% decode on correct base
+        // 2026-12-10; was neutral on the broken zero-expert base). INK_VK_DOORBELL=0 off.
+        doorbell_on_ = mod->pool_on_;
+        if (const char* e = std::getenv("INK_VK_DOORBELL"))
+            doorbell_on_ = (e[0] != '0') && mod->pool_on_;
         if (doorbell_on_) {
             copylane_on_ = false;
             b_mirror_ = cx->alloc((size_t)c.n_visits * 40 * 4);
