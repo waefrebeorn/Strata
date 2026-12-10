@@ -2938,6 +2938,19 @@ double Context::wait_keep(Recorded& r) {
     vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
     --i.tapes_in_flight;
     const double gpu = now_s() - r.t_submit;
+    if (r.qpool) {  // TIME_GRAPH harvest (WuBu): doorbell replays also accumulate
+        VkQueryPool qpool = (VkQueryPool)r.qpool;
+        std::vector<uint64_t> ts(r.names.size() + 1, 0);
+        vkGetQueryPoolResults(i.dev, qpool, 0, (uint32_t)ts.size(),
+                              ts.size() * sizeof(uint64_t), ts.data(),
+                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        const double period = i.props.limits.timestampPeriod;
+        for (size_t k = 0; k < r.names.size(); ++k) {
+            const double ns = (double)(ts[k + 1] - ts[k]) * period;
+            g_dispatch_ns[r.names[k]] += ns;
+            g_dispatch_n[r.names[k]] += 1;
+        }
+    }
     vkDestroyFence(i.dev, fence, nullptr);
     r.fence = nullptr;
     return gpu;
