@@ -499,9 +499,9 @@ struct InkVulkanRunner {
         p_moe_dn_cm     = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_dn_cm") : p_moe_gu_pf;
         p_moe_gu_cm_m1  = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_gu_cm_m1") : p_moe_gu_pf;
         p_moe_dn_cm_m1  = cx->has_cooperative_matrix() ? cx->pipeline(lib_moe, "ink_moe_dn_cm_m1") : p_moe_gu_pf;
-        p_moe_gu_reg    = cx->pipeline(lib_moe, "ink_moe_gu_reg");  // slice3m: register-reuse dp4a-structure (opt-in)
+        p_moe_gu_reg    = cx->has_shader_integer_dot_product() ? cx->pipeline(lib_moe, "ink_moe_gu_reg") : p_moe_gu_pf;  // slice3m DP4A (opt-in)
         p_q8_act        = cx->pipeline(lib_moe, "ink_q8_act");
-        p_moe_dn_reg    = cx->pipeline(lib_moe, "ink_moe_dn_reg");
+        p_moe_dn_reg    = cx->has_shader_integer_dot_product() ? cx->pipeline(lib_moe, "ink_moe_dn_reg") : p_moe_gu_pf;
         p_moe_gu_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_gu_gemm");
         p_moe_dn_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_dn_gemm");
         p_moe_gu_skgemm = cx->pipeline(lib_moe_pf, "ink_moe_gu_skgemm");

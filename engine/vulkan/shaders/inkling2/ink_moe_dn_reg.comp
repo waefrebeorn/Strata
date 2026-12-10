@@ -17,12 +17,18 @@ int sx8(uint b) { int v = int(b); return v < 128 ? v : v - 256; }
 ivec4 i8x4(uint w) {
     return ivec4(sx8(w & 255u), sx8((w >> 8) & 255u), sx8((w >> 16) & 255u), sx8((w >> 24) & 255u));
 }
-// Q2_0 packed 16-bit chunk (8 elems, 2 bits each, low first): codes (q-1).
-void q2codes(uint p16, out ivec4 w0, out ivec4 w1) {
-    w0 = ivec4(int(p16 & 3u) - 1, int((p16 >> 2) & 3u) - 1,
-               int((p16 >> 4) & 3u) - 1, int((p16 >> 6) & 3u) - 1);
-    w1 = ivec4(int((p16 >> 8) & 3u) - 1, int((p16 >> 10) & 3u) - 1,
-               int((p16 >> 12) & 3u) - 1, int((p16 >> 14) & 3u) - 1);
+// Q2_0 packed 16-bit chunk (8 elems, 2 bits each, low first): expand the
+// 2-bit codes (q in 0..3) to packed byte words for DP4A. Value = (q-1)*d*ad
+// handled host-side of the dot via the ones-dot (activation sum) subtraction.
+void q2expand(uint p16, out uint w0w, out uint w1w) {
+    w0w = uint(bitfieldExtract(int(p16), 0, 2))
+        | (uint(bitfieldExtract(int(p16), 2, 2)) << 8)
+        | (uint(bitfieldExtract(int(p16), 4, 2)) << 16)
+        | (uint(bitfieldExtract(int(p16), 6, 2)) << 24);
+    w1w = uint(bitfieldExtract(int(p16), 8, 2))
+        | (uint(bitfieldExtract(int(p16), 10, 2)) << 8)
+        | (uint(bitfieldExtract(int(p16), 12, 2)) << 16)
+        | (uint(bitfieldExtract(int(p16), 14, 2)) << 24);
 }
 
 void main() {
@@ -59,17 +65,20 @@ void main() {
             const uint b01 = r1b + qb * 18u;
             const float d0 = SEC4HF(c, b00);
             const float d1 = SEC4HF(c, b01);
-            ivec4 w00, w01, w10, w11;
-            q2codes(uint(S4B(c, b00 + 2u + l4 * 2u)) | (uint(S4B(c, b00 + 3u + l4 * 2u)) << 8), w00, w01);
-            q2codes(uint(S4B(c, b01 + 2u + l4 * 2u)) | (uint(S4B(c, b01 + 3u + l4 * 2u)) << 8), w10, w11);
+            uint cw0, cw1, uw0, uw1;
+            q2expand(uint(S4B(c, b00 + 2u + l4 * 2u)) | (uint(S4B(c, b00 + 3u + l4 * 2u)) << 8), cw0, cw1);
+            q2expand(uint(S4B(c, b01 + 2u + l4 * 2u)) | (uint(S4B(c, b01 + 3u + l4 * 2u)) << 8), uw0, uw1);
             for (int i = 0; i < 8; ++i) {
                 if (i >= mm) break;
                 const uint ab = (pid[i] * 36u + qb) * 9u;
                 const float ad = uintBitsToFloat(act[ab]);
-                const vec4 xa0 = vec4(i8x4(act[ab + 1u + l4 * 2u]));
-                const vec4 xa1 = vec4(i8x4(act[ab + 2u + l4 * 2u]));
-                a0[i] = fma(d0 * ad, dot(vec4(w00), xa0) + dot(vec4(w01), xa1), a0[i]);
-                a1[i] = fma(d1 * ad, dot(vec4(w10), xa0) + dot(vec4(w11), xa1), a1[i]);
+                const uint xa0w = act[ab + 1u + l4 * 2u];
+                const uint xa1w = act[ab + 2u + l4 * 2u];
+                const int xsum = dotPacked4x8EXT(0x01010101, int(xa0w)) + dotPacked4x8EXT(0x01010101, int(xa1w));
+                const int is0 = dotPacked4x8EXT(int(cw0), int(xa0w)) + dotPacked4x8EXT(int(cw1), int(xa1w)) - xsum;
+                const int is1 = dotPacked4x8EXT(int(uw0), int(xa0w)) + dotPacked4x8EXT(int(uw1), int(xa1w)) - xsum;
+                a0[i] = fma(d0 * ad, float(is0), a0[i]);
+                a1[i] = fma(d1 * ad, float(is1), a1[i]);
             }
         }
         for (int i = 0; i < 8; ++i) {

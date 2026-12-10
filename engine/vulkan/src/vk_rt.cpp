@@ -104,6 +104,7 @@ struct Context::Impl {
                                             // weights stream cannot over-commit)
     VkDeviceSize max_storage_range = 0;
     bool coopmat = false;
+    bool sidot = false;  // shaderIntegerDotProduct (OpSDot / DP4A)
     uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
     uint32_t device_local_host_visible_type = UINT32_MAX;
     uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
@@ -329,6 +330,12 @@ Context::Context() : impl_(new Impl) {
     bool ssc_ext = false;
     for (const char* h : have_exts) ssc_ext = ssc_ext || std::strcmp(h, "VK_EXT_subgroup_size_control") == 0;
     if (ssc_ext) { sscf.pNext = f2.pNext; f2.pNext = &sscf; }
+    // shaderIntegerDotProduct (OpSDotKHR / DP4A): core since Vulkan 1.2 (the
+    // instance apiVersion), chained unconditionally and queried like the rest;
+    // sidot records support so DP4A kernels gate creation on it.
+    VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR idpf{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR};
+    idpf.pNext = f2.pNext; f2.pNext = &idpf;
     vkGetPhysicalDeviceFeatures2(i.phys, &f2);
     // The chain now holds every feature the device offers and is enabled as is
     // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
@@ -362,6 +369,7 @@ Context::Context() : impl_(new Impl) {
     defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
         i.coopmat = cm.cooperativeMatrix == VK_TRUE;
 #endif
+        i.sidot = idpf.shaderIntegerDotProduct == VK_TRUE;
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -505,6 +513,7 @@ Context::~Context() {
 
 std::string Context::device_name() const { return impl_->props.deviceName; }
 bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
+bool Context::has_shader_integer_dot_product() const { return impl_->sidot; }
 int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
 uint64_t Context::physical_memory_bytes() const {
     return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
