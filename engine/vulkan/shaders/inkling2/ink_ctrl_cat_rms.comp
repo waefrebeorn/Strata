@@ -1,4 +1,6 @@
 // ink_ctrl_cat_rms.comp - grid (M,1,1), 256 threads
+// WuBu v2: pass-1 values kept in registers (9/thread) -- no cur/msg re-read
+// in the write pass. Same math and reduction order as v1.
 layout(local_size_x = 256) in;
 layout(set=0, binding=0) readonly buffer CurB { float cur[]; };
 layout(set=0, binding=1) readonly buffer MsgB { float msg[]; };
@@ -8,17 +10,26 @@ void main() {
     const uint m = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
     const uint off = uint(m) * INK_D;
+    float cvs[9], mvs[9];
     float ssc = 0.0, ssm = 0.0;
-    for (uint d = tid; d < INK_D; d += 256) {
-        const float cv = cur[off + d], mv = msg[off + d];
-        ssc += cv * cv;
-        ssm += mv * mv;
+    for (uint i = 0u; i < 9u; ++i) {
+        const uint d = tid + i * 256u;
+        float cv = 0.0, mv = 0.0;
+        if (d < uint(INK_D)) {
+            cv = cur[off + d]; mv = msg[off + d];
+            ssc += cv * cv;
+            ssm += mv * mv;
+        }
+        cvs[i] = cv; mvs[i] = mv;
     }
     const float invc = inversesqrt(ops_tg_sum(ssc, tid, 256u) / float(INK_D) + INK_RMS_EPS);
     const float invm = inversesqrt(ops_tg_sum(ssm, tid, 256u) / float(INK_D) + INK_RMS_EPS);
     const uint dst = uint(m) * (2u * INK_D);
-    for (uint d = tid; d < INK_D; d += 256) {
-        cat[dst + d] = cur[off + d] * invc;
-        cat[dst + INK_D + d] = msg[off + d] * invm;
+    for (uint i = 0u; i < 9u; ++i) {
+        const uint d = tid + i * 256u;
+        if (d < uint(INK_D)) {
+            cat[dst + d] = cvs[i] * invc;
+            cat[dst + INK_D + d] = mvs[i] * invm;
+        }
     }
 }
