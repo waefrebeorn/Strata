@@ -1349,10 +1349,6 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             // the 4-tap window flushes (measured: MIN6 edit tok2 flip + resync).
             // Ring fast-path arms only M<=8. Rounds re-draft; periodic cost ~0%.
             if (nd > 7) nd = 7;
-            // Verify window cap (M<=8): larger verify batches flip tokens (measured:
-            // MIN6 edit tok2, resync-after; cap7 identical) -- rollback ring arms only
-            // for M<=8 and generic rollback does not replay accepted tokens. Rounds
-            // re-draft; periodic cost ~3% (2.24x vs 2.31x uncapped).
             if (nd > 0) {
                 backend.snapshot_slot(rq.slot);
                 batch.clear();
