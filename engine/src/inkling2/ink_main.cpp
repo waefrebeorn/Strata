@@ -16,6 +16,9 @@
 #include "ink_backend.h"
 #include "ink_batch.h"
 #include "ink_manifest.h"
+#ifdef INKLING_ENABLE_VULKAN
+extern "C" int ink_nb_bench(const char* path, int prompt_len, int gen_len, const char* shdir);
+#endif
 #include "ink_serve.h"
 #include "ink_tail_kl.h"
 #include "ink_vision.h"
@@ -1442,6 +1445,24 @@ int main(int argc, char** argv) {
         }
         return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
     }
+#ifdef INKLING_ENABLE_VULKAN
+    if (mode_bench) {
+        /* Nanbeige (dense looped) runs on the strata-vk nb runner, not the
+         * inkling backend: arch is probed from the GGUF header up front. */
+        bool is_nb = false;
+        try {
+            auto gm = strata::GgufModel::open(cfg.model_path);
+            const auto* av = gm.meta().get("general.architecture");
+            is_nb = av && av->s == "nanbeige";
+        } catch (const std::exception&) {
+        }
+        if (is_nb) {
+            const char* envd = std::getenv("INK_VK_SHADER_DIR");
+            return ink_nb_bench(cfg.model_path.c_str(), bench_prompt, bench_gen,
+                                envd && *envd ? envd : "engine/vulkan/shaders/inkling2");
+        }
+    }
+#endif
     if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit);
 
     if (cfg.model_path.empty()) {

@@ -1,0 +1,15 @@
+// nb_silu_mul.comp — y[i] = silu(gate[i]) * up[i]. FFN_PAR(SILU) for Nanbeige.
+// Bindings: 0 Gate (ro), 1 Up (ro), 2 Y (rw). PC: N.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer GB { float g[]; };
+layout(set=0, binding=1) readonly buffer UB { float u[]; };
+layout(set=0, binding=2) buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; } pc;
+
+void main() {
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.N) return;
+    const float x = g[i];
+    const float silu = x / (1.0 + exp(-x));
+    y[i] = silu * u[i];
+}

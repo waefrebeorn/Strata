@@ -1,0 +1,59 @@
+// nb_attn1.comp — Nanbeige decode attention for a single query token.
+// Grid: one workgroup per Q head (n_head). Cache layout [pos][n_kv*hd].
+// PC: len (valid positions), n_head, n_kv, hd, scale bits-as-float.
+// Bindings: 0 Q (ro), 1 Kcache (ro), 2 Vcache (ro), 3 Out (rw) [n_head*hd]
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer QB { float q[]; };
+layout(set=0, binding=1) readonly buffer KCB { float kc[]; };
+layout(set=0, binding=2) readonly buffer VCB { float vc[]; };
+layout(set=0, binding=3) buffer OB { float o[]; };
+layout(push_constant) uniform PC { int len; int n_head; int n_kv; int hd; float scale; int pad0; int pad1; int pad2; } pc;
+
+shared float sq[128];
+shared float sh[128];
+shared float acc[128];
+shared float red[2];
+
+float wg_sum(float v, int tid) {
+    sh[tid] = v;
+    barrier();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    return sh[0];
+}
+
+void main() {
+    const int h = int(gl_WorkGroupID.x);
+    const int tid = int(gl_LocalInvocationIndex.x);
+    if (h >= pc.n_head) return;
+    if (tid < pc.hd) sq[tid] = q[h * pc.hd + tid];
+    barrier();
+    const int group = pc.n_head / pc.n_kv;
+    const int kvh = h / group;
+    const int kstride = pc.n_kv * pc.hd;
+    float m = -1e30;
+    float l = 0.0;
+    if (tid < pc.hd) acc[tid] = 0.0;
+    barrier();
+    for (int t = 0; t < pc.len; ++t) {
+        const int koff = t * kstride + kvh * pc.hd;
+        float partial = (tid < pc.hd) ? sq[tid] * kc[koff + tid] : 0.0;
+        float score = wg_sum(partial, tid) * pc.scale;
+        if (tid == 0) red[0] = score;
+        barrier();
+        score = red[0];
+        const float m2 = max(m, score);
+        const float alpha = exp(m - m2);
+        const float w = exp(score - m2);
+        if (tid == 0) { red[0] = m2; red[1] = l * alpha + w; }
+        barrier();
+        m = red[0];
+        l = red[1];
+        if (tid < pc.hd) acc[tid] = acc[tid] * alpha + w * vc[koff + tid];
+        barrier();
+    }
+    const float inv = l > 0.0 ? 1.0 / l : 0.0;
+    if (tid < pc.hd) o[h * pc.hd + tid] = acc[tid] * inv;
+}

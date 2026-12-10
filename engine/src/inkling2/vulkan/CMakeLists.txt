@@ -11,6 +11,7 @@ endif()
 
 add_library(strata_inkling_vulkan STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ink_vk_backend.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/ink_nb_main.cpp"
 )
 target_include_directories(strata_inkling_vulkan PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"

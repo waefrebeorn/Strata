@@ -22,7 +22,7 @@ namespace nb_detail {
 
 struct NbGeom {
     int n_layer_phys = 0, n_loops = 1, d_model = 0, d_ff = 0;
-    int n_head = 0, n_kv_head = 0, head_dim = 0, rope_dim = 0;
+    int n_head = 0, n_kv_head = 0, head_dim = 0, head_dim_v = 0, rope_dim = 0;
     float rope_base = 0.f, eps = 1e-6f;
     int64_t ctx_len = 0, vocab = 0;
     bool skip_loop_final_norm = false;
@@ -55,7 +55,8 @@ inline bool probe_nanbeige(const strata::GgufModel& model, NbGeom& g, std::strin
         err = "nanbeige: missing/invalid geometry keys";
         return false;
     }
-    g.head_dim = g.d_model / g.n_head;
+    g.head_dim = (int) num("nanbeige.attention.key_length", g.d_model / g.n_head);
+    g.head_dim_v = (int) num("nanbeige.attention.value_length", g.head_dim);
     const strata::TensorInfo* emb = model.find("token_embd.weight");
     if (!emb || emb->shape.size() < 2) { err = "nanbeige: missing token_embd.weight"; return false; }
     g.vocab = (int64_t) emb->shape[1];
