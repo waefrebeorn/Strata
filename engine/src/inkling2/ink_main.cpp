@@ -251,6 +251,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     uint64_t ids_fp = 1469598103934665603ull;
     int ids_n = 0;
     std::vector<int32_t> gen_ids; // --gen-out payload (parallel=1 plain loop semantics)
+    // gen-out completeness: prefill argmax is generate-token 0 (ids_fp excludes it by design).
+    if (gen_out && P >= 1) gen_ids.push_back(next_tok[0]);
     auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; gen_ids.push_back(t); };
     int total_gen = 0;
     if (use_dspark && P == 1) {
