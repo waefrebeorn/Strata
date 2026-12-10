@@ -1,0 +1,92 @@
+// ink_moe_gu_gemm.comp - WuBu: grouped-GEMM prefill for SF4 experts.
+// Same bindings/plan semantics as ink_moe_gu_situ, but tiles instead of
+// per-row loops: block = 32 ff-rows x 32 tokens of one expert, K tiles of
+// 32 staged in shared (SF4 dequantized once per tile element). Lane owns
+// one token, subgroup owns 4 ff-rows (8 body rows gate/up interleaved).
+// grid.x = 1152/32 = 36, grid.y = token blocks walked over ucnt.
+// SF4 only (gu_code 15); runner selects this only when all experts are SF4.
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+
+shared float xs[32][33];
+shared float ws[64][32];
+shared uint pidsh[32];
+shared uint tksh[32];
+
+float sf4_elem(int c, uint brow, uint kk, uint p_base, uint s_base, float outer) {
+    const uint b = kk >> 4;
+    const uint j = kk & 15u;
+    const uint packed = SEC4U32(c, p_base + brow * 1152u + b * 8u + (j >> 3) * 4u);
+    const float sc = ops_fp8_e4m3_to_f32(uint(S4B(c, s_base + brow * 144u + b))) * outer;
+    return moe_e2m1((packed >> ((j & 7u) * 4u)) & 15u) * sc;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const int gy = int(gl_WorkGroupID.y);
+    const int nu = int(meta[0]);
+    // walk ucnt to find (expert, token block)
+    int e = -1, tokblk = 0, acc_b = 0;
+    for (int i = 0; i < nu; ++i) {
+        const int nb = (ucnt[i] + 31) >> 5;
+        if (gy < acc_b + nb) { e = i; tokblk = gy - acc_b; break; }
+        acc_b += nb;
+    }
+    if (e < 0) return;
+    const int exp = uexp[e], off = uoff[e], n = ucnt[e];
+    const uint gu_code = ED_GU(exb, exp);
+    if (gu_code != 15u) return; // runner guarantees SF4-only selection
+    const int c = int(ED_CHUNK(exb, exp));
+    const uint body = ED_BODY(exb, exp);
+    const int r0 = int(gl_WorkGroupID.x) * 32; // ff row block
+    const int t0 = tokblk * 32;
+    const int cntb = min(32, n - t0);
+
+    for (int t = int(tid); t < 32; t += 256) {
+        const uint p = (t < cntb) ? uint(pair_list[off + t0 + t]) : 0u;
+        pidsh[t] = p; tksh[t] = p >> 3;
+    }
+
+    float ag[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float au[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    const float outer = SEC4F32(c, body) / SEC4F32(c, body + 4);
+    const uint p_base = body + 16;
+    const uint s_base = p_base + 2654208;
+
+    for (int k0 = 0; k0 < 2304; k0 += 32) {
+        for (int i = int(tid); i < 32 * 32; i += 256) {
+            const int t = i >> 5, kk = i & 31;
+            xs[t][kk] = (t < cntb) ? x_in[tksh[t] * 2304u + uint(k0 + kk)] : 0.0;
+        }
+        for (int i = int(tid); i < 64 * 32; i += 256) {
+            const int br = i >> 5, kk = i & 31;
+            ws[br][kk] = sf4_elem(c, uint(2 * r0 + br), uint(k0 + kk), p_base, s_base, outer);
+        }
+        barrier();
+        if (int(lane) < cntb) {
+            const int myr = int(sg) * 4;
+            for (int kk = 0; kk < 32; ++kk) {
+                const float xv = xs[lane][kk];
+                for (int i = 0; i < 4; ++i) {
+                    ag[i] = fma(ws[2 * (myr + i)][kk], xv, ag[i]);
+                    au[i] = fma(ws[2 * (myr + i) + 1][kk], xv, au[i]);
+                }
+            }
+        }
+        barrier();
+    }
+    if (int(lane) < cntb) {
+        const int myr = int(sg) * 4;
+        for (int i = 0; i < 4; ++i) {
+            const int r = r0 + myr + i;
+            h_act[pidsh[lane] * 1152u + uint(r)] = situ_act(ag[i], au[i]);
+        }
+    }
+}

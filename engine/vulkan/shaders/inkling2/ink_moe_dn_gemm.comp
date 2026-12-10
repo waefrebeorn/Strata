@@ -1,0 +1,87 @@
+// ink_moe_dn_gemm.comp - WuBu: grouped-GEMM prefill for SF4 experts (down).
+// Same bindings/plan semantics as ink_moe_dn. Block = 32 output-row-pairs
+// (64 body rows) x 32 tokens of one expert, K tiles of 32 over h_act.
+// Lane owns one token, subgroup owns 8 output rows. SF4 only (dn_code 15).
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
+
+shared float xs[32][33];
+shared float ws[64][32];
+shared uint pidsh[32];
+
+float sf4_elem_dn(int c, uint brow, uint kk, uint p_base, uint s_base, float outer) {
+    const uint b = kk >> 4;
+    const uint j = kk & 15u;
+    const uint packed = SEC4U32(c, p_base + brow * 576u + b * 8u + (j >> 3) * 4u);
+    const float sc = ops_fp8_e4m3_to_f32(uint(S4B(c, s_base + brow * 72u + b))) * outer;
+    return moe_e2m1((packed >> ((j & 7u) * 4u)) & 15u) * sc;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const int gy = int(gl_WorkGroupID.y);
+    const int nu = int(meta[0]);
+    int e = -1, tokblk = 0, acc_b = 0;
+    for (int i = 0; i < nu; ++i) {
+        const int nb = (ucnt[i] + 31) >> 5;
+        if (gy < acc_b + nb) { e = i; tokblk = gy - acc_b; break; }
+        acc_b += nb;
+    }
+    if (e < 0) return;
+    const int exp = uexp[e], off = uoff[e], n = ucnt[e];
+    const uint dn_code = ED_DN(exb, exp);
+    if (dn_code != 15u) return; // runner guarantees SF4-only selection
+    const int c = int(ED_CHUNK(exb, exp));
+    const uint body = ED_BODY(exb, exp);
+    const uint dn_off = ED_DNOFF(exb, exp);
+    const int rp0 = int(gl_WorkGroupID.x) * 32; // row-pair block (64 body rows)
+    const int t0 = tokblk * 32;
+    const int cntb = min(32, n - t0);
+
+    for (int t = int(tid); t < 32; t += 256) {
+        pidsh[t] = (t < cntb) ? uint(pair_list[off + t0 + t]) : 0u;
+    }
+
+    float acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0;
+
+    const float outer = SEC4F32(c, body + 8) / SEC4F32(c, body + 12);
+    const uint p_base = body + dn_off;
+    const uint s_base = p_base + 1327104;
+
+    for (int k0 = 0; k0 < 1152; k0 += 32) {
+        for (int i = int(tid); i < 32 * 32; i += 256) {
+            const int t = i >> 5, kk = i & 31;
+            xs[t][kk] = (t < cntb) ? h_act[pidsh[t] * 1152u + uint(k0 + kk)] : 0.0;
+        }
+        for (int i = int(tid); i < 64 * 32; i += 256) {
+            const int br = i >> 5, kk = i & 31;
+            ws[br][kk] = sf4_elem_dn(c, uint(2 * rp0 + br), uint(k0 + kk), p_base, s_base, outer);
+        }
+        barrier();
+        if (int(lane) < cntb) {
+            const int myr = int(sg) * 8;
+            for (int kk = 0; kk < 32; ++kk) {
+                const float xv = xs[lane][kk];
+                for (int i = 0; i < 8; ++i)
+                    acc[i] = fma(ws[myr + i][kk], xv, acc[i]);
+            }
+        }
+        barrier();
+    }
+    if (int(lane) < cntb) {
+        const int myr = int(sg) * 8;
+        const float rw = topk_w[pidsh[lane]];
+        for (int i = 0; i < 8; ++i) {
+            const int row = 2 * rp0 + myr + i;
+            y_pairs[pidsh[lane] * 2304u + uint(row)] = acc[i] * rw;
+        }
+    }
+}

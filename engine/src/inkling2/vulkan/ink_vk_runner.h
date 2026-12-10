@@ -171,6 +171,8 @@ struct InkVulkanRunner {
     // prefill, M1 Max), RADV GFX1201 (+14% prefill, RX 9070) and NVIDIA (+11% prefill, RTX 5060 Ti); elsewhere these
     // alias the 4-token pipelines.
     vk::Pipeline p_moe_gu_pf, p_moe_dn_pf;
+    vk::Pipeline p_moe_gu_gemm, p_moe_dn_gemm;
+    bool all_sf4_ = false;
     // MOE_TB 1 build of the generic pair, for M == 1 decode: one (token, expert) pair per expert
     // means the 4-token register block is dead weight. Bound on RADV GFX1201 (M=1 decode +7%) and
     // NVIDIA (RTX 5060 Ti decode +4%), byte-identical dumps; elsewhere these alias the 4-token pipelines.
@@ -481,6 +483,18 @@ struct InkVulkanRunner {
         p_moe_dn        = cx->pipeline(lib_moe, "ink_moe_dn");
         const bool moe_pf8 = is_apple10 || is_nvidia || cx->device_name().find("GFX1201") != std::string::npos;
         p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
+        p_moe_gu_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_gu_gemm");
+        p_moe_dn_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_dn_gemm");
+        { all_sf4_ = !mod->experts.empty();
+          int c15 = 0, c16 = 0, c20 = 0, coth = 0;
+          for (const auto& e : mod->experts) {
+            if (e.gu_code == 15 && e.dn_code == 15) ++c15;
+            else if (e.gu_code == 16 || e.dn_code == 16) ++c16;
+            else if (e.gu_code == 20 || e.dn_code == 20) ++c20;
+            else ++coth;
+            if (e.gu_code != 15 || e.dn_code != 15) all_sf4_ = false;
+          }
+          fprintf(stderr, "[ink_vk] expert codes: sf4=%d mx8=%d gguf=%d other=%d all_sf4=%d\n", c15, c16, c20, coth, (int)all_sf4_); }
         p_moe_dn_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_dn") : p_moe_dn;
         const bool moe_m1 = is_radv || is_nvidia;
         p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
@@ -2872,6 +2886,10 @@ struct InkVulkanRunner {
                         // vk V1: generic situ kernel covers every codec.
                         { d.p = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
+                        if (all_sf4_ && M >= kMoePfMinM && std::getenv("INK_VK_MOE_GEMM")) {
+                            d.p = &p_moe_gu_gemm; d.indirect = nullptr;
+                            d.grid[0] = 36; d.grid[1] = (uint32_t)(M / 4 + 1024); d.grid[2] = 1;
+                        }
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
@@ -2897,6 +2915,10 @@ struct InkVulkanRunner {
                         // vk V1: generic situ dn kernel covers every codec.
                         d.p = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
+                        if (all_sf4_ && M >= kMoePfMinM && std::getenv("INK_VK_MOE_GEMM")) {
+                            d.p = &p_moe_dn_gemm; d.indirect = nullptr;
+                            d.grid[0] = 36; d.grid[1] = (uint32_t)(M / 4 + 1024); d.grid[2] = 1;
+                        }
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),

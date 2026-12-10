@@ -915,7 +915,11 @@ struct InkVulkanModel {
         if (!mf.read_section1(sec1, err)) return false;
 
         const size_t n_total = (size_t)man.c.n_phys * (size_t)man.c.n_experts;
-        const bool force_sk = (std::getenv("INK_VK_FORCE_SK_TRANSCODE") && std::getenv("INK_VK_FORCE_SK_TRANSCODE")[0] == '1');
+        // WuBu correctness: GGUF_RAW MoE bodies hit the empty gguf_w13/gguf_w2
+        // stubs in ink_moe_common.glsl (upstream port deferred) and emit ZERO
+        // expert contributions. Transcode is therefore the default; set
+        // INK_VK_FORCE_SK_TRANSCODE=0 to re-enable the (broken) native path.
+        const bool force_sk = !(std::getenv("INK_VK_FORCE_SK_TRANSCODE") && std::getenv("INK_VK_FORCE_SK_TRANSCODE")[0] == '0');
         const auto& raw_dir = mf.expert_directory();
         std::vector<strata::artifact::StrataExpertEntry> adj_dir;
         ink2::transcode::plan_transcoded_expert_directory(mf, adj_dir);
