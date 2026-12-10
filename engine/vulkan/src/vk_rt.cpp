@@ -2567,12 +2567,17 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     if (count == (size_t)-1 || count > ds.size()) count = ds.size();
     if (std::getenv("VK_RT_STEP") && count > 1) {
         double t = 0;
+        const bool slowdbg = std::getenv("VK_RT_SLOWDBG") != nullptr;
         for (size_t k = 0; k < count; ++k) {
             fprintf(stderr, "[step] k=%zu pipe=%s\n", k,
                     ds[k].p ? ds[k].p->name.c_str() : "(null)");
             fflush(stderr);
             std::vector<Dispatch> one{ds[k]};
-            t += run_graph(one, 1);
+            const double dt = run_graph(one, 1);
+            if (slowdbg && dt > 0.02)
+                fprintf(stderr, "[stepdbg] k=%zu %s %.1f ms\n", k,
+                        ds[k].p ? ds[k].p->name.c_str() : "(null)", dt * 1e3);
+            t += dt;
         }
         return t;
     }
@@ -2885,18 +2890,12 @@ double Context::wait(Recorded& r) {    if (!r.cb) return 0;
             }
             if (stalls == 0 && g_watch_ucnt) {
                 uint32_t meta[16] = {0}, uc[128] = {0}, ue[128] = {0};
-                if (g_watch_ucnt->ptr && g_watch_uexp->ptr && g_watch_meta->ptr) {
-                    memcpy(meta, g_watch_meta->ptr, sizeof(meta));
-                    memcpy(uc, g_watch_ucnt->ptr, sizeof(uc));
-                    memcpy(ue, g_watch_uexp->ptr, sizeof(ue));
-                } else {
-                    fprintf(stderr, "[waitdbg] MIDHANG no host ptr ucnt=%p uexp=%p meta=%p\n",
-                            g_watch_ucnt->ptr, g_watch_uexp->ptr, g_watch_meta->ptr);
-                    fflush(stderr);
-                }
-                fprintf(stderr, "[waitdbg] MIDHANG meta0=%u meta2=%u ucnt[0..15]=", meta[0], meta[2]);
+                transfer({read(*g_watch_meta, 0, meta, sizeof(meta)),
+                          read(*g_watch_ucnt, 0, uc, sizeof(uc)),
+                          read(*g_watch_uexp, 0, ue, sizeof(ue))});
+                fprintf(stderr, "[waitdbg] MIDHANG meta0=%u ucnt0..15=", meta[0]);
                 for (int a = 0; a < 16; ++a) fprintf(stderr, "%u,", uc[a]);
-                fprintf(stderr, " uexp[0..15]=");
+                fprintf(stderr, " uexp0..15=");
                 for (int a = 0; a < 16; ++a) fprintf(stderr, "%u,", ue[a]);
                 fprintf(stderr, "\n");
                 fflush(stderr);
@@ -2917,9 +2916,13 @@ double Context::wait(Recorded& r) {    if (!r.cb) return 0;
                               ts.size() * sizeof(uint64_t), ts.data(),
                               sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
         const double period = i.props.limits.timestampPeriod;
+        const bool slowdbg = std::getenv("VK_RT_SLOWDBG") != nullptr;
         for (size_t k = 0; k < r.names.size(); ++k) {
-            g_dispatch_ns[r.names[k]] += (double)(ts[k + 1] - ts[k]) * period;
+            const double ns = (double)(ts[k + 1] - ts[k]) * period;
+            g_dispatch_ns[r.names[k]] += ns;
             g_dispatch_n[r.names[k]] += 1;
+            if (slowdbg && ns > 20e6)
+                fprintf(stderr, "[slowdbg] k=%zu %s %.1f ms\n", k, r.names[k].c_str(), ns / 1e6);
         }
     }
     vkDestroyFence(i.dev, fence, nullptr);

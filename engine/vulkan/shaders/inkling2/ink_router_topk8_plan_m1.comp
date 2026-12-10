@@ -9,7 +9,7 @@ layout(set=0, binding=5) writeonly buffer UOff { int uo[]; };
 layout(set=0, binding=6) writeonly buffer UCnt { int uc[]; };
 layout(set=0, binding=7) writeonly buffer PairL { int pl[]; };
 layout(set=0, binding=8) writeonly buffer Meta { uint mt[]; };
-layout(push_constant) uniform PC { float route_scale; } pc;
+layout(push_constant) uniform PC { float route_scale; int base; } pc;
 
 shared float sh_prob[128];
 shared float sh_gm[128];
@@ -51,7 +51,7 @@ void main() {
         for (int k = 0; k < 8; ++k) {
             ti[k] = sh_sel[k];
             tw[k] = pw[k] * inv;
-            ue[k] = sh_sel[k];
+            ue[k] = sh_sel[k] + pc.base;
             uo[k] = k;
             uc[k] = 1;
             pl[k] = k;

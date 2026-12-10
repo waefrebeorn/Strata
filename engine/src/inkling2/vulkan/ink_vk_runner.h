@@ -29,6 +29,7 @@
 
 #include "strata/core/ink_draft_rule.hpp"
 #include "ink_vk_common.h"
+#include "ink_moe_grid_tables.h"
 #include "ink_vk_m5max_cfg.h"
 #include "ink_vk_dflash2.h"
 #include "ink_vk_vision.h"
@@ -330,11 +331,12 @@ struct InkVulkanRunner {
                 const int nu = std::max(0, std::min<int>((int)meta[0], c.top_k));
                 std::vector<int> routed, res_i, cold_i;
                 for (int i = 0; i < nu; ++i) {
-                    const int e = uexp[i];
+                    const int g = uexp[i]; // global expert id (plan base)
+                    const int e = g - ip * c.n_experts;
                     if (e < 0 || e >= c.n_experts || ip < 0) { cold_i.push_back(i); continue; }
                     routed.push_back(e);
                     const bool res =
-                        mod->pool_off_of_[(size_t)ip * c.n_experts + e] != ~0ull;
+                        mod->pool_off_of_[(size_t)g] != ~0ull;
                     (res ? res_i : cold_i).push_back(i);
                 }
                 void* stage_ev = nullptr;
@@ -372,6 +374,7 @@ struct InkVulkanRunner {
         }
     }
     vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
+    vk::Buffer b_gridtab; // IQ grid/sign tables SSBO (gu_situ binding 9)
     vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
     vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
     vk::Buffer b_taps4;                   // [4, max_batch, 2304] for DSpark taps [5, 23, 41, 48]
@@ -871,6 +874,8 @@ struct InkVulkanRunner {
         b_moe_pairs = cx->alloc_device(MB * c.top_k * 4);
         b_moe_meta  = cx->alloc_device(16 * 4);
         b_moe_tiles = cx->alloc_device((MB * c.top_k / 32 + 256) * 8);
+        b_gridtab   = cx->alloc_device(sizeof(kInkMoeGridTab));
+        cx->transfer({vk::Context::write(b_gridtab, 0, kInkMoeGridTab, sizeof(kInkMoeGridTab))});
         b_moe_h     = cx->alloc_device(MB * c.top_k * c.inter * 4);
         b_moe_yp    = cx->alloc_device(MB * c.top_k * D * 4);
         b_moe_raw   = cx->alloc_device(MB * D * 4);
@@ -1716,10 +1721,11 @@ struct InkVulkanRunner {
             const int nu = std::max(0, std::min<int>((int)meta[0], c.top_k));
             std::vector<int> routed, res_i, cold_i;
             for (int i = 0; i < nu; ++i) {
-                const int e = uexp[i];
+                const int g = uexp[i]; // global expert id (plan base)
+                const int e = g - ip * c.n_experts;
                 if (e < 0 || e >= c.n_experts || ip < 0) { cold_i.push_back(i); continue; }
                 routed.push_back(e);
-                const bool res = mod->pool_off_of_[(size_t)ip * c.n_experts + e] != ~0ull;
+                const bool res = mod->pool_off_of_[(size_t)g] != ~0ull;
                 (res ? res_i : cold_i).push_back(i);
             }
             void* sem = (ip >= 0 && !cold_i.empty())
@@ -2715,7 +2721,7 @@ struct InkVulkanRunner {
 
             // Router (exact FP32!) + Top-8 (+ fused M==1 moe_plan -> kills 48 barriers!) + MoE
             push_trunk_linear(ds, p + ".mlp.gate.weight", vk::Arg::B(b_mlp_in), vk::Arg::B(b_r_logits), M, -1, true, true);
-            const size_t ex_off = (size_t)ip * c.n_experts * sizeof(InkExpertDev);
+            const size_t ex_off = (size_t)ip * c.n_experts * sizeof(InkExpertDev); // mpp path only; situ family binds off=0 (uexp is global since plan base)
             const bool layer_has_gguf = (((layer_gu_mask[ip] | layer_dn_mask[ip]) & (1u << FMT_GGUF_RAW)) != 0);
             const int mpp_moe_min_m = [&]() {
                 if (m5.active) {
@@ -2890,7 +2896,8 @@ struct InkVulkanRunner {
                                          : vk::Arg::B(b_topk_idx)),
                               vk::Arg::B(b_topk_w),
                               vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
-                              vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::V(c.route_scale)};
+                              vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::V(c.route_scale),
+                              vk::Arg::V(ip * c.n_experts)};
                     ds.push_back(std::move(d));
                 } else {
                     {
@@ -2904,7 +2911,7 @@ struct InkVulkanRunner {
                         int P = M * c.top_k;
                         vk::Dispatch d;
                         d.p = &p_moe_plan; d.grid[0] = 1; d.tg[0] = 128;
-                        d.args = {vk::Arg::B(b_topk_idx), vk::Arg::V(P),
+                        d.args = {vk::Arg::B(b_topk_idx), vk::Arg::V(P), vk::Arg::V(ip * c.n_experts),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_tiles)};
                         ds.push_back(std::move(d));
@@ -2918,7 +2925,7 @@ struct InkVulkanRunner {
                             : (layer_homog_gu[ip] == 16) ? &p_moe_gu_mm_mx8 : &p_moe_gu_mm_gen;
                         d.ind_off = 8 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
+                        d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                   mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
@@ -2930,7 +2937,7 @@ struct InkVulkanRunner {
                             : (layer_homog_dn[ip] == 16) ? &p_moe_dn_mm_mx8 : &p_moe_dn_mm_gen;
                         d.ind_off = 8 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
+                        d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_topk_w),
                                   vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                   mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
@@ -2947,7 +2954,7 @@ struct InkVulkanRunner {
                             d.barrier = first; first = false;
                             d.p = &p_moe_gu_rco[ri]; d.ind_off = 5 * sizeof(uint32_t);
                             d.tg[0] = 256; d.indirect = &b_moe_meta;
-                            d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
+                            d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_mlp_in),
                                       vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                       vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                       mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
@@ -2963,9 +2970,12 @@ struct InkVulkanRunner {
                             d.grid[0] = 36; d.grid[1] = (uint32_t)(M / 4 + 1024); d.grid[2] = 1;
                         }
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
-                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
+                                  vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h)};
+                        // situ kernels read IQ tables from SSBO binding 9 (gemm overrides have no such binding)
+                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf)
+                            d.args.push_back(vk::Arg::BAt(b_gridtab, 9));
                         ds.push_back(std::move(d));
                     }
                     if (m5.active && !m5.exact && layer_all_rco_dn[ip]) {
@@ -2976,7 +2986,7 @@ struct InkVulkanRunner {
                             d.barrier = first; first = false;
                             d.p = &p_moe_dn_rco[ri]; d.ind_off = 5 * sizeof(uint32_t);
                             d.tg[0] = 256; d.indirect = &b_moe_meta;
-                            d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
+                            d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_topk_w),
                                       vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                       vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                       mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
@@ -2992,7 +3002,7 @@ struct InkVulkanRunner {
                             d.grid[0] = 36; d.grid[1] = (uint32_t)(M / 4 + 1024); d.grid[2] = 1;
                         }
                         d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
-                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
+                                  vk::Arg::B(mod->expert_dev_buf, 0), vk::Arg::B(b_topk_w),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                   vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp)};
                         ds.push_back(std::move(d));

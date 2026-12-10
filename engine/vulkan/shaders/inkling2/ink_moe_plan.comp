@@ -7,7 +7,7 @@ layout(set=0, binding=4) writeonly buffer UCnt { int uc[]; };
 layout(set=0, binding=5) writeonly buffer PairL { int pl[]; };
 layout(set=0, binding=6) writeonly buffer Meta { uint mt[]; };
 layout(set=0, binding=7) writeonly buffer Tiles { uvec2 tl[]; };
-layout(push_constant) uniform PC { int P; } pc;
+layout(push_constant) uniform PC { int P; int base; } pc;
 
 shared int sg_u[4];
 shared int sg_p[4];
@@ -30,12 +30,12 @@ void main() {
     for (uint w = 0; w < sg; ++w) { base_u += sg_u[w]; base_p += sg_p[w]; base_t += sg_t[w]; }
     const int pos_u = base_u + ex_u, pos_p = base_p + ex_p, pos_t = base_t + ex_t;
     if (has != 0) {
-        ue[pos_u] = int(e); uo[pos_u] = pos_p; uc[pos_u] = c;
+        ue[pos_u] = int(e) + pc.base; uo[pos_u] = pos_p; uc[pos_u] = c;
         int k = 0;
         for (int i = 0; i < pc.P; ++i) if (tk[i] == int(e)) pl[pos_p + k++] = i;
         for (int ti = 0; ti < nt; ++ti) {
             const int rem = min(32, c - ti * 32);
-            tl[pos_t + ti] = uvec2((e << 16) | uint(rem), uint(pos_p + ti * 32));
+            tl[pos_t + ti] = uvec2((uint(e + uint(pc.base)) << 16) | uint(rem), uint(pos_p + ti * 32));
         }
     }
     if (e == 127) {
