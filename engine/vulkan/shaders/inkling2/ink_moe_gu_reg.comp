@@ -7,6 +7,10 @@
 layout(local_size_x = 256) in;
 layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
 layout(set=0, binding=10) readonly buffer ActB { uint act[]; };
+// Cooperative act staging (slice3m): chunk acts in shared -> dots read
+// low-latency shared instead of global (probe: act loads were 74% of time).
+shared uint sh_act[8 * 576];
+shared float sh_ad[8 * 72];
 layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
 layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
 layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
@@ -61,6 +65,27 @@ void main() {
             pid[i] = p; tk[i] = p >> 3;
             ag[i] = 0.0; au[i] = 0.0;
         }
+        // Cooperative act staging for this token chunk (IQ1_S path).
+        // Barrier before overwrite (prev chunk dots must drain) + after load.
+        if (gu_code == 20u) {
+            barrier();
+            const uint tid256 = gl_LocalInvocationIndex;
+            for (uint idx = tid256; idx < 4608u; idx += 256u) {
+                const uint ti = idx / 576u;
+                const uint rem = idx % 576u;
+                const uint bb = rem >> 6;          // block group 0..8
+                const uint subw = rem & 63u;       // sub*8 + codeword (0..7)
+                const uint blk = bb * 8u + (subw >> 3);
+                const uint cw = subw & 7u;
+                sh_act[idx] = (int(ti) < mm) ? act[(tk[ti] * 72u + blk) * 9u + 1u + cw] : 0u;
+            }
+            for (uint sidx = tid256; sidx < 576u; sidx += 256u) {
+                const uint ti = sidx / 72u;
+                const uint blk = sidx % 72u;
+                sh_ad[sidx] = (int(ti) < mm) ? uintBitsToFloat(act[(tk[ti] * 72u + blk) * 9u]) : 0.0;
+            }
+            barrier();
+        }
         if (gu_code == 20u) {
         for (uint b = 0u; b < 9u; ++b) {
             const uint bg = rg + b * 50u;
@@ -81,15 +106,15 @@ void main() {
             for (int i = 0; i < 8; ++i) {
                 if (i >= mm) break;
                 const uint ab = (tk[i] * 72u + b * 8u + sub) * 9u;
-                const float ad = uintBitsToFloat(act[ab]);
-                const uint xa0w = act[ab + 1u + l4 * 2u];
-                const uint xa1w = act[ab + 2u + l4 * 2u];
-                const int xsum = dotPacked4x8EXT(0x01010101, int(xa0w)) + dotPacked4x8EXT(0x01010101, int(xa1w));
+                const float ad = sh_ad[i * 72 + int(b * 8u + sub)];
+                const uint xa0 = sh_act[i * 576 + int(b) * 64 + int(sub) * 8 + int(l4) * 2];
+                const uint xa1 = sh_act[i * 576 + int(b) * 64 + int(sub) * 8 + int(l4) * 2 + 1];
+                const int xsum = dotPacked4x8EXT(0x01010101, int(xa0)) + dotPacked4x8EXT(0x01010101, int(xa1));
                 const float isg = fma(deltag, float(xsum),
-                    float(dotPacked4x8EXT(int(wg0w), int(xa0w)) + dotPacked4x8EXT(int(wg1w), int(xa1w))));
+                    float(dotPacked4x8EXT(int(wg0w), int(xa0)) + dotPacked4x8EXT(int(wg1w), int(xa1))));
                 const float isu = fma(deltau, float(xsum),
-                    float(dotPacked4x8EXT(int(wu0w), int(xa0w)) + dotPacked4x8EXT(int(wu1w), int(xa1w))));
-                    ag[i] = fma(dlg * ad, isg, ag[i]);
+                    float(dotPacked4x8EXT(int(wu0w), int(xa0)) + dotPacked4x8EXT(int(wu1w), int(xa1))));
+                ag[i] = fma(dlg * ad, isg, ag[i]);
                 au[i] = fma(dlu * ad, isu, au[i]);
             }
         }
