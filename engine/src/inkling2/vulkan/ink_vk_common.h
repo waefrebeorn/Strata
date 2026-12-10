@@ -949,18 +949,23 @@ struct InkVulkanModel {
             dir_idx_by_gid[gid] = i;
 
             bool native_ok = false;
+            uint32_t native_gu_code = 20; // exb gu_code for native bodies (20=IQ1_S, 21=IQ2_XXS)
             if (!force_sk && mf.kind == ink2::ModelSourceKind::Gguf && mf.gguf_adapter &&
                 i < raw_dir.size() && raw_dir[i].gu_code_id == FMT_GGUF_RAW && raw_dir[i].dn_code_id == FMT_GGUF_RAW &&
                 layer < mf.gguf_adapter->layers.size()) {
                 const auto& lm = mf.gguf_adapter->layers[layer];
                 // Exact-native Vulkan kernels exist for IQ1_S gu (19) + Q2_0 dn (42)
-                // only (gguf_w13/gguf_w2); other GGUF types take the SK transcode.
+                // and IQ2_XXS gu (16) + Q2_0 dn (42) (gguf_w13/gguf_w13_iq2/gguf_w2);
+                // other GGUF types take the SK transcode.
                 static const int native_layer_mask = [](){ const char* e = std::getenv("INK_NATIVE_LAYERS"); return e ? (int)std::strtol(e, nullptr, 0) : -1; }();
-                if ((lm.gu_type == 19 && lm.dn_type == 42) &&
+                const bool iq1s_ok = (lm.gu_type == 19 && lm.dn_type == 42);
+                const bool iq2xxs_ok = (lm.gu_type == 16 && lm.dn_type == 42);
+                if ((iq1s_ok || iq2xxs_ok) &&
                     (native_layer_mask < 0 || (layer < 31 && (native_layer_mask & (1 << layer)))) &&
                     gguf_type_has_vulkan_kernel(lm.gu_type) &&
                     gguf_type_has_vulkan_kernel(lm.dn_type)) {
                     native_ok = true;
+                    if (iq2xxs_ok) native_gu_code = 21;
                 }
             }
             const auto& ent = native_ok ? raw_dir[i] : adj_dir[i];
@@ -970,7 +975,7 @@ struct InkVulkanModel {
             experts[gid] = InkExpertDev{
                 cur_exp_off,
                 ent.dn_offset,
-                ent.gu_code_id,
+                native_ok ? native_gu_code : ent.gu_code_id,
                 ent.dn_code_id,
                 0,
             };
