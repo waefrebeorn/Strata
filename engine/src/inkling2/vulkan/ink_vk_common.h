@@ -60,7 +60,7 @@ inline bool gguf_type_has_vulkan_kernel(uint32_t t) noexcept {
         case 0: case 1: case 2: case 8:
         case 10: case 11: case 12: case 13: case 14:
         case 16: case 17: case 18: case 19: case 20:
-        case 21: case 22: case 23: case 30: case 39: case 42:
+        case 21: case 22: case 23: case 30: case 39: case 40: case 42:
             return true;
         default:
             return false;
@@ -717,6 +717,45 @@ struct InkVulkanModel {
                 experts[gid].chunk_idx = pool_piece_idx_;
                 experts[gid].body_off = pool_off_of_[gid];
             }
+            if (std::getenv("INK_DBG_PLACE")) {
+                static uint32_t bad_cnt = 0;
+                const bool pooled = pool_on_ && pool_off_of_[gid] != UINT64_MAX;
+                const uint16_t k = pooled ? orig_chunk_[gid] : experts[gid].chunk_idx;
+                const uint64_t off = pooled ? orig_off_[gid] : experts[gid].body_off;
+                if (k < sec4_piece_bufs.size() && sec4_piece_bufs[k].ptr) {
+                    const char* p = (const char*)sec4_piece_bufs[k].ptr + off;
+                    uint32_t gu_t = 0, dn_t = 0;
+                    std::memcpy(&gu_t, p + 4, 4);
+                    std::memcpy(&dn_t, p + 8, 4);
+                    auto gu_type_of = [](uint8_t c) -> uint32_t {
+                        switch (c) { case 20: return 19; case 21: return 16;
+                                     case 22: return 17; case 23: return 22; default: return 0xFFFFFFFFu; } };
+                    auto dn_type_of = [](uint8_t c) -> uint32_t {
+                        switch (c) { case 20: return 42; case 24: return 40; default: return 0xFFFFFFFFu; } };
+                    const uint32_t wgu = gu_type_of(experts[gid].gu_code);
+                    const uint32_t wdn = dn_type_of(experts[gid].dn_code);
+                    if ((wgu != 0xFFFFFFFFu && gu_t != wgu) || (wdn != 0xFFFFFFFFu && dn_t != wdn)) {
+                        if (bad_cnt < 12)
+                            fprintf(stderr,
+                                    "[place] gid=%zu k=%u off=%llu want gu=%u dn=%u got gu=%u dn=%u codes=%u/%u\n",
+                                    gid, (unsigned)k, (unsigned long long)off,
+                                    wgu, wdn, gu_t, dn_t,
+                                    experts[gid].gu_code, experts[gid].dn_code);
+                        ++bad_cnt;
+                    }
+                    const uint64_t eb = gid < exp_body_bytes_.size() ? exp_body_bytes_[gid] : 0;
+                    const uint64_t lim = sec4_piece_bufs[k].bytes;
+                    if (eb && off + eb > lim) {
+                        if (bad_cnt < 20)
+                            fprintf(stderr,
+                                    "[place] OVERFLOW gid=%zu k=%u off=%llu bytes=%llu lim=%llu pooled=%d codes=%u/%u\n",
+                                    gid, (unsigned)k, (unsigned long long)off,
+                                    (unsigned long long)eb, (unsigned long long)lim,
+                                    (int)pooled, experts[gid].gu_code, experts[gid].dn_code);
+                        ++bad_cnt;
+                    }
+                }
+            }
         }
         if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
             fprintf(stderr,
@@ -949,28 +988,28 @@ struct InkVulkanModel {
             dir_idx_by_gid[gid] = i;
 
             bool native_ok = false;
-            uint32_t native_gu_code = 20; // exb gu_code for native bodies (20=IQ1_S, 21=IQ2_XXS)
+            uint32_t native_gu_code = 20; // exb gu_code for native bodies (20=IQ1_S, 21=IQ2_XXS, 22=IQ2_XS, 23=IQ2_S)
+            uint32_t native_dn_code = 20; // exb dn_code for native bodies (20=Q2_0, 24=NVFP4)
             if (!force_sk && mf.kind == ink2::ModelSourceKind::Gguf && mf.gguf_adapter &&
                 i < raw_dir.size() && raw_dir[i].gu_code_id == FMT_GGUF_RAW && raw_dir[i].dn_code_id == FMT_GGUF_RAW &&
                 layer < mf.gguf_adapter->layers.size()) {
                 const auto& lm = mf.gguf_adapter->layers[layer];
-                // Exact-native Vulkan kernels exist for IQ1_S gu (19) + Q2_0 dn (42),
-                // IQ2_XXS gu (16) + Q2_0 dn (42), IQ2_XS gu (17) + Q2_0 dn (42), and
-                // IQ2_S gu (22) + Q2_0 dn (42) (gguf_w13/gguf_w13_iq2/gguf_w13_iq2xs/
-                // gguf_w13_iq2s/gguf_w2); other GGUF types take the SK transcode.
+                // Exact-native Vulkan kernels: gu in {IQ1_S(19), IQ2_XXS(16), IQ2_XS(17),
+                // IQ2_S(22)} (gguf_w13*) and dn in {Q2_0(42) -> code20, NVFP4(40) ->
+                // code24} (gguf_w2/gguf_w2_nvfp4); other GGUF types take SK transcode.
                 static const int native_layer_mask = [](){ const char* e = std::getenv("INK_NATIVE_LAYERS"); return e ? (int)std::strtol(e, nullptr, 0) : -1; }();
-                const bool iq1s_ok = (lm.gu_type == 19 && lm.dn_type == 42);
-                const bool iq2xxs_ok = (lm.gu_type == 16 && lm.dn_type == 42);
-                const bool iq2xs_ok = (lm.gu_type == 17 && lm.dn_type == 42);
-                const bool iq2s_ok = (lm.gu_type == 22 && lm.dn_type == 42);
-                if ((iq1s_ok || iq2xxs_ok || iq2xs_ok || iq2s_ok) &&
+                const bool gu19 = (lm.gu_type == 19), gu16 = (lm.gu_type == 16);
+                const bool gu17 = (lm.gu_type == 17), gu22 = (lm.gu_type == 22);
+                const bool dn42 = (lm.dn_type == 42), dn40 = (lm.dn_type == 40);
+                if (((gu19 || gu16 || gu17 || gu22) && (dn42 || dn40)) &&
                     (native_layer_mask < 0 || (layer < 31 && (native_layer_mask & (1 << layer)))) &&
                     gguf_type_has_vulkan_kernel(lm.gu_type) &&
                     gguf_type_has_vulkan_kernel(lm.dn_type)) {
                     native_ok = true;
-                    if (iq2xxs_ok) native_gu_code = 21;
-                    else if (iq2xs_ok) native_gu_code = 22;
-                    else if (iq2s_ok) native_gu_code = 23;
+                    if (gu16) native_gu_code = 21;
+                    else if (gu17) native_gu_code = 22;
+                    else if (gu22) native_gu_code = 23;
+                    if (dn40) native_dn_code = 24;
                 }
             }
             const auto& ent = native_ok ? raw_dir[i] : adj_dir[i];
@@ -981,7 +1020,7 @@ struct InkVulkanModel {
                 cur_exp_off,
                 ent.dn_offset,
                 native_ok ? native_gu_code : ent.gu_code_id,
-                ent.dn_code_id,
+                native_ok ? native_dn_code : ent.dn_code_id,
                 0,
             };
             cur_exp_off += ((uint64_t)ent.body_bytes + 63ull) & ~63ull;
@@ -1036,6 +1075,27 @@ struct InkVulkanModel {
             plan_body_bytes[gid] = body.size();
             return true;
         }, err);
+        if (const char* dg = std::getenv("INK_DBG_GID")) {
+            const size_t gid = (size_t)std::strtoul(dg, nullptr, 0);
+            const auto& ex = experts[gid];
+            const uint8_t* bp = base + sec4_off + ex.body_off;
+            auto U32 = [&](size_t o){ uint32_t v; std::memcpy(&v, bp + o, 4); return v; };
+            auto F32 = [&](size_t o){ float v; std::memcpy(&v, bp + o, 4); return v; };
+            std::vector<uint8_t> ref; std::string lerr;
+            size_t di = dir_idx_by_gid[gid];
+            bool rok = mf.read_expert_body(di, ref, lerr);
+            size_t nd = rok ? 0 : 999;
+            size_t first = 0;
+            if (rok) {
+                size_t nb = std::min(ref.size(), plan_body_bytes[gid]);
+                for (size_t i = 0; i < nb; ++i) if (bp[i] != ref[i]) { if (!nd) first = i; ++nd; }
+            }
+            std::fprintf(stderr, "[dbg-gid] gid=%zu body_off=%u dn_off=%u gu=%u dn=%u gut=%u dnt=%u flags=%u gs=%g us=%g ds=%g keep=%u refok=%d refsz=%zu plansz=%zu ndiff=%zu firstdiff=%zu\n",
+                gid, ex.body_off, ex.dn_off, ex.gu_code, ex.dn_code, U32(4), U32(8), U32(12), F32(16), F32(20), F32(24),
+                (unsigned)keep_native[gid], (int)rok, ref.size(), plan_body_bytes[gid], nd, first);
+            if (const char* dp = std::getenv("INK_DBG_DUMP"))
+                if (FILE* f = std::fopen(dp, "wb")) { std::fwrite(bp, 1, plan_body_bytes[gid], f); std::fclose(f); }
+        }
         if (!ok) return false;
         // 5. Wrap zero-copy in Vulkan buffer(s) + upload descriptors & pre-oriented tables
         if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;

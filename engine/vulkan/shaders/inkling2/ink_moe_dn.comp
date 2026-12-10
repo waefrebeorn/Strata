@@ -35,6 +35,8 @@ void main() {
             mx8_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
         else if (dn_code == 20u)
             gguf_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
+        else if (dn_code == 24u)
+            gguf_w2_nvfp4(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
         else
             sk_w2(c, body, dn_off, rp, int(dn_code), pid, mm, int(lane), a0, a1);
         for (int i = 0; i < MOE_TB; ++i) {

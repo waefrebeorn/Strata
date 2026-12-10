@@ -2564,6 +2564,36 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
 }
 
 double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
+    if (count == (size_t)-1 || count > ds.size()) count = ds.size();
+    if (std::getenv("VK_RT_STEP") && count > 1) {
+        double t = 0;
+        for (size_t k = 0; k < count; ++k) {
+            fprintf(stderr, "[step] k=%zu pipe=%s\n", k,
+                    ds[k].p ? ds[k].p->name.c_str() : "(null)");
+            fflush(stderr);
+            std::vector<Dispatch> one{ds[k]};
+            t += run_graph(one, 1);
+        }
+        return t;
+    }
+    if (const char* se = std::getenv("VK_RT_STEPN"); se && count > 1) {
+        static thread_local int stepn_depth = 0;
+        const size_t n = (size_t)std::strtoul(se, nullptr, 0);
+        if (n && stepn_depth == 0) {
+            ++stepn_depth;
+            double t = 0;
+            for (size_t k0 = 0; k0 < count; k0 += n) {
+                const size_t kn = std::min(count, k0 + n);
+                fprintf(stderr, "[stepn] k=%zu..%zu first=%s\n", k0, kn - 1,
+                        ds[k0].p ? ds[k0].p->name.c_str() : "(null)");
+                fflush(stderr);
+                std::vector<Dispatch> sub(ds.begin() + (long)k0, ds.begin() + (long)kn);
+                t += run_graph(sub, sub.size());
+            }
+            --stepn_depth;
+            return t;
+        }
+    }
     Recorded r = record_graph(ds, count);
     submit(r);
     return wait(r);
@@ -2739,13 +2769,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                 key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
             }
             key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
-            auto [it, fresh] = i.dset_cache.try_emplace(key, VK_NULL_HANDLE);
-            if (fresh) {
-                it->second = alloc_cached_set(i, p->dset_layout);
-                for (auto& w : wrs) w.dstSet = it->second;
+            static const bool nocache = std::getenv("VK_RT_NOCACHE") != nullptr;
+            if (nocache) {
+                dset = alloc_cached_set(i, p->dset_layout);
+                for (auto& w : wrs) w.dstSet = dset;
                 vkUpdateDescriptorSets(i.dev, (uint32_t)wrs.size(), wrs.data(), 0, nullptr);
+            } else {
+                auto [it, fresh] = i.dset_cache.try_emplace(key, VK_NULL_HANDLE);
+                if (fresh) {
+                    it->second = alloc_cached_set(i, p->dset_layout);
+                    for (auto& w : wrs) w.dstSet = it->second;
+                    vkUpdateDescriptorSets(i.dev, (uint32_t)wrs.size(), wrs.data(), 0, nullptr);
+                }
+                dset = it->second;
             }
-            dset = it->second;
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                     &dset, 0, nullptr);
         }
@@ -2813,10 +2850,63 @@ void Context::submit(Recorded& r) {
     ++i.tapes_in_flight;
 }
 
-double Context::wait(Recorded& r) {
-    if (!r.cb) return 0;
+static const Buffer* g_watch_ucnt = nullptr;
+static const Buffer* g_watch_uexp = nullptr;
+static const Buffer* g_watch_meta = nullptr;
+void Context::waitdbg_watch(const Buffer* ucnt, const Buffer* uexp, const Buffer* meta) {
+    g_watch_ucnt = ucnt;
+    g_watch_uexp = uexp;
+    g_watch_meta = meta;
+}
+
+double Context::wait(Recorded& r) {    if (!r.cb) return 0;
     Impl& i = *impl_;
     VkFence fence = (VkFence)r.fence;
+    if (std::getenv("VK_RT_WAITDBG") && r.qpool) {
+        VkQueryPool qpool = (VkQueryPool)r.qpool;
+        const uint32_t nq = (uint32_t)r.names.size() + 1;
+        std::vector<uint64_t> qr((size_t)nq * 2);
+        int stalls = 0;
+        fprintf(stderr, "[waitdbg] entering wait names=%zu\n", r.names.size());
+        fflush(stderr);
+        while (vkWaitForFences(i.dev, 1, &fence, VK_TRUE, 3000000000ull) == VK_TIMEOUT) {
+            VkResult qr_rc = vkGetQueryPoolResults(i.dev, qpool, 0, nq, nq * sizeof(uint64_t) * 2, qr.data(),
+                                      sizeof(uint64_t) * 2,
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+            fprintf(stderr, "[waitdbg] stall %d qrc=%d\n", stalls, (int)qr_rc);
+            fflush(stderr);
+            if (qr_rc == VK_SUCCESS || qr_rc == VK_NOT_READY) {
+                int last = -1;
+                for (uint32_t q = 0; q < nq; ++q)
+                    if (qr[2 * q + 1]) last = (int)q;
+                fprintf(stderr, "[waitdbg] stall %d last_avail_ts=%d next_dispatch=%s\n", stalls,
+                        last, (last + 1 < (int)r.names.size()) ? r.names[last + 1].c_str() : "(end)");
+                fflush(stderr);
+            }
+            if (stalls == 0 && g_watch_ucnt) {
+                uint32_t meta[16] = {0}, uc[128] = {0}, ue[128] = {0};
+                if (g_watch_ucnt->ptr && g_watch_uexp->ptr && g_watch_meta->ptr) {
+                    memcpy(meta, g_watch_meta->ptr, sizeof(meta));
+                    memcpy(uc, g_watch_ucnt->ptr, sizeof(uc));
+                    memcpy(ue, g_watch_uexp->ptr, sizeof(ue));
+                } else {
+                    fprintf(stderr, "[waitdbg] MIDHANG no host ptr ucnt=%p uexp=%p meta=%p\n",
+                            g_watch_ucnt->ptr, g_watch_uexp->ptr, g_watch_meta->ptr);
+                    fflush(stderr);
+                }
+                fprintf(stderr, "[waitdbg] MIDHANG meta0=%u meta2=%u ucnt[0..15]=", meta[0], meta[2]);
+                for (int a = 0; a < 16; ++a) fprintf(stderr, "%u,", uc[a]);
+                fprintf(stderr, " uexp[0..15]=");
+                for (int a = 0; a < 16; ++a) fprintf(stderr, "%u,", ue[a]);
+                fprintf(stderr, "\n");
+                fflush(stderr);
+            }
+            if (++stalls > 4) break;
+        }
+        if (stalls > 4) {
+            // fall through to the normal blocking wait below (will hang; timeout kills us)
+        }
+    }
     vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
     --i.tapes_in_flight;
     const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land

@@ -227,6 +227,7 @@ public:
         return {Transfer::Write, &dst, off, nullptr, 0, n, nullptr, src};
     }
     void transfer(const std::vector<Transfer>& ops);
+    void waitdbg_watch(const Buffer* ucnt, const Buffer* uexp, const Buffer* meta);
     void reserve_transfer(size_t bytes);
     // WuBu Stage C: async host->device copies on a dedicated transfer queue.
     // Returns a binary-semaphore handle (void*) signaled when the copies

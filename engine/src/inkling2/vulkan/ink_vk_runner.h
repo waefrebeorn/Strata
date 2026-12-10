@@ -1557,6 +1557,69 @@ struct InkVulkanRunner {
     }
 
     double exec_dispatches(const std::vector<vk::Dispatch>& ds) {
+        if (std::getenv("VK_RT_WAITDBG"))
+            cx->waitdbg_watch(&b_moe_ucnt, &b_moe_uexp, &b_moe_meta);
+        if (std::getenv("INK_FORCE_DIRECT_MOE") && !std::getenv("INK_DBG_STEPMETA")) {
+            std::vector<vk::Dispatch> cds = ds;
+            for (auto& d : cds) {
+                if (d.indirect == &b_moe_meta && d.ind_off == 2 * sizeof(uint32_t)) {
+                    d.indirect = nullptr;
+                    d.grid[0] = 144; d.grid[1] = 128; d.grid[2] = 1;
+                }
+            }
+            return cx->run_graph(cds);
+        }
+        if (std::getenv("INK_DBG_STEPMETA")) {
+            double t = 0;
+            for (size_t k = 0; k < ds.size(); ++k) {
+                if (k >= 715 && k <= 745) {
+                    fprintf(stderr, "[stepmeta] k=%zu pipe=%s grid=%u,%u ind=%d\n", k,
+                            ds[k].p ? ds[k].p->name.c_str() : "(null)",
+                            ds[k].grid[0], ds[k].grid[1], ds[k].indirect ? 1 : 0);
+                    if (k == 730) {
+                        fprintf(stderr, "[stepmeta] ind_handle=%p b_moe_meta.handle=%p ind_off=%zu\n",
+                                ds[k].indirect ? ds[k].indirect->handle : nullptr,
+                                b_moe_meta.handle, ds[k].ind_off);
+                        for (size_t ai = 0; ai < ds[k].args.size(); ++ai) {
+                            const auto& a = ds[k].args[ai];
+                            fprintf(stderr, "[stepmeta]  arg%zu buf=%p handle=%p off=%zu bind=%d nbufs=%d nbytes=%zu\n",
+                                    ai, (const void*)a.buf, a.buf ? a.buf->handle : nullptr,
+                                    a.off, a.bind, a.n_bufs, a.bytes.size());
+                        }
+                        fprintf(stderr, "[stepmeta] members meta=%p ucnt=%p uexp=%p uoff=%p pairs=%p tiles=%p\n",
+                                (const void*)&b_moe_meta, (const void*)&b_moe_ucnt,
+                                (const void*)&b_moe_uexp, (const void*)&b_moe_uoff,
+                                (const void*)&b_moe_pairs, (const void*)&b_moe_tiles);
+                    }
+                }
+                std::vector<vk::Dispatch> one{ds[k]};
+                if (std::getenv("INK_FORCE_DIRECT_MOE") && one[0].indirect == &b_moe_meta &&
+                    one[0].ind_off == 2 * sizeof(uint32_t)) {
+                    one[0].indirect = nullptr;
+                    one[0].grid[0] = 144; one[0].grid[1] = 128; one[0].grid[2] = 1;
+                }
+                t += cx->run_graph(one, 1);
+                if (ds[k].p && ds[k].p->name.find("moe_plan") != std::string::npos) {
+                    uint32_t meta[16] = {0};
+                    uint32_t ucnt[128] = {0};
+                    uint32_t uexp[128] = {0};
+                    uint32_t uoff[128] = {0};
+                    uint32_t pairs[48] = {0};
+                    cx->transfer({vk::Context::read(b_moe_meta, 0, meta, sizeof(meta)),
+                                  vk::Context::read(b_moe_ucnt, 0, ucnt, sizeof(ucnt)),
+                                  vk::Context::read(b_moe_uexp, 0, uexp, sizeof(uexp)),
+                                  vk::Context::read(b_moe_uoff, 0, uoff, sizeof(uoff)),
+                                  vk::Context::read(b_moe_pairs, 0, pairs, sizeof(pairs))});
+                    uint32_t mx = 0, emx = 0;
+                    for (int i = 0; i < 128; ++i) { mx = std::max(mx, ucnt[i]); emx = std::max(emx, uexp[i]); }
+                    fprintf(stderr,
+                            "[stepmeta] k=%zu meta0=%u meta3=%u meta2=%u meta4=%u meta1=%u ucntmax=%u ucnt0=%u uexpmax=%u uexp0=%u uoff0=%u pair0=%u\n",
+                            k, meta[0], meta[3], meta[2], meta[4], meta[1], mx, ucnt[0], emx, uexp[0], uoff[0], pairs[0]);
+                    fflush(stderr);
+                }
+            }
+            return t;
+        }
         if (m5.active && m5.use_flat_tape) {
             flat_ds_.clear();
             if (flat_ds_.capacity() < ds.size()) flat_ds_.reserve(ds.size());

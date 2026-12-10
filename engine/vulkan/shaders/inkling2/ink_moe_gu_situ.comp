@@ -1229,7 +1229,7 @@ void main() {
     const uint dn_code = ED_DN(exb, e);
     const int c = int(ED_CHUNK(exb, e));
     const uint body = ED_BODY(exb, e);
-    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u);
+    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u && dn_code != 24u);
     const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
 
     for (int t0 = 0; t0 < n; t0 += MOE_TB) {

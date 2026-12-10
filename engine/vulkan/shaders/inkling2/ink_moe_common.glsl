@@ -282,6 +282,52 @@ float q2_0_elem(int c, uint blk, uint e, float d) {
     const uint q = (uint(S4B(c, blk + 2u + (e >> 2))) >> (2u * (e & 3u))) & 3u;
     return d * (float(q) - 1.0);
 }
+
+// UE4M3 (unsigned E4M3) raw scale, ggml convention (halving cancels kvalues_fp4 x2).
+float ink_ue4m3_raw(uint x) {
+    if (x == 0u || x == 0x7fu) return 0.0;
+    const uint e = (x >> 3) & 15u, m = x & 7u;
+    return e == 0u ? float(m) * 0.001953125
+                   : uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+}
+// NVFP4 exact dn (type 40): block 36 B = d[4] UE4M3 @0..3 + qs[32] packed E2M1 @4..
+// Sub s (16 elems): byte j low nibble -> elem s*16+j, high nibble -> s*16+j+8.
+void gguf_w2_nvfp4(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int lane,
+                   inout float a0[MOE_TB], inout float a1[MOE_TB]) {
+    if (SEC4U32(c, body + 8u) != 40u) return; // NVFP4 only
+    const float ds = SEC4F32(c, body + 24u);
+    const uint rowb = 648u; // 18 blocks x 36 B
+    const uint r0b = body + dn_off + uint(rp) * 2u * rowb; // rp is a row PAIR
+    const uint r1b = r0b + rowb;
+    for (int unit = lane; unit < 288; unit += 32) {
+        const bool is_r1 = unit >= 144;
+        const uint u = is_r1 ? uint(unit - 144) : uint(unit); // 0..143 per row
+        const uint blk = u >> 3, sub = (u >> 1) & 3u, hf = u & 1u;
+        const uint bb = (is_r1 ? r1b : r0b) + blk * 36u;
+        const float d = ink_ue4m3_raw(uint(S4B(c, bb + sub)));
+        const uint qoff = 4u + sub * 8u;
+        const uint sh = hf * 4u; // low nibbles (hf=0) or high nibbles (hf=1)
+        // elems 0..3 of unit from bytes qoff+0..3, elems 4..7 from bytes qoff+4..7
+        const vec4 w0 = d * vec4(moe_e2m1((uint(S4B(c, bb + qoff + 0u)) >> sh) & 15u),
+                                 moe_e2m1((uint(S4B(c, bb + qoff + 1u)) >> sh) & 15u),
+                                 moe_e2m1((uint(S4B(c, bb + qoff + 2u)) >> sh) & 15u),
+                                 moe_e2m1((uint(S4B(c, bb + qoff + 3u)) >> sh) & 15u));
+        const vec4 w1 = d * vec4(moe_e2m1((uint(S4B(c, bb + qoff + 4u)) >> sh) & 15u),
+                                 moe_e2m1((uint(S4B(c, bb + qoff + 5u)) >> sh) & 15u),
+                                 moe_e2m1((uint(S4B(c, bb + qoff + 6u)) >> sh) & 15u),
+                                 moe_e2m1((uint(S4B(c, bb + qoff + 7u)) >> sh) & 15u));
+        const uint col = blk * 64u + sub * 16u + hf * 8u;
+        for (int i = 0; i < mm; ++i) {
+            const uint xb = pid[i] * 1152u + col;
+            const vec4 x0 = h4[xb >> 2];
+            const vec4 x1 = h4[(xb >> 2) + 1u];
+            const float val = dot(w0, x0) + dot(w1, x1);
+            if (is_r1) a1[i] += val; else a0[i] += val;
+        }
+    }
+    for (int i = 0; i < mm; ++i) { a0[i] *= ds; a1[i] *= ds; }
+}
+
 void gguf_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int lane,
              inout float a0[MOE_TB], inout float a1[MOE_TB]) {
     if (SEC4U32(c, body + 8u) != 42u) return; // Q2_0 only
