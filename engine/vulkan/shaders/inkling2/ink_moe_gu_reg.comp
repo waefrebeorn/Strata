@@ -65,9 +65,9 @@ void main() {
             pid[i] = p; tk[i] = p >> 3;
             ag[i] = 0.0; au[i] = 0.0;
         }
-        // Cooperative act staging for this token chunk (IQ1_S path).
+        // Cooperative act staging for this token chunk (IQ1_S + IQ2_XXS paths).
         // Barrier before overwrite (prev chunk dots must drain) + after load.
-        if (gu_code == 20u) {
+        if (gu_code == 20u || gu_code == 21u) {
             barrier();
             const uint tid256 = gl_LocalInvocationIndex;
             for (uint idx = tid256; idx < 4608u; idx += 256u) {
@@ -138,10 +138,9 @@ void main() {
             const ivec4 wu1 = u8x4(itab[4352u + idxu]) * sgn4(sgu >> 4);
             for (int i = 0; i < 8; ++i) {
                 if (i >= mm) break;
-                const uint ab = (tk[i] * 72u + b * 8u + sub) * 9u;
-                const float ad = uintBitsToFloat(act[ab]);
-                const vec4 xa0 = vec4(i8x4(act[ab + 1u + l4 * 2u]));
-                const vec4 xa1 = vec4(i8x4(act[ab + 2u + l4 * 2u]));
+                const float ad = sh_ad[i * 72 + int(b * 8u + sub)];
+                const vec4 xa0 = vec4(i8x4(sh_act[i * 576 + int(b) * 64 + int(sub) * 8 + int(l4) * 2]));
+                const vec4 xa1 = vec4(i8x4(sh_act[i * 576 + int(b) * 64 + int(sub) * 8 + int(l4) * 2 + 1]));
                 ag[i] = fma(dbg * ad, dot(vec4(wg0), xa0) + dot(vec4(wg1), xa1), ag[i]);
                 au[i] = fma(dbu * ad, dot(vec4(wu0), xa0) + dot(vec4(wu1), xa1), au[i]);
             }
