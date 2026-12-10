@@ -955,20 +955,22 @@ struct InkVulkanModel {
                 layer < mf.gguf_adapter->layers.size()) {
                 const auto& lm = mf.gguf_adapter->layers[layer];
                 // Exact-native Vulkan kernels exist for IQ1_S gu (19) + Q2_0 dn (42),
-                // IQ2_XXS gu (16) + Q2_0 dn (42), and IQ2_XS gu (17) + Q2_0 dn (42)
-                // (gguf_w13/gguf_w13_iq2/gguf_w13_iq2xs/gguf_w2); other GGUF types
-                // take the SK transcode.
+                // IQ2_XXS gu (16) + Q2_0 dn (42), IQ2_XS gu (17) + Q2_0 dn (42), and
+                // IQ2_S gu (22) + Q2_0 dn (42) (gguf_w13/gguf_w13_iq2/gguf_w13_iq2xs/
+                // gguf_w13_iq2s/gguf_w2); other GGUF types take the SK transcode.
                 static const int native_layer_mask = [](){ const char* e = std::getenv("INK_NATIVE_LAYERS"); return e ? (int)std::strtol(e, nullptr, 0) : -1; }();
                 const bool iq1s_ok = (lm.gu_type == 19 && lm.dn_type == 42);
                 const bool iq2xxs_ok = (lm.gu_type == 16 && lm.dn_type == 42);
                 const bool iq2xs_ok = (lm.gu_type == 17 && lm.dn_type == 42);
-                if ((iq1s_ok || iq2xxs_ok || iq2xs_ok) &&
+                const bool iq2s_ok = (lm.gu_type == 22 && lm.dn_type == 42);
+                if ((iq1s_ok || iq2xxs_ok || iq2xs_ok || iq2s_ok) &&
                     (native_layer_mask < 0 || (layer < 31 && (native_layer_mask & (1 << layer)))) &&
                     gguf_type_has_vulkan_kernel(lm.gu_type) &&
                     gguf_type_has_vulkan_kernel(lm.dn_type)) {
                     native_ok = true;
                     if (iq2xxs_ok) native_gu_code = 21;
                     else if (iq2xs_ok) native_gu_code = 22;
+                    else if (iq2s_ok) native_gu_code = 23;
                 }
             }
             const auto& ent = native_ok ? raw_dir[i] : adj_dir[i];
