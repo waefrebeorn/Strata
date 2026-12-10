@@ -1336,9 +1336,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     continue;
                 }
             }
-            int32_t draft_ids[8]{};
+            int32_t draft_ids[64]{};
             std::string derr;
-            const int max_d = std::min(7, rq.max_new - rq.generated - 1);
+            const int max_d = use_dspark ? std::min(7, rq.max_new - rq.generated - 1)
+                                         : std::min({63, rq.max_new - rq.generated - 1, eff_max_ctx - rq.cur_pos - 2});
             const double gov_b0 = now_s();
             int nd = use_dspark ? backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr)
                                 : suffix_draft_ids(rq.hist, max_d, draft_ids);
