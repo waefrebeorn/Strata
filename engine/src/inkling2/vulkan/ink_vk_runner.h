@@ -451,6 +451,7 @@ struct InkVulkanRunner {
         p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
+        p_lin_f32_mm   = cx->pipeline(lib_codecs, "ink_linear_f32_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
         // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). The vec kernel
         // self-guards: K%4!=0 rows take its in-kernel scalar fallback, so no dispatch-side K check is
@@ -1414,7 +1415,14 @@ struct InkVulkanRunner {
                 d.tg[0] = 256;
             }
         } else if (ti.fmt == FMT_F32) {
-            {
+            if (M > 8 && (K & 31) == 0 && !std::getenv("INK_VK_NO_F32_MM")) {
+                // WuBu: tiled f32 GEMM (ink_linear_f32 re-reads weights per
+                // 4-token block; 873ms of prefill @512).
+                d.p = &p_lin_f32_mm;
+                d.grid[0] = (uint32_t)((N + 63) / 64);
+                d.grid[1] = (uint32_t)((M + 31) / 32);
+                d.tg[0] = 256;
+            } else {
                 d.p = &p_lin_f32;
                 d.grid[0] = (uint32_t)((N + 3) / 4);
                 d.grid[1] = (uint32_t)((M + 3) / 4);

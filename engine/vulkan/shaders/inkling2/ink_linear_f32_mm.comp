@@ -1,0 +1,56 @@
+// ink_linear_f32_mm.comp - WuBu: shared-memory tiled F32 GEMM for prefill.
+// Block: 64 output rows x 32 tokens, K tiles of 32 (shared 12.2KB < 16KB
+// guaranteed minimum). Compensation-free: plain F32 accumulation in the
+// same k order per output as ink_linear_f32 within each tile sum chain is
+// NOT bit-identical (tile partials), matching the bf16 mm precedent —
+// bench fingerprint is the gate. Requires K % 32 == 0.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { float w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+shared float xs[32][33];
+shared float ws[64][32];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const int row0 = int(gl_WorkGroupID.x) * 64;
+    const int tok0 = int(gl_WorkGroupID.y) * 32;
+    const int rows_here = min(64, pc.N - row0);
+    const int toks_here = min(32, pc.M - tok0);
+    if (rows_here <= 0 || toks_here <= 0) return;
+
+    float acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0;
+
+    for (int k0 = 0; k0 < pc.K; k0 += 32) {
+        for (int i = int(tid); i < 32 * 32; i += 256) {
+            const int t = i >> 5, kk = i & 31;
+            xs[t][kk] = (t < toks_here) ? x[uint(tok0 + t) * uint(pc.K) + uint(k0 + kk)] : 0.0;
+        }
+        for (int i = int(tid); i < 64 * 32; i += 256) {
+            const int r = i >> 5, kk = i & 31;
+            ws[r][kk] = (r < rows_here) ? w[uint(row0 + r) * uint(pc.K) + uint(k0 + kk)] : 0.0;
+        }
+        barrier();
+        for (int kk = 0; kk < 32; ++kk) {
+            const float xvv = (int(lane) < toks_here) ? xs[lane][kk] : 0.0;
+            const int my_row0 = int(sg) * 8;
+            for (int i = 0; i < 8; ++i) {
+                const int r = my_row0 + i;
+                if (r < rows_here) acc[i] += ws[r][kk] * xvv;
+            }
+        }
+        barrier();
+    }
+    if (int(lane) < toks_here) {
+        const int my_row0 = int(sg) * 8;
+        for (int i = 0; i < 8; ++i) {
+            const int r = my_row0 + i;
+            if (r < rows_here)
+                y[uint(tok0 + int(lane)) * uint(pc.N) + uint(row0 + r)] = acc[i];
+        }
+    }
+}
