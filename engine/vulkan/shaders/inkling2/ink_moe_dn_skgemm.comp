@@ -1,0 +1,89 @@
+// ink_moe_dn_skgemm.comp - WuBu: grouped-GEMM prefill for S_K experts (down).
+// Same bindings/plan semantics as ink_moe_dn. Block = 32 row-pairs (64 body
+// rows) x 32 tokens; S_K dn pairs concatenate rows 2rp,2rp+1 (K 1152 each).
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
+
+shared float xs[32][33];
+shared float ws[64][32];
+shared uint pidsh[32];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const int gy = int(gl_WorkGroupID.y);
+    const int nu = int(meta[0]);
+    int e = -1, tokblk = 0, acc_b = 0;
+    for (int i = 0; i < nu; ++i) {
+        const int nb = (ucnt[i] + 31) >> 5;
+        if (gy < acc_b + nb) { e = i; tokblk = gy - acc_b; break; }
+        acc_b += nb;
+    }
+    if (e < 0) return;
+    const int exp = uexp[e], off = uoff[e], n = ucnt[e];
+    const int F = int(ED_DN(exb, exp));
+    if (F != 2 && F != 3 && F != 4 && F != 5 && F != 6 && F != 8) return;
+    const int c = int(ED_CHUNK(exb, exp));
+    const uint body = ED_BODY(exb, exp);
+    const uint dn_off = ED_DNOFF(exb, exp);
+    const uint SB = uint(sk_sb_bytes(F));
+    const int rp0 = int(gl_WorkGroupID.x) * 32;
+    const int t0 = tokblk * 32;
+    const int cntb = min(32, n - t0);
+
+    for (int t = int(tid); t < 32; t += 256) {
+        pidsh[t] = (t < cntb) ? uint(pair_list[off + t0 + t]) : 0u;
+    }
+
+    float acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0;
+
+    for (int k0 = 0; k0 < 1152; k0 += 32) {
+        for (int i = int(tid); i < 32 * 32; i += 256) {
+            const int t = i >> 5, kk = i & 31;
+            xs[t][kk] = (t < cntb) ? h_act[pidsh[t] * 1152u + uint(k0 + kk)] : 0.0;
+        }
+        for (int i = int(tid); i < 64 * 4; i += 256) {
+            const int br = i >> 2, kc = i & 3;
+            const int kk = k0 + kc * 8;
+            // pair row = one 2304 vector (row2rp ++ row2rp+1): superblock
+            // 4 straddles the boundary (sk_w2 units 128..159 share sbi=4).
+            const uint kk2 = uint(br & 1) * 1152u + uint(kk);
+            const uint sbi = kk2 >> 8;
+            const uint j8 = kk2 & 255u;
+            const uint rp = uint((2 * rp0 + br) >> 1);
+            const uint blk2 = body + dn_off + rp * 9u * SB + sbi * SB;
+            const float eff = SEC4HF(c, blk2) * (float(S4B(c, blk2 + 2u + (j8 >> 6))) * (1.0 / 255.0));
+            vec4 w0, w1;
+            SK_W8(S4C(c).d, blk2 + 6, j8, F, w0, w1)
+            ws[br][kc * 8 + 0] = w0.x * eff; ws[br][kc * 8 + 1] = w0.y * eff;
+            ws[br][kc * 8 + 2] = w0.z * eff; ws[br][kc * 8 + 3] = w0.w * eff;
+            ws[br][kc * 8 + 4] = w1.x * eff; ws[br][kc * 8 + 5] = w1.y * eff;
+            ws[br][kc * 8 + 6] = w1.z * eff; ws[br][kc * 8 + 7] = w1.w * eff;
+        }
+        barrier();
+        if (int(lane) < cntb) {
+            const int myr = int(sg) * 8;
+            for (int kk = 0; kk < 32; ++kk) {
+                const float xv = xs[lane][kk];
+                for (int i = 0; i < 8; ++i)
+                    acc[i] = fma(ws[myr + i][kk], xv, acc[i]);
+            }
+        }
+        barrier();
+    }
+    if (int(lane) < cntb) {
+        const int myr = int(sg) * 8;
+        const float rw = topk_w[pidsh[lane]];
+        for (int i = 0; i < 8; ++i) {
+            const int row = 2 * rp0 + myr + i;
+            y_pairs[pidsh[lane] * 2304u + uint(row)] = acc[i] * rw;
+        }
+    }
+}
