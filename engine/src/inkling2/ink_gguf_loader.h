@@ -1184,7 +1184,7 @@ struct GgufAdapter {
         hdr.magic = 0x47475546u;
         hdr.gu_type = lm.gu_type;
         hdr.dn_type = lm.dn_type;
-        hdr.flags = 0u;  // split: gate rows [0..F-1], up rows [F..2F-1]
+        hdr.flags = 0u;  // split: gate rows [0..F-1], up rows [F..2F-1] (fused GGUF tensor is split-stacked; transcode + gguf_w13 both read bit0)
         hdr.gate_scale = lm.gate_scale[e];
         hdr.up_scale   = lm.up_scale[e];
         hdr.dn_scale   = lm.dn_scale[e];

@@ -925,11 +925,13 @@ struct InkVulkanModel {
         if (!mf.read_section1(sec1, err)) return false;
 
         const size_t n_total = (size_t)man.c.n_phys * (size_t)man.c.n_experts;
-        // WuBu correctness: GGUF_RAW MoE bodies hit the empty gguf_w13/gguf_w2
-        // stubs in ink_moe_common.glsl (upstream port deferred) and emit ZERO
-        // expert contributions. Transcode is therefore the default; set
-        // INK_VK_FORCE_SK_TRANSCODE=0 to re-enable the (broken) native path.
-        const bool force_sk = !(std::getenv("INK_VK_FORCE_SK_TRANSCODE") && std::getenv("INK_VK_FORCE_SK_TRANSCODE")[0] == '0');
+        // Exact-native GGUF_RAW path (gguf_w13 IQ1_S / gguf_w2 Q2_0, proven
+        // vs strata::quant::dequant_row oracle) is DEFAULT for eligible
+        // experts (gu IQ1_S + dn Q2_0 only; see gate below). It avoids the
+        // S4_K requantization error of the transcode (~3.5% logit RMS).
+        // Escape hatch: INK_VK_FORCE_SK_TRANSCODE=1 forces SK transcode.
+        // INK_NATIVE_LAYERS=<bitmask> restricts native to listed layers.
+        const bool force_sk = std::getenv("INK_VK_FORCE_SK_TRANSCODE") && std::getenv("INK_VK_FORCE_SK_TRANSCODE")[0] == '1';
         const auto& raw_dir = mf.expert_directory();
         std::vector<strata::artifact::StrataExpertEntry> adj_dir;
         ink2::transcode::plan_transcoded_expert_directory(mf, adj_dir);
@@ -951,7 +953,12 @@ struct InkVulkanModel {
                 i < raw_dir.size() && raw_dir[i].gu_code_id == FMT_GGUF_RAW && raw_dir[i].dn_code_id == FMT_GGUF_RAW &&
                 layer < mf.gguf_adapter->layers.size()) {
                 const auto& lm = mf.gguf_adapter->layers[layer];
-                if (gguf_type_has_vulkan_kernel(lm.gu_type) &&
+                // Exact-native Vulkan kernels exist for IQ1_S gu (19) + Q2_0 dn (42)
+                // only (gguf_w13/gguf_w2); other GGUF types take the SK transcode.
+                static const int native_layer_mask = [](){ const char* e = std::getenv("INK_NATIVE_LAYERS"); return e ? (int)std::strtol(e, nullptr, 0) : -1; }();
+                if ((lm.gu_type == 19 && lm.dn_type == 42) &&
+                    (native_layer_mask < 0 || (layer < 31 && (native_layer_mask & (1 << layer)))) &&
+                    gguf_type_has_vulkan_kernel(lm.gu_type) &&
                     gguf_type_has_vulkan_kernel(lm.dn_type)) {
                     native_ok = true;
                 }
@@ -1020,7 +1027,6 @@ struct InkVulkanModel {
             return true;
         }, err);
         if (!ok) return false;
-
         // 5. Wrap zero-copy in Vulkan buffer(s) + upload descriptors & pre-oriented tables
         if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
 

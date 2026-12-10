@@ -275,9 +275,39 @@ void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint pid[MOE_TB], int m
     }
 }
 
-// GGUF_RAW (fmt 20) experts are not used by the engine's Inkling-2-Mini assets
-// (SQ-15/SQ-10 ship SF4/MX8/S_K only); port deferred - emits zeros if reached.
-void gguf_w13(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
-              inout float ag[MOE_TB], inout float au[MOE_TB]) {}
+// gguf_w13 (IQ1_S) lives in ink_moe_gu_situ.comp (grid table would poison the shared prelude).
+// Q2_0 down: block 18 B (d f16 @0, qs[16] @2), 64 weights/block,
+// w = d * (q2 - 1), q2 = (qs[e>>2] >> (2*(e&3))) & 3 (ggml dequantize_row_q2_0).
+float q2_0_elem(int c, uint blk, uint e, float d) {
+    const uint q = (uint(S4B(c, blk + 2u + (e >> 2))) >> (2u * (e & 3u))) & 3u;
+    return d * (float(q) - 1.0);
+}
 void gguf_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int lane,
-             inout float a0[MOE_TB], inout float a1[MOE_TB]) {}
+             inout float a0[MOE_TB], inout float a1[MOE_TB]) {
+    if (SEC4U32(c, body + 8u) != 42u) return; // Q2_0 only
+    const float ds = SEC4F32(c, body + 24u);
+    const uint rowb = 324u; // 18 blocks x 18 B
+    const uint r0b = body + dn_off + uint(rp) * 2u * rowb; // rp is a row PAIR: stride = 2 rows (like sk_w2)
+    const uint r1b = r0b + rowb;
+    for (int unit = lane; unit < 288; unit += 32) {
+        const bool is_r1 = unit >= 144;
+        const uint col = uint(is_r1 ? unit - 144 : unit) * 8u;
+        const uint blk = col >> 6, within = col & 63u;
+        const uint b0 = (is_r1 ? r1b : r0b) + blk * 18u;
+        const float d = SEC4HF(c, b0);
+        const vec4 w0 = vec4(q2_0_elem(c, b0, within, d), q2_0_elem(c, b0, within + 1u, d),
+                             q2_0_elem(c, b0, within + 2u, d), q2_0_elem(c, b0, within + 3u, d));
+        const vec4 w1 = vec4(q2_0_elem(c, b0, within + 4u, d), q2_0_elem(c, b0, within + 5u, d),
+                             q2_0_elem(c, b0, within + 6u, d), q2_0_elem(c, b0, within + 7u, d));
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const uint xb = pid[i] * 1152u + col;
+            const vec4 x0 = h4[xb >> 2];
+            const vec4 x1 = h4[(xb >> 2) + 1u];
+            const float val = dot(w0, x0) + dot(w1, x1);
+            if (is_r1) a1[i] += val; else a0[i] += val;
+        }
+    }
+    for (int i = 0; i < mm; ++i) { a0[i] *= ds; a1[i] *= ds; }
+}
+
