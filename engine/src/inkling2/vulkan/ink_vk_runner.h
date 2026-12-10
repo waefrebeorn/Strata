@@ -161,7 +161,7 @@ struct InkVulkanRunner {
     vk::Pipeline p_top128_part, p_top128_red;
 
     // Pipelines
-    vk::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
+    vk::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm, p_lin_bf16_cm, p_lin_f32_cm;
     vk::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
     vk::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
     vk::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
@@ -457,6 +457,8 @@ struct InkVulkanRunner {
         p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
+        p_lin_bf16_cm  = cx->has_cooperative_matrix() ? cx->pipeline(lib_codecs, "ink_linear_bf16_cm") : p_lin_bf16_mm;
+        p_lin_f32_cm   = cx->has_cooperative_matrix() ? cx->pipeline(lib_codecs, "ink_linear_f32_cm") : p_lin_bf16_mm;
         p_lin_f32_mm   = cx->pipeline(lib_codecs, "ink_linear_f32_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
         // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). The vec kernel
@@ -1424,6 +1426,12 @@ struct InkVulkanRunner {
                 d.grid[0] = (uint32_t)((N + 15) / 16);
                 d.grid[1] = (uint32_t)((M + 31) / 32);
                 d.tg[0] = 256;
+                if (cx->has_cooperative_matrix() && std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1' &&
+                    std::getenv("INK_VK_LIN_BF16_CM")) {  // v1 slower than bf16_mm (scalar B staging); see GAP
+                    d.p = &p_lin_bf16_cm;  // coopmat GEMM: 128 rows x 16 toks per workgroup
+                    d.grid[0] = (uint32_t)((N + 127) / 128);
+                    d.grid[1] = (uint32_t)((M + 15) / 16);
+                }
             } else {
                 // vk V1: generic mv kernel covers any M (mm path unported).
                 d.p = &p_lin_bf16_mv;
@@ -1453,6 +1461,11 @@ struct InkVulkanRunner {
                 d.grid[0] = (uint32_t)((N + 63) / 64);
                 d.grid[1] = (uint32_t)((M + 31) / 32);
                 d.tg[0] = 256;
+                if (cx->has_cooperative_matrix() && std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1') {
+                    d.p = &p_lin_f32_cm;
+                    d.grid[0] = (uint32_t)((N + 127) / 128);
+                    d.grid[1] = (uint32_t)((M + 15) / 16);
+                }
             } else {
                 d.p = &p_lin_f32;
                 d.grid[0] = (uint32_t)((N + 3) / 4);

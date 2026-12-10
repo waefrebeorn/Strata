@@ -1,0 +1,78 @@
+// ink_linear_bf16_cm.comp - cooperative-matrix BF16 GEMM for prefill.
+// Same contract as ink_linear_bf16_mm (bindings 0/1/2, push {N,K,M},
+// y[tok*N+row] = sum_k x[tok*K+k] * bf16(w[row*K+k])). Workgroup covers
+// 128 rows x 16 tokens (8 subgroups x 16 rows); K loop in 16 steps with
+// fp16 shared staging + coopMatMulAdd. bf16->fp16 staging is exact for
+// in-range values (wider mantissa); activations round to fp16 (lossy
+// class, opt-in INK_VK_MOE_CM=1 like the MoE cm kernels). Host requires
+// K % 16 == 0. Sidecar .spv via prelude-concat glslang (see gu_cm note).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer WB { uint16_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { vec4 x[]; };
+layout(set=0, binding=2) writeonly buffer YB { float y[]; };
+layout(push_constant) uniform PC { int N; int K; int M; } pc;
+
+shared float16_t shA[8 * 256];
+shared float16_t shB[8 * 256];
+shared float shC[8 * 256];
+
+void main() {
+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
+    const int row0 = int(gl_WorkGroupID.x) * 128;
+    const int tok0 = int(gl_WorkGroupID.y) * 16;
+    const int rows_here = min(128, pc.N - row0);
+    const int toks_here = min(16, pc.M - tok0);
+    if (rows_here <= 0 || toks_here <= 0) return;
+    const int rows_g = row0 + int(sg) * 16;
+    const uint sgo = sg * 256u;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (int k0 = 0; k0 < pc.K; k0 += 16) {
+        // stage A [tok][k] fp16: 2 vec4 loads per lane
+        {
+            const uint t = lane >> 1, vv = lane & 1u;
+            if (int(t) < toks_here) {
+                const uint xb = uint(tok0 + int(t)) * uint(pc.K) + uint(k0) + vv * 8u;
+                const vec4 x0 = x[xb >> 2];
+                const vec4 x1 = x[(xb >> 2) + 1u];
+                const uint dst = sgo + t * 16u + vv * 8u;
+                shA[dst + 0u] = float16_t(x0.x); shA[dst + 1u] = float16_t(x0.y);
+                shA[dst + 2u] = float16_t(x0.z); shA[dst + 3u] = float16_t(x0.w);
+                shA[dst + 4u] = float16_t(x1.x); shA[dst + 5u] = float16_t(x1.y);
+                shA[dst + 6u] = float16_t(x1.z); shA[dst + 7u] = float16_t(x1.w);
+            } else {
+                for (uint jj = 0u; jj < 8u; ++jj) shA[sgo + t * 16u + vv * 8u + jj] = float16_t(0.0);
+            }
+        }
+        // stage B [k][row] fp16 from bf16: lane = (row_local, kgroup)
+        {
+            const uint rl = lane >> 1, cg2 = lane & 1u;
+            const int r = rows_g + int(rl);
+            const uint wb = r < pc.N ? (uint(r) * uint(pc.K) + uint(k0) + cg2 * 8u) : 0u;
+            for (uint jj = 0u; jj < 8u; ++jj) {
+                const float wf = r < pc.N ? uintBitsToFloat(uint(w[wb + jj]) << 16) : 0.0;
+                shB[sgo + (cg2 * 8u + jj) * 16u + rl] = float16_t(wf);
+            }
+        }
+        subgroupBarrier();
+        coopMatLoad(A, shA, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(B, shB, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
+        C = coopMatMulAdd(A, B, C);
+        subgroupBarrier();
+    }
+
+    coopMatStore(C, shC, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    for (uint idx = gl_LocalInvocationIndex; idx < 2048u; idx += 256u) {
+        const uint sg2 = idx >> 8, el = idx & 255u;
+        const uint t = el >> 4, nn = el & 15u;
+        if (int(t) >= toks_here) continue;
+        const int r = row0 + int(sg2) * 16 + int(nn);
+        if (r < pc.N) y[uint(tok0 + int(t)) * uint(pc.N) + uint(r)] = shC[idx];
+    }
+}
