@@ -1330,6 +1330,7 @@ private:
             st.slot_ids = {slot};
             st.pos = {anchor_pos};
             st.tok_ids = {anchor_tok};
+            st.logits_last_only_idx = 0;  // canonical single-row argmax (build_step parity)
             st.capture_taps = true;
             st.compute_logits = true;
             int32_t tok = 0;
