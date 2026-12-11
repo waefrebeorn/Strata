@@ -319,6 +319,67 @@ inline bool extract_gguf_tokenizer_json(const std::string& shard0_path, std::str
     return true;
 }
 
+
+// Parallel memcpy for multi-GB ingest copies (wakeup #51): a serial
+// memcpy into fresh pages runs at ~3.4 GB/s (fault-bound: ~2us per 4K
+// fault); chunked across threads the faults + bandwidth parallelize.
+inline void par_memcpy(uint8_t* dst, const uint8_t* src, size_t n) {
+    unsigned nt = std::thread::hardware_concurrency();
+    if (nt == 0) nt = 1;
+    if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
+    nt = std::min<unsigned>(nt, 16);
+    const size_t CH = 64ull << 20;
+    if (nt <= 1 || n < (128ull << 20)) { std::memcpy(dst, src, n); return; }
+    const size_t nch = (n + CH - 1) / CH;
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (;;) {
+            const size_t c = next.fetch_add(1, std::memory_order_relaxed);
+            if (c >= nch) return;
+            const size_t off = c * CH;
+            std::memcpy(dst + off, src + off, std::min(CH, n - off));
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(nt - 1);
+    for (unsigned t = 1; t < nt; ++t) pool.emplace_back(work);
+    work();
+    for (auto& th : pool) th.join();
+}
+
+
+// Parallel page-touch (wakeup #51): faults fresh pages across threads so
+// a following resize()/memset runs at RAM speed instead of fault speed.
+// Caller must own the range exclusively (no concurrent writers).
+inline void par_touch(uint8_t* dst, size_t n) {
+    unsigned nt = std::thread::hardware_concurrency();
+    if (nt == 0) nt = 1;
+    if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
+    nt = std::min<unsigned>(nt, 16);
+    const size_t CH = 64ull << 20;
+    if (nt <= 1 || n < (128ull << 20)) {
+        volatile uint8_t* v = dst;
+        for (size_t i = 0; i < n; i += 4096) v[i] = 0;
+        return;
+    }
+    const size_t nch = (n + CH - 1) / CH;
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (;;) {
+            const size_t c = next.fetch_add(1, std::memory_order_relaxed);
+            if (c >= nch) return;
+            volatile uint8_t* v = dst + c * CH;
+            const size_t m = std::min(CH, n - c * CH);
+            for (size_t i = 0; i < m; i += 4096) v[i] = 0;
+        }
+    };
+    std::vector<std::thread> pool;
+    pool.reserve(nt - 1);
+    for (unsigned t = 1; t < nt; ++t) pool.emplace_back(work);
+    work();
+    for (auto& th : pool) th.join();
+}
+
 }  // namespace gguf_detail
 
 struct GgufAdapter {
@@ -545,21 +606,31 @@ struct GgufAdapter {
             sec1_frontier_.store(0); sec1_stop_.store(false);
         }
         std::thread arena_prefault([this] {
+            // Touch pages ONLY at/above the live frontier (per-page check
+            // under the lock): conversion writes always land below the
+            // frontier published by arena_grow, so prefault writes can
+            // never zero a byte conversion already produced. (Wakeup #51
+            // corruption: behind-frontier touches raced parallel writers.)
             size_t done = 0;
             while (!sec1_stop_.load(std::memory_order_relaxed)) {
-                std::lock_guard<std::mutex> lk(sec1_mu_);
-                if (!sec1_buf_) break;
-                const size_t beyond = sec1_frontier_.load(std::memory_order_relaxed) + (size_t)(256ull << 20);
-                const size_t target = std::min(beyond, sec1_cap_);
-                if (done < target) {
-                    const size_t slab = std::min(target, done + (size_t)(16ull << 20));
+                bool touched = false;
+                {
+                    std::lock_guard<std::mutex> lk(sec1_mu_);
+                    if (!sec1_buf_) break;
+                    const size_t fr = sec1_frontier_.load(std::memory_order_relaxed);
+                    const size_t beyond = fr + (size_t)(256ull << 20);
+                    const size_t target = std::min(beyond, sec1_cap_);
+                    if (done < fr) done = fr;
                     volatile uint8_t* vp = sec1_buf_;
-                    for (size_t i = done; i < slab; i += 4096) vp[i] = 0;
-                    done = slab;
-                } else {
-                    lk.~lock_guard();
-                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    const size_t slab_end = std::min(target, done + (size_t)(16ull << 20));
+                    for (size_t i = done; i < slab_end; i += 4096) {
+                        if (i < sec1_frontier_.load(std::memory_order_relaxed)) { done = i; break; }
+                        vp[i] = 0;
+                        touched = true;
+                        done = i + 4096;
+                    }
                 }
+                if (!touched) std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
         });
         auto arena_grow = [&](size_t need) {
@@ -1239,7 +1310,10 @@ struct GgufAdapter {
     }
 
     bool read_section1(std::vector<uint8_t>& out, std::string&) const {
-        out.assign(sec1_buf_, sec1_buf_ + sec1_len_);
+        out.reserve(sec1_len_);
+        gguf_detail::par_touch(out.data(), sec1_len_);  // resize fill then runs memset-speed
+        out.resize(sec1_len_);
+        if (sec1_len_) gguf_detail::par_memcpy(out.data(), sec1_buf_, sec1_len_);
         return true;
     }
 

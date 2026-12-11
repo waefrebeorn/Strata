@@ -1076,8 +1076,9 @@ struct InkVulkanModel {
             return false;
         }
         base = static_cast<uint8_t*>(m);
+        ::madvise(m, map_len, MADV_HUGEPAGE);  // wakeup #51: 2MB folds cut fault tax (Strata #3321)
         if (!sec1.empty()) {
-            std::memcpy(base + sec1_off, sec1.data(), sec1.size());
+            ink2::gguf_detail::par_memcpy(base + sec1_off, sec1.data(), sec1.size());
         }
         sec1.clear();
         sec1.shrink_to_fit();
