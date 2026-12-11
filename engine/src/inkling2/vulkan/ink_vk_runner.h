@@ -240,6 +240,8 @@ struct InkVulkanRunner {
     // 8 Global visits -> linear [max_slots, max_ctx, 8, 128] FP16 per Global visit
     std::vector<vk::Buffer> kv_k;        // [48]
     vk::Buffer kv_arena_, aux_arena_;  // wakeup #55 arenas backing kv_k/sc_* views
+    std::vector<vk::Buffer> scratch_arenas_;  // wakeup #72 growable scratch arena backing b_* views
+    std::vector<vk::Buffer> host_arenas_;  // wakeup #72 growable host arena backing CPU-written b_* views
     std::vector<vk::Buffer> kv_v;        // [48]
     std::vector<int> visit_kv_stride;     // [48]: swa_ring for SWA, max_ctx for global
 
@@ -776,6 +778,7 @@ struct InkVulkanRunner {
 
         size_t kv_bytes_tot = 0, sc_bytes_tot = 0;
         const size_t kv_elem_bytes = kv_is_fp8 ? 1ul : sizeof(uint16_t);
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: pipelines done %.3fs\n", vk::now_s() - _rt0);
         // Arena carve (wakeup #55): one alloc per pool instead of ~480
         // alloc_device calls (~0.46s of driver alloc latency). Views are
         // offset bindings into kv_arena_/aux_arena_. Escape: INK_VK_NO_KV_ARENA=1.
@@ -797,6 +800,7 @@ struct InkVulkanRunner {
             }
             kv_arena_ = cx->alloc_device(kv_tot + align256(2 * (size_t)max_slots * max_ctx * c.n_kv * c.head_dim * kv_elem_bytes));
             aux_arena_ = cx->alloc_device(aux_tot + align256(2 * (size_t)max_slots * 3 * c.hidden * sizeof(float)));
+            if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: arenas allocated %.3fs\n", vk::now_s() - _rt0);
         }
         std::vector<size_t> kv_bounds, aux_bounds;
         if (kv_arena_on) { kv_bounds = cx->arena_sub_bounds(kv_arena_); aux_bounds = cx->arena_sub_bounds(aux_arena_); }
@@ -846,6 +850,7 @@ struct InkVulkanRunner {
             sc_bytes_tot += 2 * sc_kv + 2 * sc_d;
         }
         // one slot's short-conv snapshot (snapshot_slot / restore_slot) stages through this
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: visits carved %.3fs\n", vk::now_s() - _rt0);
         cx->reserve_transfer((size_t)c.n_visits * 6 * (c.n_kv * c.head_dim + c.hidden) * sizeof(float));
         b_tree_parent   = cx->alloc(32 * sizeof(int32_t));
         b_tree_anc_mask = cx->alloc(32 * sizeof(uint32_t));
@@ -863,45 +868,86 @@ struct InkVulkanRunner {
         b_slot_tok_off = cx->alloc((size_t)max_slots * 4);
         b_slot_tok_cnt = cx->alloc((size_t)max_slots * 4);
         b_slot_tok_idx = cx->alloc(MB * 4);
+        // Growable scratch arena (wakeup #72): ~75 alloc_device calls at
+        // ~2ms driver cost each replaced by sub-allocated views into a few
+        // arenas (single pass, no re-execution). Views are never freed
+        // individually (arenas registered in Context bufs, freed at dtor).
+        // Escape: INK_VK_NO_SCRATCH_ARENA=1.
+        const bool scratch_arena_on = !std::getenv("INK_VK_NO_SCRATCH_ARENA");
+        size_t scratch_off = 0;
+        std::vector<size_t> scratch_bounds;
+        size_t host_off = 0;
+        std::vector<size_t> host_bounds;
+        bool host_arena_suppress = false;  // doorbell block: independent allocs (GAP #72)
+        auto host_take = [&](size_t n) -> vk::Buffer {
+            if (!scratch_arena_on || std::getenv("INK_VK_NO_HOST_ARENA") || host_arena_suppress) return cx->alloc(n);
+            n = align256(n);
+            if (host_arenas_.empty() || host_off + n > host_arenas_.back().bytes) {
+                size_t want = n;
+                if (!host_arenas_.empty()) want = std::max(want, host_arenas_.back().bytes * 2);
+                want = std::max(want, (size_t)(16ull << 20));
+                host_arenas_.push_back(cx->alloc_staging(want));
+                host_bounds = cx->arena_sub_bounds(host_arenas_.back());
+                host_off = 0;
+            }
+            pad_to_bound(host_off, n, host_bounds);
+            vk::Buffer r = cx->arena_view(host_arenas_.back(), host_off, n);
+            host_off += n;
+            return r;
+        };
+        auto scratch_take = [&](size_t n) -> vk::Buffer {
+            if (!scratch_arena_on || std::getenv("INK_VK_NO_DEV_ARENA")) return cx->alloc_device(n);
+            n = align256(n);
+            if (scratch_arenas_.empty() || scratch_off + n > scratch_arenas_.back().bytes) {
+                size_t want = n;
+                if (!scratch_arenas_.empty()) want = std::max(want, scratch_arenas_.back().bytes * 2);
+                want = std::max(want, (size_t)(64ull << 20));
+                scratch_arenas_.push_back(cx->alloc_device(want));
+                scratch_bounds = cx->arena_sub_bounds(scratch_arenas_.back());
+                scratch_off = 0;
+            }
+            pad_to_bound(scratch_off, n, scratch_bounds);
+            vk::Buffer r = cx->arena_view(scratch_arenas_.back(), scratch_off, n);
+            scratch_off += n;
+            return r;
+        };
+        b_cur       = scratch_take(MB * D * 4);
+        b_res       = scratch_take(MB * D * 4);
+        b_blocks    = scratch_take(6 * MB * D * 4);
+        b_prelude   = scratch_take(MB * D * 4);
+        b_bank_blk  = scratch_take(2 * MB * D * 4);
+        b_bank_out  = scratch_take(MB * D * 4);
+        b_msgs      = scratch_take(4 * MB * D * 4);
+        b_in3       = scratch_take(3 * MB * D * 4);
+        b_cat       = scratch_take(3 * MB * 2 * D * 4);
+        b_ctrl_gate = scratch_take(3 * MB * c.gate_rank * 4);
+        b_q         = scratch_take(MB * (c.n_head * c.head_dim) * 4);
+        b_k_raw     = scratch_take(MB * (c.n_kv * c.head_dim) * 4);
+        b_v_raw     = scratch_take(MB * (c.n_kv * c.head_dim) * 4);
+        b_k         = scratch_take(MB * (c.n_kv * c.head_dim) * 4);
+        b_v         = scratch_take(MB * (c.n_kv * c.head_dim) * 4);
+        b_r         = scratch_take(MB * (c.n_head * c.d_rel) * 4);
+        b_kd_taps   = scratch_take(MB * 32 * 4);
+        b_vd_taps   = scratch_take(MB * 32 * 4);
+        b_sinks        = scratch_take(MB * c.n_head * 4);
+        b_gate_attn    = scratch_take(MB * (c.n_head * c.head_dim) * 4);
+        b_attn_out     = scratch_take(MB * (c.n_head * c.head_dim) * 4);
+        b_attn_part_o  = scratch_take(32ul * c.n_head * 8ul * c.head_dim * 4);
+        b_attn_part_ml = scratch_take(32ul * c.n_head * 8ul * 2ul * 4);
+        b_wo_raw       = scratch_take(MB * D * 4);
+        b_wo        = scratch_take(MB * D * 4);
 
-        b_cur       = cx->alloc_device(MB * D * 4);
-        b_res       = cx->alloc_device(MB * D * 4);
-        b_blocks    = cx->alloc_device(6 * MB * D * 4);
-        b_prelude   = cx->alloc_device(MB * D * 4);
-        b_bank_blk  = cx->alloc_device(2 * MB * D * 4);
-        b_bank_out  = cx->alloc_device(MB * D * 4);
-        b_msgs      = cx->alloc_device(4 * MB * D * 4);
-        b_in3       = cx->alloc_device(3 * MB * D * 4);
-        b_cat       = cx->alloc_device(3 * MB * 2 * D * 4);
-        b_ctrl_gate = cx->alloc_device(3 * MB * c.gate_rank * 4);
-
-        b_q         = cx->alloc_device(MB * (c.n_head * c.head_dim) * 4);
-        b_k_raw     = cx->alloc_device(MB * (c.n_kv * c.head_dim) * 4);
-        b_v_raw     = cx->alloc_device(MB * (c.n_kv * c.head_dim) * 4);
-        b_k         = cx->alloc_device(MB * (c.n_kv * c.head_dim) * 4);
-        b_v         = cx->alloc_device(MB * (c.n_kv * c.head_dim) * 4);
-        b_r         = cx->alloc_device(MB * (c.n_head * c.d_rel) * 4);
-        b_kd_taps   = cx->alloc_device(MB * 32 * 4);
-        b_vd_taps   = cx->alloc_device(MB * 32 * 4);
-        b_sinks        = cx->alloc_device(MB * c.n_head * 4);
-        b_gate_attn    = cx->alloc_device(MB * (c.n_head * c.head_dim) * 4);
-        b_attn_out     = cx->alloc_device(MB * (c.n_head * c.head_dim) * 4);
-        b_attn_part_o  = cx->alloc_device(32ul * c.n_head * 8ul * c.head_dim * 4);
-        b_attn_part_ml = cx->alloc_device(32ul * c.n_head * 8ul * 2ul * 4);
-        b_wo_raw       = cx->alloc_device(MB * D * 4);
-        b_wo        = cx->alloc_device(MB * D * 4);
-
-        b_mlp_in    = cx->alloc_device(MB * D * 4);
-        b_r_logits  = cx->alloc_device(MB * c.n_experts * 4);
-        b_topk_idx  = cx->alloc_device(MB * c.top_k * 4);
-        b_topk_w    = cx->alloc_device(MB * c.top_k * 4);
+        b_mlp_in    = scratch_take(MB * D * 4);
+        b_r_logits  = scratch_take(MB * c.n_experts * 4);
+        b_topk_idx  = scratch_take(MB * c.top_k * 4);
+        b_topk_w    = scratch_take(MB * c.top_k * 4);
         // WuBu adapt-pool (default ON when the expert pool is active, like
         // CUDA STRATA_ADAPT_FETCH default on sm120 <=16GiB; INK_VK_ADAPT_POOL=0 off)
         adapt_on_ = mod->pool_on_;
         if (const char* e = std::getenv("INK_VK_ADAPT_POOL"))
             adapt_on_ = (e[0] != '0') && mod->pool_on_;
         if (adapt_on_) {
-            b_topk_hist_ = cx->alloc_device((size_t)c.n_visits * c.top_k * 4);
+            b_topk_hist_ = scratch_take((size_t)c.n_visits * c.top_k * 4);
             adapt_freq_.assign((size_t)c.n_phys * c.n_experts, 0);
             if (const char* e = std::getenv("INK_VK_ADAPT_EVERY"))
                 adapt_every_ = std::max(1, std::atoi(e));
@@ -910,10 +956,10 @@ struct InkVulkanRunner {
         copylane_on_ = mod->pool_on_ && std::getenv("INK_VK_COPYLANE") &&
                        std::getenv("INK_VK_COPYLANE")[0] == '1';
         if (copylane_on_) {
-            b_uexp_s_ = cx->alloc_device((size_t)c.top_k * 4);
-            b_uoff_s_ = cx->alloc_device((size_t)c.top_k * 4);
-            b_ucnt_s_ = cx->alloc_device((size_t)c.top_k * 4);
-            b_meta_s_ = cx->alloc_device(16 * 4);
+            b_uexp_s_ = scratch_take((size_t)c.top_k * 4);
+            b_uoff_s_ = scratch_take((size_t)c.top_k * 4);
+            b_ucnt_s_ = scratch_take((size_t)c.top_k * 4);
+            b_meta_s_ = scratch_take(16 * 4);
             fprintf(stderr, "[ink_vk] copy lane: ON (segmented decode)\n");
         }
         // Doorbell default ON with pool (measured +10% decode on correct base
@@ -923,63 +969,65 @@ struct InkVulkanRunner {
             doorbell_on_ = (e[0] != '0') && mod->pool_on_;
         if (doorbell_on_) {
             copylane_on_ = false;
-            b_mirror_ = cx->alloc((size_t)c.n_visits * 40 * 4);
-            b_flags_  = cx->alloc((size_t)c.n_visits * 4);
-            b_ready_  = cx->alloc((size_t)c.n_visits * 4);
-            b_epoch_  = cx->alloc(4);
-            b_done_   = cx->alloc((size_t)c.n_visits * 4);
-            b_uexp_r_ = cx->alloc((size_t)c.top_k * 4);
-            b_uoff_r_ = cx->alloc((size_t)c.top_k * 4);
-            b_ucnt_r_ = cx->alloc((size_t)c.top_k * 4);
-            b_meta_r_ = cx->alloc(16 * 4);
-            b_uexp_c_ = cx->alloc((size_t)c.top_k * 4);
-            b_uoff_c_ = cx->alloc((size_t)c.top_k * 4);
-            b_ucnt_c_ = cx->alloc((size_t)c.top_k * 4);
-            b_meta_c_ = cx->alloc(16 * 4);
+            host_arena_suppress = true;  // GAP #72: arena views hang doorbell GPU spin (unrooted)
+            b_mirror_ = host_take((size_t)c.n_visits * 40 * 4);
+            b_flags_  = host_take((size_t)c.n_visits * 4);
+            b_ready_  = host_take((size_t)c.n_visits * 4);
+            b_epoch_  = host_take(4);
+            b_done_   = host_take((size_t)c.n_visits * 4);
+            b_uexp_r_ = host_take((size_t)c.top_k * 4);
+            b_uoff_r_ = host_take((size_t)c.top_k * 4);
+            b_ucnt_r_ = host_take((size_t)c.top_k * 4);
+            b_meta_r_ = host_take(16 * 4);
+            b_uexp_c_ = host_take((size_t)c.top_k * 4);
+            b_uoff_c_ = host_take((size_t)c.top_k * 4);
+            b_ucnt_c_ = host_take((size_t)c.top_k * 4);
+            b_meta_c_ = host_take(16 * 4);
+            host_arena_suppress = false;
             for (vk::Buffer* fb : {&b_flags_, &b_done_, &b_ready_})
                 if (fb->ptr) memset(fb->ptr, 0, (size_t)c.n_visits * 4);
             worker_ = std::thread([this] { doorbell_worker(); });
             fprintf(stderr, "[ink_vk] doorbell: ON (in-graph staging)\n");
         }
-        b_moe_uexp  = cx->alloc_device(c.n_experts * 4);
-        b_moe_uoff  = cx->alloc_device(c.n_experts * 4);
-        b_moe_ucnt  = cx->alloc_device(c.n_experts * 4);
-        b_moe_pairs = cx->alloc_device(MB * c.top_k * 4);
-        b_moe_meta  = cx->alloc_device(16 * 4);
-        b_moe_tiles = cx->alloc_device((MB * c.top_k / 32 + 256) * 8);
-        b_gridtab   = cx->alloc_device(sizeof(kInkMoeGridTab));
-        b_q8act     = cx->alloc_device(2048 * 72 * 9 * 4);
-        b_q8h       = cx->alloc_device(4096 * 36 * 9 * 4);
+        b_moe_uexp  = scratch_take(c.n_experts * 4);
+        b_moe_uoff  = scratch_take(c.n_experts * 4);
+        b_moe_ucnt  = scratch_take(c.n_experts * 4);
+        b_moe_pairs = scratch_take(MB * c.top_k * 4);
+        b_moe_meta  = scratch_take(16 * 4);
+        b_moe_tiles = scratch_take((MB * c.top_k / 32 + 256) * 8);
+        b_gridtab   = scratch_take(sizeof(kInkMoeGridTab));
+        b_q8act     = scratch_take(2048 * 72 * 9 * 4);
+        b_q8h       = scratch_take(4096 * 36 * 9 * 4);
         cx->transfer({vk::Context::write(b_gridtab, 0, kInkMoeGridTab, sizeof(kInkMoeGridTab))});
-        b_moe_h     = cx->alloc_device(MB * c.top_k * c.inter * 4);
-        b_moe_yp    = cx->alloc_device(MB * c.top_k * D * 4);
-        b_moe_raw   = cx->alloc_device(MB * D * 4);
-        b_moe_out   = cx->alloc_device(MB * D * 4);
+        b_moe_h     = scratch_take(MB * c.top_k * c.inter * 4);
+        b_moe_yp    = scratch_take(MB * c.top_k * D * 4);
+        b_moe_raw   = scratch_take(MB * D * 4);
+        b_moe_out   = scratch_take(MB * D * 4);
 
-        b_h_out     = cx->alloc_device(MB * D * 4);
-        b_h_norm    = cx->alloc_device(MB * D * 4);
-        b_h_gather  = cx->alloc_device(64ul * D * 4);
+        b_h_out     = scratch_take(MB * D * 4);
+        b_h_norm    = scratch_take(MB * D * 4);
+        b_h_gather  = scratch_take(64ul * D * 4);
         // Logits buffer: up to min(max_batch, 64) rows simultaneously (prefill uses last-token-only mode!)
         const size_t logits_bytes = (size_t)std::min(max_batch, 64) * c.vocab_padded * 4;
-        b_logits    = cx->alloc_device(logits_bytes);
+        b_logits    = scratch_take(logits_bytes);
         cx->reserve_transfer(logits_bytes);  // host reads of b_logits stage through this
-        b_argmax    = cx->alloc(MB * 4);
-        bd_part_val = cx->alloc(16ul * 16384ul * 4);
-        bd_part_idx = cx->alloc(16ul * 16384ul * 4);
-        b_taps4     = cx->alloc(4 * MB * D * 4);
+        b_argmax    = host_take(MB * 4);
+        bd_part_val = host_take(16ul * 16384ul * 4);
+        bd_part_idx = host_take(16ul * 16384ul * 4);
+        b_taps4     = host_take(4 * MB * D * 4);
         if (m5.active && m5.use_swa_intrachunk) {
             const size_t pf_kv_b = MB * (size_t)c.n_kv * (size_t)c.head_dim * sizeof(uint16_t);
-            b_pf_k_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
-            b_pf_v_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
+            b_pf_k_f16 = m5.use_untracked_scratch ? host_take(pf_kv_b) : host_take(pf_kv_b);
+            b_pf_v_f16 = m5.use_untracked_scratch ? host_take(pf_kv_b) : host_take(pf_kv_b);
         }
         // Candidate rows: the M5 Max config, and any device whose logits live in unmapped VRAM, where reading a full
         // 200058-float row back costs a staged transfer per step (2.3 ms on an RTX 5060 Ti over TB4).
         use_candidates = (m5.active && m5.use_candidates) || b_logits.ptr == nullptr;
         if (use_candidates) {
-            auto al = [&](size_t nb) { return m5.use_untracked_scratch ? cx->alloc_untracked(nb) : cx->alloc(nb); };
-            b_top128_part_id  = cx->alloc_device(64ul * 16ul * 128ul * sizeof(int32_t));
-            b_top128_part_val = cx->alloc_device(64ul * 16ul * 128ul * sizeof(float));
-            b_top128_part_fin = cx->alloc_device(64ul * 16ul);
+            auto al = [&](size_t nb) { return m5.use_untracked_scratch ? cx->alloc_untracked(nb) : host_take(nb); };
+            b_top128_part_id  = scratch_take(64ul * 16ul * 128ul * sizeof(int32_t));
+            b_top128_part_val = scratch_take(64ul * 16ul * 128ul * sizeof(float));
+            b_top128_part_fin = scratch_take(64ul * 16ul);
             b_top128_id       = al(64ul * 128ul * sizeof(int32_t));
             b_top128_val      = al(64ul * 128ul * sizeof(float));
             b_top128_fin      = al(64ul);
@@ -990,48 +1038,48 @@ struct InkVulkanRunner {
             for (int l = 0; l < 3; ++l) {
                 dsp_kv_stride[l] = c.dspark_is_swa[l] ? std::min(max_ctx, c.dspark_swa_win) : max_ctx;
                 const size_t dkv = (size_t)max_slots * (size_t)dsp_kv_stride[l] * c.n_kv * c.head_dim * sizeof(uint16_t);
-                dsp_ctx_k[l] = cx->alloc(dkv);
-                dsp_ctx_v[l] = cx->alloc(dkv);
-                dsp_tree_k[l] = cx->alloc(dtkv);
-                dsp_tree_v[l] = cx->alloc(dtkv);
+                dsp_ctx_k[l] = host_take(dkv);
+                dsp_ctx_v[l] = host_take(dkv);
+                dsp_tree_k[l] = host_take(dtkv);
+                dsp_tree_v[l] = host_take(dtkv);
             }
-            bd_tree_states = cx->alloc(9ul * 256ul * sizeof(float));  // [0..7] main states + [8] branch scratch state
-            bd_tree_top3_i = cx->alloc(7ul * 3ul * sizeof(int32_t));
-            bd_tree_top3_v = cx->alloc(7ul * 3ul * sizeof(float));
-            bd_tree_btoks  = cx->alloc(8ul * 8ul * sizeof(int32_t));  // up to 8 branches x 8 tokens
-            bd_beam_st_in  = cx->alloc(4ul * 256ul * sizeof(float));
-            bd_beam_st_out = cx->alloc(4ul * 256ul * sizeof(float));
-            bd_beam_lat    = cx->alloc(4ul * 256ul * sizeof(float));
-            bd_beam_joint  = cx->alloc(4ul * 5120ul * sizeof(float));
-            bd_beam_rproj  = cx->alloc(4ul * 768ul * sizeof(float));
-            bd_beam_toks   = cx->alloc(4ul * sizeof(int32_t));
-            bd_beam_logp   = cx->alloc(4ul * sizeof(float));
-            bd_beam_pidx   = cx->alloc(4ul * sizeof(int32_t));
-            bd_beam_pool   = cx->alloc(52ul * sizeof(DspPoolNodeHost));
-            dsp_frnn_slot = cx->alloc((size_t)max_slots * D * 4);
-            dsp_frnn_tmp  = cx->alloc(MB * D * 4);
+            bd_tree_states = host_take(9ul * 256ul * sizeof(float));  // [0..7] main states + [8] branch scratch state
+            bd_tree_top3_i = host_take(7ul * 3ul * sizeof(int32_t));
+            bd_tree_top3_v = host_take(7ul * 3ul * sizeof(float));
+            bd_tree_btoks  = host_take(8ul * 8ul * sizeof(int32_t));  // up to 8 branches x 8 tokens
+            bd_beam_st_in  = host_take(4ul * 256ul * sizeof(float));
+            bd_beam_st_out = host_take(4ul * 256ul * sizeof(float));
+            bd_beam_lat    = host_take(4ul * 256ul * sizeof(float));
+            bd_beam_joint  = host_take(4ul * 5120ul * sizeof(float));
+            bd_beam_rproj  = host_take(4ul * 768ul * sizeof(float));
+            bd_beam_toks   = host_take(4ul * sizeof(int32_t));
+            bd_beam_logp   = host_take(4ul * sizeof(float));
+            bd_beam_pidx   = host_take(4ul * sizeof(int32_t));
+            bd_beam_pool   = host_take(52ul * sizeof(DspPoolNodeHost));
+            dsp_frnn_slot = host_take((size_t)max_slots * D * 4);
+            dsp_frnn_tmp  = host_take(MB * D * 4);
 
-            bd_cur         = cx->alloc(8 * D * 4);
-            bd_res         = cx->alloc(8 * D * 4);
-            bd_h           = cx->alloc(8 * D * 4);
-            bd_q           = cx->alloc(8 * 3072 * 4);
-            bd_k           = cx->alloc(8 * 1024 * 4);
-            bd_v           = cx->alloc(8 * 1024 * 4);
-            bd_ao          = cx->alloc(8 * 3072 * 4);
-            bd_proj        = cx->alloc(8 * D * 4);
-            bd_mg          = cx->alloc(8 * 9216 * 4);
-            bd_mu          = cx->alloc(8 * 9216 * 4);
-            bd_mh          = cx->alloc(8 * 9216 * 4);
-            bd_logits      = cx->alloc(c.vocab_padded * 4);
-            bd_comb        = cx->alloc(D * 4);
-            bd_state       = cx->alloc(256 * 4);
-            bd_joint       = cx->alloc(5120 * 4);
-            bd_rproj       = cx->alloc(768 * 4);
-            bd_latent      = cx->alloc(256 * 4);
-            bd_corr        = cx->alloc(D * 4);
-            bd_tok_chain   = cx->alloc(8 * 4);
-            bd_cand_val    = cx->alloc(7ul * 512ul * sizeof(float));
-            bd_cand_idx    = cx->alloc(7ul * 512ul * sizeof(int32_t));
+            bd_cur         = host_take(8 * D * 4);
+            bd_res         = host_take(8 * D * 4);
+            bd_h           = host_take(8 * D * 4);
+            bd_q           = host_take(8 * 3072 * 4);
+            bd_k           = host_take(8 * 1024 * 4);
+            bd_v           = host_take(8 * 1024 * 4);
+            bd_ao          = host_take(8 * 3072 * 4);
+            bd_proj        = host_take(8 * D * 4);
+            bd_mg          = host_take(8 * 9216 * 4);
+            bd_mu          = host_take(8 * 9216 * 4);
+            bd_mh          = host_take(8 * 9216 * 4);
+            bd_logits      = host_take(c.vocab_padded * 4);
+            bd_comb        = host_take(D * 4);
+            bd_state       = host_take(256 * 4);
+            bd_joint       = host_take(5120 * 4);
+            bd_rproj       = host_take(768 * 4);
+            bd_latent      = host_take(256 * 4);
+            bd_corr        = host_take(D * 4);
+            bd_tok_chain   = host_take(8 * 4);
+            bd_cand_val    = host_take(7ul * 512ul * sizeof(float));
+            bd_cand_idx    = host_take(7ul * 512ul * sizeof(int32_t));
 
             // Precompute EXACT low-rank M_eff = unembed @ hidden_out.weight [V, 256] as Q8_ROW (~52 MiB, ~12 ms at init)!
             const auto& uti = mod->man.get("model.llm.unembed.weight");
@@ -1039,9 +1087,9 @@ struct InkVulkanRunner {
             if ((uti.fmt == FMT_BF16 || uti.fmt == FMT_Q8ROW || uti.fmt == FMT_S6) &&
                 (hti.fmt == FMT_F32 || hti.fmt == FMT_BF16 || hti.fmt == FMT_Q8ROW) &&
                 hti.rows() == (uint64_t)D && hti.cols() == 256ul) {
-                bd_meff_sc = cx->alloc((size_t)c.vocab_unpadded * sizeof(float));
-                bd_meff_q  = cx->alloc((size_t)c.vocab_unpadded * 256ul);
-                vk::Buffer w_hout_t = cx->alloc(256ul * D * sizeof(uint16_t));
+                bd_meff_sc = host_take((size_t)c.vocab_unpadded * sizeof(float));
+                bd_meff_q  = host_take((size_t)c.vocab_unpadded * 256ul);
+                vk::Buffer w_hout_t = host_take(256ul * D * sizeof(uint16_t));
                 uint16_t* dst_t = w_hout_t.as<uint16_t>();
                 auto f32_to_f16 = [](float f) -> uint16_t {
                     __fp16 h = (__fp16)f;
@@ -1131,10 +1179,9 @@ struct InkVulkanRunner {
             p_mpp_prep_qr        = cx->pipeline(lib_mpp, "ink_mpp_prep_qr");
             p_mpp_relpos_gqa_pf  = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf");
             p_mpp_relpos_gqa_pf_v2 = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf_v2");
-
             const size_t mb_pad = (MB + 31ul) & ~31ul;
             const size_t max_tot_rows = MB * (size_t)c.top_k + (size_t)c.n_experts * 128ul;
-            auto al_m = [&](size_t nb) { return (m5.active && m5.use_untracked_scratch) ? cx->alloc_untracked(nb) : cx->alloc(nb); };
+            auto al_m = [&](size_t nb) { return (m5.active && m5.use_untracked_scratch) ? cx->alloc_untracked(nb) : host_take(nb); };
             b_mpp_x_f16     = al_m(std::max((size_t)8 * 9216, 3ul * MB * 4608ul) * sizeof(uint16_t));
             b_mpp_tmp_out   = al_m(MB * (6552ul + 2112ul) * sizeof(float));
             b_mpp_qh        = al_m(24ul * mb_pad * 128ul * sizeof(uint16_t));
@@ -1189,23 +1236,23 @@ struct InkVulkanRunner {
                 for (int il = 0; il < c.n_phys; ++il) {
                     std::string p = "model.llm.layers." + std::to_string(il);
                     const bool is_swa = (c.is_swa[il] != 0);
-                    w_qrsg_i8_q[il] = cx->alloc_device(6552ul * D);
-                    w_qrsg_i8_s[il] = cx->alloc_device(6552ul * 4);
+                    w_qrsg_i8_q[il] = scratch_take(6552ul * D);
+                    w_qrsg_i8_s[il] = scratch_take(6552ul * 4);
                     cvt_q8_trunk(p + ".attn.wq_du.weight",          w_qrsg_i8_q[il], w_qrsg_i8_s[il], 0);
                     cvt_q8_trunk(p + ".attn.wr_du.weight",          w_qrsg_i8_q[il], w_qrsg_i8_s[il], 3072);
                     cvt_q8_trunk(p + ".attn.attn_sink_proj.weight", w_qrsg_i8_q[il], w_qrsg_i8_s[il], 3456);
                     cvt_q8_trunk(p + ".attn.gate_attn.weight",      w_qrsg_i8_q[il], w_qrsg_i8_s[il], 3480);
 
                     const size_t krows = is_swa ? 1024ul : 1056ul;
-                    w_k_i8_q[il] = cx->alloc_device(krows * D); w_k_i8_s[il] = cx->alloc_device(krows * 4);
-                    w_v_i8_q[il] = cx->alloc_device(krows * D); w_v_i8_s[il] = cx->alloc_device(krows * 4);
+                    w_k_i8_q[il] = scratch_take(krows * D); w_k_i8_s[il] = scratch_take(krows * 4);
+                    w_v_i8_q[il] = scratch_take(krows * D); w_v_i8_s[il] = scratch_take(krows * 4);
                     cvt_q8_trunk(p + ".attn.wk_dv.weight", w_k_i8_q[il], w_k_i8_s[il], 0);
                     cvt_q8_trunk(p + ".attn.wv_dv.weight", w_v_i8_q[il], w_v_i8_s[il], 0);
                     if (!is_swa) {
                         cvt_q8_trunk(p + ".attn.k_sconv.weight_proj", w_k_i8_q[il], w_k_i8_s[il], 1024);
                         cvt_q8_trunk(p + ".attn.v_sconv.weight_proj", w_v_i8_q[il], w_v_i8_s[il], 1024);
                     }
-                    w_wo_i8_q[il] = cx->alloc_device(D * 3072ul); w_wo_i8_s[il] = cx->alloc_device(D * 4);
+                    w_wo_i8_q[il] = scratch_take(D * 3072ul); w_wo_i8_s[il] = scratch_take(D * 4);
                     cvt_q8_trunk(p + ".attn.wo_ud.weight", w_wo_i8_q[il], w_wo_i8_s[il], 0);
                 }
                 const char* cnames[4] = {"attn", "k", "v", "mlp"};
@@ -1213,10 +1260,10 @@ struct InkVulkanRunner {
                     std::string p = "model.llm.layers." + std::to_string(il);
                     const int ci = il - c.core_start;
                     for (int j = 0; j < 4; ++j) {
-                        w_ctrl_dn_i8_q[ci][j] = cx->alloc_device((size_t)c.gate_rank * (2ul * D));
-                        w_ctrl_dn_i8_s[ci][j] = cx->alloc_device((size_t)c.gate_rank * 4);
-                        w_ctrl_gf_i8_q[ci][j] = cx->alloc_device((2ul * D) * (size_t)c.gate_rank);
-                        w_ctrl_gf_i8_s[ci][j] = cx->alloc_device((2ul * D) * 4);
+                        w_ctrl_dn_i8_q[ci][j] = scratch_take((size_t)c.gate_rank * (2ul * D));
+                        w_ctrl_dn_i8_s[ci][j] = scratch_take((size_t)c.gate_rank * 4);
+                        w_ctrl_gf_i8_q[ci][j] = scratch_take((2ul * D) * (size_t)c.gate_rank);
+                        w_ctrl_gf_i8_s[ci][j] = scratch_take((2ul * D) * 4);
                         cvt_q8_trunk(p + ".controllers." + cnames[j] + ".down_weight",   w_ctrl_dn_i8_q[ci][j], w_ctrl_dn_i8_s[ci][j], 0);
                         cvt_q8_trunk(p + ".controllers." + cnames[j] + ".gain_weight",   w_ctrl_gf_i8_q[ci][j], w_ctrl_gf_i8_s[ci][j], 0);
                         cvt_q8_trunk(p + ".controllers." + cnames[j] + ".forget_weight", w_ctrl_gf_i8_q[ci][j], w_ctrl_gf_i8_s[ci][j], D);
@@ -1225,8 +1272,8 @@ struct InkVulkanRunner {
                 // Quantize BF16 unembed [V, D] -> Q8_ROW (halves unembed BW: 922 -> 461 MB, -0.9 ms M=1 / -3.7 ms C16!)
                 const auto& uti = mod->man.get("model.llm.unembed.weight");
                 if (uti.fmt == FMT_BF16) {
-                    w_unemb_i8_q = cx->alloc_device((size_t)c.vocab_unpadded * D);
-                    w_unemb_i8_s = cx->alloc_device((size_t)c.vocab_unpadded * 4);
+                    w_unemb_i8_q = scratch_take((size_t)c.vocab_unpadded * D);
+                    w_unemb_i8_s = scratch_take((size_t)c.vocab_unpadded * 4);
                     vk::Dispatch du;
                     du.barrier = false;
                     du.p = &p_mpp_bf16_to_q8;
@@ -1271,22 +1318,22 @@ struct InkVulkanRunner {
                 for (int il = 0; il < c.n_phys; ++il) {
                     std::string p = "model.llm.layers." + std::to_string(il);
                     const bool is_swa = (c.is_swa[il] != 0);
-                    w_qrsg_f16[il] = cx->alloc_device(6552ul * D * sizeof(uint16_t));
+                    w_qrsg_f16[il] = scratch_take(6552ul * D * sizeof(uint16_t));
                     cvt_trunk(p + ".attn.wq_du.weight",           w_qrsg_f16[il], 0);
                     cvt_trunk(p + ".attn.wr_du.weight",           w_qrsg_f16[il], 3072);
                     cvt_trunk(p + ".attn.attn_sink_proj.weight",  w_qrsg_f16[il], 3456);
                     cvt_trunk(p + ".attn.gate_attn.weight",       w_qrsg_f16[il], 3480);
 
                     const size_t krows = is_swa ? 1024ul : 1056ul;
-                    w_k_f16[il] = cx->alloc_device(krows * D * sizeof(uint16_t));
-                    w_v_f16[il] = cx->alloc_device(krows * D * sizeof(uint16_t));
+                    w_k_f16[il] = scratch_take(krows * D * sizeof(uint16_t));
+                    w_v_f16[il] = scratch_take(krows * D * sizeof(uint16_t));
                     cvt_trunk(p + ".attn.wk_dv.weight", w_k_f16[il], 0);
                     cvt_trunk(p + ".attn.wv_dv.weight", w_v_f16[il], 0);
                     if (!is_swa) {
                         cvt_trunk(p + ".attn.k_sconv.weight_proj", w_k_f16[il], 1024);
                         cvt_trunk(p + ".attn.v_sconv.weight_proj", w_v_f16[il], 1024);
                     }
-                    w_wo_f16[il] = cx->alloc_device(D * 3072ul * sizeof(uint16_t));
+                    w_wo_f16[il] = scratch_take(D * 3072ul * sizeof(uint16_t));
                     cvt_trunk(p + ".attn.wo_ud.weight", w_wo_f16[il], 0);
                 }
                 const char* cnames[4] = {"attn", "k", "v", "mlp"};
@@ -1294,8 +1341,8 @@ struct InkVulkanRunner {
                     std::string p = "model.llm.layers." + std::to_string(il);
                     const int ci = il - c.core_start;
                     for (int j = 0; j < 4; ++j) {
-                        w_ctrl_dn_f16[ci][j] = cx->alloc_device((size_t)c.gate_rank * (2ul * D) * sizeof(uint16_t));
-                        w_ctrl_gf_f16[ci][j] = cx->alloc_device((2ul * D) * (size_t)c.gate_rank * sizeof(uint16_t));
+                        w_ctrl_dn_f16[ci][j] = scratch_take((size_t)c.gate_rank * (2ul * D) * sizeof(uint16_t));
+                        w_ctrl_gf_f16[ci][j] = scratch_take((2ul * D) * (size_t)c.gate_rank * sizeof(uint16_t));
                         cvt_trunk(p + ".controllers." + cnames[j] + ".down_weight",   w_ctrl_dn_f16[ci][j], 0);
                         cvt_trunk(p + ".controllers." + cnames[j] + ".gain_weight",   w_ctrl_gf_f16[ci][j], 0);
                         cvt_trunk(p + ".controllers." + cnames[j] + ".forget_weight", w_ctrl_gf_f16[ci][j], D);
@@ -1309,7 +1356,7 @@ struct InkVulkanRunner {
                         use_dspark_f16 = true;
                         auto cvt_dsp = [&](const std::string& name, vk::Buffer& dst_b) {
                             const auto& ti = mod->man.get_d(name);
-                            dst_b = cx->alloc_device((size_t)ti.rows() * (size_t)ti.cols() * sizeof(uint16_t));
+                            dst_b = scratch_take((size_t)ti.rows() * (size_t)ti.cols() * sizeof(uint16_t));
                             cvt_tensor(ti, mod->dw(name), dst_b, 0);
                         };
                         for (int dl = 0; dl < 3; ++dl) {
@@ -1378,6 +1425,7 @@ struct InkVulkanRunner {
             }
         }
 
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: misc setup done %.3fs\n", vk::now_s() - _rt0);
         fprintf(stderr,
                 "[ink_vk] runner ready: slots=%d ctx=%d batch=%d dflash2=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
                 max_slots, max_ctx, max_batch, (int)use_dflash2, (int)use_dspark,

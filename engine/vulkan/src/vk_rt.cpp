@@ -88,6 +88,11 @@ struct Context::Impl {
     VkQueue xqueue = VK_NULL_HANDLE;
     VkCommandPool xpool = VK_NULL_HANDLE;
     VkEvent pre_wait = VK_NULL_HANDLE;  // carries a VkEvent handle (void*)
+    // Deferred zero-fill batch (wakeup #72): alloc_device fills are recorded
+    // into one command buffer instead of submit+wait per allocation.
+    VkCommandBuffer zero_cb = VK_NULL_HANDLE;
+    bool zero_open = false;
+    VkDeviceSize zero_bytes = 0;
     struct XferSlot {
         VkEvent ev = VK_NULL_HANDLE;  // set at copy-CB end (sync2 absent in loader headers)
         VkFence fence = VK_NULL_HANDLE;
@@ -1333,8 +1338,10 @@ Buffer Context::arena_view(Buffer& arena, size_t off, size_t bytes) {
     v->pool_sub = true;  // shared mem: free() must never release it
     v->base_off = local;
     v->size = local + (VkDeviceSize)bytes;  // binding range = size - local
+    if (base->mapped) v->mapped = base->mapped + local;  // host arenas: CPU-writable views
     Buffer r;
     r.handle = v;
+    r.ptr = v->mapped;
     r.bytes = bytes;
     return r;
 }
@@ -1417,6 +1424,25 @@ Buffer Context::alloc_staging(size_t bytes) {
 // vkCmdFillBuffer on the device queue; .ptr is null — callers must not touch it.
 // On UMA-only devices (no pure DEVICE_LOCAL heap) falls back to alloc().
 // vram_only: no fallback; returns an empty Buffer (null handle) on UMA or when VRAM is full.
+void Context::flush_zero_fills() {
+    Impl& i = *impl_;
+    if (!i.zero_open) return;
+    i.zero_open = false;
+    vk_check(vkEndCommandBuffer(i.zero_cb), "zero fill end");
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f;
+    vk_check(vkCreateFence(i.dev, &fci, nullptr, &f), "zero fill fence");
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &i.zero_cb;
+    vk_check(vkQueueSubmit(i.queue, 1, &si, f), "zero fill submit");
+    vk_check(vkWaitForFences(i.dev, 1, &f, VK_TRUE, UINT64_MAX), "zero fill wait");
+    vkDestroyFence(i.dev, f, nullptr);
+    vkFreeCommandBuffers(i.dev, i.pool, 1, &i.zero_cb);
+    i.zero_cb = VK_NULL_HANDLE;
+    i.zero_bytes = 0;
+}
+
 Buffer Context::alloc_device(size_t bytes, bool vram_only) {
     Impl& i = *impl_;
     if (!has_pure_device_local(i)) return vram_only ? Buffer{} : alloc(bytes);
@@ -1627,8 +1653,11 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
         uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
         if (hidx < i.heap_used.size()) i.heap_used[hidx] += req.size;
     }
-    // zero via GPU fill (buffer is unmappable)
-    {
+    // zero via GPU fill (buffer is unmappable), deferred-batched (wakeup #72):
+    // per-alloc submit+wait cost ~2ms x ~63 runner-init allocs. Fills are
+    // recorded into one CB, flushed before any other submission path and at
+    // 64MB pending. Escape: STRATA_VK_ALLOC_FILL_EACH=1 (old behavior).
+    if (std::getenv("STRATA_VK_ALLOC_FILL_EACH")) {
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cai.commandPool = i.pool;
         cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -1650,6 +1679,22 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
         vk_check(vkWaitForFences(i.dev, 1, &f, VK_TRUE, UINT64_MAX), "alloc_device wait");
         vkDestroyFence(i.dev, f, nullptr);
         vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
+    } else {
+        if (!i.zero_open) {
+            VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cai.commandPool = i.pool;
+            cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cai.commandBufferCount = 1;
+            vk_check(vkAllocateCommandBuffers(i.dev, &cai, &i.zero_cb), "alloc_device deferred cb");
+            VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vk_check(vkBeginCommandBuffer(i.zero_cb, &cbi), "alloc_device deferred begin");
+            i.zero_open = true;
+            i.zero_bytes = 0;
+        }
+        vkCmdFillBuffer(i.zero_cb, b->buf, 0, VK_WHOLE_SIZE, 0);
+        i.zero_bytes += bytes;
+        if (i.zero_bytes >= (512ull << 20)) flush_zero_fills();
     }
     i.bufs.push_back(b);
     allocated_ += bytes;
@@ -2220,6 +2265,8 @@ size_t Buffer::span_at(size_t off) const {
         if (idx >= chunks->size()) idx = chunks->size() - 1;
         b = (const BufferImpl*)(*chunks)[idx];
         local = off - idx * stride;
+    } else if (b) {
+        local = off + b->base_off;  // pool_sub views: piece-local offset
     }
     return b && b->size > local ? b->size - local : 0;
 }
@@ -2264,6 +2311,7 @@ void Context::free(Buffer& b) {
 }
 
 void Context::transfer(const std::vector<Transfer>& ops) {
+    flush_zero_fills();  // wakeup #72: deferred fills precede any other submission
     Impl& i = *impl_;
     static const bool xfer_timing = []{ const char* e = std::getenv("STRATA_VK_TIMING"); return e && e[0] == '1'; }();
     auto xnow = []{ using namespace std::chrono; return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count(); };
@@ -2309,6 +2357,8 @@ void Context::transfer(const std::vector<Transfer>& ops) {
             if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
             bi = (const BufferImpl*)(*b->chunks)[idx];
             local = off - idx * b->stride;
+        } else {
+            local = off + bi->base_off;  // pool_sub views: piece-local offset
         }
         vb = bi->buf;
         return bi->size > local ? (size_t)(bi->size - local) : 0;
@@ -2412,6 +2462,7 @@ void Context::transfer(const std::vector<Transfer>& ops) {
 }
 
 void* Context::transfer_async_slot(const std::vector<Transfer>& ops, int slot_idx) {
+    flush_zero_fills();  // wakeup #72: deferred fills precede any other submission
     Impl& i = *impl_;
     if (!i.xqueue || i.xslots.empty()) {
         // No DMA queue: run synchronously; caller treats nullptr as done.
@@ -2453,6 +2504,8 @@ void* Context::transfer_async_slot(const std::vector<Transfer>& ops, int slot_id
             if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
             bi = (const BufferImpl*)(*b->chunks)[idx];
             local = off - idx * b->stride;
+        } else {
+            local = off + bi->base_off;  // pool_sub views: piece-local offset
         }
         vb = bi->buf;
         return bi->size > local ? (size_t)(bi->size - local) : 0;
@@ -2871,6 +2924,7 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
 }
 
 double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
+    flush_zero_fills();  // wakeup #72: deferred fills precede any other submission
     if (count == (size_t)-1 || count > ds.size()) count = ds.size();
     if (std::getenv("VK_RT_STEP") && count > 1) {
         double t = 0;

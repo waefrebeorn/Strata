@@ -235,6 +235,9 @@ public:
     static Transfer write(const Buffer& dst, size_t off, const void* src, size_t n) {
         return {Transfer::Write, &dst, off, nullptr, 0, n, nullptr, src};
     }
+    // Execute deferred alloc_device zero-fills (wakeup #72). Called before
+    // every other submission path; safe to call any time.
+    void flush_zero_fills();
     void transfer(const std::vector<Transfer>& ops);
     void waitdbg_watch(const Buffer* ucnt, const Buffer* uexp, const Buffer* meta);
     void reserve_transfer(size_t bytes);
