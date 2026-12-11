@@ -530,6 +530,16 @@ struct InkModelFile {
         return rd.read_section(1, out, err);
     }
 
+    // SIZE_MAX when the source cannot report sec1 length up front (wakeup #69).
+    size_t section1_len() const {
+        if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->section1_len();
+        return SIZE_MAX;
+    }
+    bool read_section1_into(uint8_t* dst, size_t dst_cap, size_t& written, std::string& err) const {
+        if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->read_section1_span(dst, dst_cap, written, err);
+        return false;
+    }
+
     bool read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const {
         if (kind == ModelSourceKind::Safetensors && st_adapter) return st_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);
         if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);

@@ -1121,7 +1121,11 @@ struct InkVulkanModel {
 
         // 2. Read Section 1 (Trunk + DSpark) and plan native lossless GGUF_RAW or transcoded S_K expert layout
         std::vector<uint8_t> sec1;
-        if (!mf.read_section1(sec1, err)) return false;
+        // Span ingest (wakeup #69): GGUF reports sec1 length up front, so the
+        // arena can be sized and filled in one pass (no intermediate vector).
+        const size_t s1_hint = mf.section1_len();
+        const bool s1_span = (s1_hint != SIZE_MAX);
+        if (!s1_span && !mf.read_section1(sec1, err)) return false;
         if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: read_section1 %.2fs\n", vk::now_s() - t0);
 
         const size_t n_total = (size_t)man.c.n_phys * (size_t)man.c.n_experts;
@@ -1191,7 +1195,7 @@ struct InkVulkanModel {
         // 3. Allocate single page-aligned anonymous Unified Memory arena (zero temp files on disk!)
         const size_t pg = 16384;
         sec1_off = 0;
-        sec1_bytes = sec1.size();
+        sec1_bytes = s1_span ? s1_hint : sec1.size();
         sec4_off = ((sec1_bytes + pg - 1) / pg) * pg;
         sec4_bytes = cur_exp_off;
         fsize = sec4_off + sec4_bytes;
@@ -1205,7 +1209,11 @@ struct InkVulkanModel {
         }
         base = static_cast<uint8_t*>(m);
         ::madvise(m, map_len, MADV_HUGEPAGE);  // wakeup #51: 2MB folds cut fault tax (Strata #3321)
-        if (!sec1.empty()) {
+        if (s1_span) {
+            size_t s1_written = 0;
+            if (!mf.read_section1_into(base + sec1_off, sec1_bytes, s1_written, err)) return false;
+            if (s1_written != sec1_bytes) { err = "sec1 span size mismatch"; return false; }
+        } else if (!sec1.empty()) {
             ink2::gguf_detail::par_memcpy(base + sec1_off, sec1.data(), sec1.size());
         }
         sec1.clear();

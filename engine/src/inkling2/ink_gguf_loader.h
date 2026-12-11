@@ -1317,6 +1317,16 @@ struct GgufAdapter {
         return true;
     }
 
+    size_t section1_len() const { return sec1_len_; }
+    // One-pass sec1 copy into a caller span (wakeup #69): skips the vector
+    // zero-fill + extra memcpy of the vector overload.
+    bool read_section1_span(uint8_t* dst, size_t dst_cap, size_t& written, std::string& err) const {
+        if (dst_cap < sec1_len_) { err = "GGUF: sec1 span too small"; return false; }
+        if (sec1_len_) gguf_detail::par_memcpy(dst, sec1_buf_, sec1_len_);
+        written = sec1_len_;
+        return true;
+    }
+
     bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err) const {
         if (dir_index >= expert_dir.size()) {
             err = "GGUF: expert dir_index out of bounds";
