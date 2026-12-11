@@ -1,0 +1,25 @@
+// scatter_rows.comp - DST[IDX[p]] = SRC[p] row copy, IDX=~0u rows skipped
+// (expert-sorted dn epilogue back to pick-major). Push {n (row elems)}.
+// Buffers: SRC f32, IDX u32, DST f32.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer SRC { float s[]; };
+layout(set = 0, binding = 1) readonly buffer IDX { uint t[]; };
+layout(set = 0, binding = 2) writeonly buffer DST { float d[]; };
+
+layout(push_constant) uniform PC { uint n; } pc;
+
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;
+    const uint p = gl_WorkGroupID.y;
+    if (i4 * 4u >= pc.n) return;
+    const uint di = t[p];
+    if (di == 0xFFFFFFFFu) return;
+    const uint src = p * pc.n + i4 * 4u;
+    const uint dst = di * pc.n + i4 * 4u;
+    vec4 v;
+    v.x = s[src]; v.y = s[src + 1u]; v.z = s[src + 2u]; v.w = s[src + 3u];
+    d[dst] = v.x; d[dst + 1u] = v.y; d[dst + 2u] = v.z; d[dst + 3u] = v.w;
+}

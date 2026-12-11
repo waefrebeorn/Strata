@@ -1,0 +1,405 @@
+// iq2xs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
+// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
+// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
+// per-(row,32chunk) scale dg[n] x2 half-tiles (two db scales per chunk). Push {N, K}. A int8 from q8_act (SX per row/chunk).
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
+layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
+layout(set = 0, binding = 3) buffer Y { float y[]; };
+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
+layout(set = 0, binding = 5) readonly buffer GTAB { uvec4 gtab[]; };
+layout(push_constant) uniform PC { uint N; uint K; } pc;
+
+const uint IQ2XS_GRID_LO[512] = uint[512](
+        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
+        0x08082b2bu,0x08190819u,0x08191908u,0x0819192bu,
+        0x08192b19u,0x082b0808u,0x082b082bu,0x082b1919u,
+        0x082b2b08u,0x19080819u,0x19081908u,0x1908192bu,
+        0x19082b19u,0x19190808u,0x1919082bu,0x19191919u,
+        0x19192b08u,0x192b0819u,0x192b1908u,0x2b080808u,
+        0x2b08082bu,0x2b081919u,0x2b082b08u,0x2b190819u,
+        0x2b191908u,0x2b192b19u,0x2b2b0808u,0x08080819u,
+        0x08081908u,0x0808192bu,0x08082b19u,0x08190808u,
+        0x0819082bu,0x08191919u,0x08192b08u,0x08192b2bu,
+        0x082b0819u,0x082b1908u,0x19080808u,0x1908082bu,
+        0x19081919u,0x19082b08u,0x19190819u,0x19191908u,
+        0x192b0808u,0x192b2b08u,0x2b080819u,0x2b081908u,
+        0x2b190808u,0x08080808u,0x0808082bu,0x08081919u,
+        0x08082b08u,0x08190819u,0x08191908u,0x082b0808u,
+        0x19080819u,0x19081908u,0x19190808u,0x19191919u,
+        0x2b080808u,0x2b082b2bu,0x08080819u,0x08081908u,
+        0x0808192bu,0x08082b19u,0x08190808u,0x0819082bu,
+        0x08191919u,0x08192b08u,0x082b0819u,0x082b1908u,
+        0x19080808u,0x1908082bu,0x19081919u,0x19082b08u,
+        0x19190819u,0x19191908u,0x1919192bu,0x192b0808u,
+        0x2b080819u,0x2b081908u,0x2b190808u,0x08080808u,
+        0x0808082bu,0x08081919u,0x08082b08u,0x08190819u,
+        0x08191908u,0x082b0808u,0x19080819u,0x19081908u,
+        0x19190808u,0x192b0819u,0x2b080808u,0x08080819u,
+        0x08081908u,0x08190808u,0x082b192bu,0x19080808u,
+        0x1908082bu,0x2b081908u,0x08080808u,0x0808082bu,
+        0x08081919u,0x08082b08u,0x08082b2bu,0x08190819u,
+        0x08191908u,0x082b0808u,0x082b1919u,0x19080819u,
+        0x19081908u,0x19190808u,0x19192b08u,0x2b080808u,
+        0x2b2b0808u,0x2b2b2b2bu,0x08080819u,0x08081908u,
+        0x08190808u,0x19080808u,0x2b080819u,0x2b082b19u,
+        0x08080808u,0x082b0808u,0x082b2b08u,0x2b19192bu,
+        0x2b2b0808u,0x08080819u,0x08081908u,0x0808192bu,
+        0x08082b19u,0x08190808u,0x0819082bu,0x08191919u,
+        0x08192b08u,0x082b0819u,0x082b1908u,0x19080808u,
+        0x1908082bu,0x19081919u,0x19082b08u,0x19190819u,
+        0x19191908u,0x192b0808u,0x192b2b2bu,0x2b080819u,
+        0x2b081908u,0x2b190808u,0x08080808u,0x0808082bu,
+        0x08081919u,0x08082b08u,0x08190819u,0x08191908u,
+        0x082b0808u,0x19080819u,0x19081908u,0x19190808u,
+        0x2b080808u,0x2b191908u,0x2b19192bu,0x08080819u,
+        0x08081908u,0x0808192bu,0x08190808u,0x19080808u,
+        0x192b0808u,0x08080808u,0x0808082bu,0x08081919u,
+        0x08082b08u,0x08190819u,0x08191908u,0x082b0808u,
+        0x19080819u,0x19081908u,0x19082b19u,0x19190808u,
+        0x192b1908u,0x2b080808u,0x08080819u,0x08081908u,
+        0x08190808u,0x19080808u,0x08080808u,0x08191908u,
+        0x19082b19u,0x08080819u,0x08081908u,0x08190808u,
+        0x0819082bu,0x19080808u,0x19191908u,0x2b08192bu,
+        0x08080808u,0x08081919u,0x192b192bu,0x19190819u,
+        0x2b2b2b19u,0x08080808u,0x0808082bu,0x08081919u,
+        0x08082b08u,0x08082b2bu,0x08190819u,0x08191908u,
+        0x082b0808u,0x19080819u,0x19081908u,0x19190808u,
+        0x2b080808u,0x2b2b0808u,0x08080819u,0x08081908u,
+        0x08190808u,0x19080808u,0x19082b08u,0x192b1919u,
+        0x08080808u,0x082b082bu,0x2b080808u,0x2b2b2b08u,
+        0x08080819u,0x08081908u,0x08190808u,0x082b2b19u,
+        0x19080808u,0x08080808u,0x19080819u,0x1919082bu,
+        0x2b192b19u,0x08080819u,0x08192b2bu,0x2b2b192bu,
+        0x08080808u,0x08082b08u,0x08082b2bu,0x082b0808u,
+        0x19191919u,0x2b082b08u,0x2b2b082bu,0x192b2b08u,
+        0x2b190808u,0x08082b08u,0x082b0808u,0x2b08082bu,
+        0x2b082b08u,0x2b082b2bu,0x08080819u,0x08081908u,
+        0x0808192bu,0x08082b19u,0x08190808u,0x0819082bu,
+        0x08191919u,0x08192b08u,0x082b0819u,0x082b1908u,
+        0x19080808u,0x1908082bu,0x19081919u,0x19082b08u,
+        0x19082b2bu,0x19190819u,0x19191908u,0x192b0808u,
+        0x192b1919u,0x2b080819u,0x2b081908u,0x2b190808u,
+        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
+        0x08190819u,0x08191908u,0x082b0808u,0x19080819u,
+        0x19081908u,0x19190808u,0x2b080808u,0x2b081919u,
+        0x2b2b082bu,0x08080819u,0x08081908u,0x08190808u,
+        0x0819082bu,0x082b2b19u,0x19080808u,0x08080808u,
+        0x0808082bu,0x08081919u,0x08082b08u,0x08190819u,
+        0x08191908u,0x08192b19u,0x082b0808u,0x19080819u,
+        0x19081908u,0x19190808u,0x2b080808u,0x2b191908u,
+        0x08080819u,0x08081908u,0x08190808u,0x082b1908u,
+        0x19080808u,0x2b192b2bu,0x08080808u,0x08082b2bu,
+        0x19081908u,0x19190808u,0x08080819u,0x08081908u,
+        0x08190808u,0x19080808u,0x19081919u,0x19191908u,
+        0x192b082bu,0x08080808u,0x08190819u,0x19081908u,
+        0x19190808u,0x192b2b19u,0x08081908u,0x08080808u,
+        0x0808082bu,0x08081919u,0x08082b08u,0x08190819u,
+        0x08191908u,0x082b0808u,0x082b2b08u,0x19080819u,
+        0x19081908u,0x19190808u,0x2b080808u,0x08080819u,
+        0x08081908u,0x08190808u,0x08191919u,0x19080808u,
+        0x1908082bu,0x08080808u,0x19081908u,0x2b2b2b2bu,
+        0x08080819u,0x08081908u,0x08190808u,0x082b0819u,
+        0x19080808u,0x192b0808u,0x2b080819u,0x2b2b0819u,
+        0x08080808u,0x08082b08u,0x2b080808u,0x2b082b08u,
+        0x082b0819u,0x192b2b08u,0x2b2b0819u,0x08080808u,
+        0x08191908u,0x19080819u,0x19190808u,0x2b192b19u,
+        0x08192b2bu,0x19080808u,0x1908082bu,0x2b081919u,
+        0x08080819u,0x08081908u,0x08190808u,0x19080808u,
+        0x19191908u,0x192b082bu,0x2b08192bu,0x2b2b2b19u,
+        0x08080808u,0x082b1908u,0x19082b2bu,0x2b19082bu,
+        0x08080808u,0x0819192bu,0x08190808u,0x19080808u,
+        0x19081919u,0x2b2b1908u,0x08080819u,0x192b2b2bu,
+        0x082b1919u,0x0808192bu,0x19191908u,0x192b082bu,
+        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
+        0x08190819u,0x08191908u,0x082b0808u,0x082b2b2bu,
+        0x19080819u,0x19081908u,0x19190808u,0x2b080808u,
+        0x2b08082bu,0x2b2b2b08u,0x2b2b2b2bu,0x08080819u,
+        0x08081908u,0x0808192bu,0x08190808u,0x19080808u,
+        0x19190819u,0x19192b19u,0x08080808u,0x082b0808u,
+        0x2b080808u,0x2b08082bu,0x2b2b0808u,0x2b2b2b08u,
+        0x08080819u,0x08081908u,0x08190808u,0x0819082bu,
+        0x08191919u,0x19080808u,0x192b0808u,0x2b082b19u,
+        0x08080808u,0x19081908u,0x2b2b1919u,0x08192b08u,
+        0x192b2b2bu,0x08080808u,0x08082b08u,0x082b1919u,
+        0x19192b2bu,0x2b080808u,0x2b08082bu,0x2b2b2b08u,
+        0x0808192bu,0x082b082bu,0x2b080808u,0x2b082b08u,
+        0x2b19192bu,0x2b2b2b08u,0x08080819u,0x08081908u,
+        0x08190808u,0x19080808u,0x1919192bu,0x2b081908u,
+        0x08080808u,0x082b082bu,0x192b1908u,0x1919192bu,
+        0x2b082b19u,0x08080808u,0x08081919u,0x19081908u,
+        0x19190808u,0x19192b08u,0x082b2b19u,0x2b190808u,
+        0x2b19082bu,0x19080819u,0x19190819u,0x2b2b192bu,
+        0x19082b19u,0x08191919u,0x192b0808u,0x08080808u,
+        0x0808082bu,0x08082b08u,0x08082b2bu,0x082b0808u,
+        0x082b2b2bu,0x2b2b0808u,0x19190819u,0x19192b19u,
+        0x2b2b192bu,0x08080808u,0x0808082bu,0x08082b08u,
+        0x082b2b2bu,0x2b080808u,0x2b2b0808u,0x19080808u,
+        0x2b191919u,0x192b1919u,0x2b192b08u,0x08082b2bu,
+        0x082b0808u,0x082b082bu,0x082b2b08u,0x2b2b0808u,
+        0x2b2b2b08u,0x08081908u,0x2b081908u,0x2b08192bu,
+        0x082b2b08u,0x082b2b2bu,0x2b190819u,0x2b2b2b2bu
+);
+const uint IQ2XS_GRID_HI[512] = uint[512](
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080819u,
+        0x08080819u,0x08080819u,0x08080819u,0x08080819u,
+        0x08080819u,0x08080819u,0x08080819u,0x08080819u,
+        0x08080819u,0x08080819u,0x08080819u,0x08080819u,
+        0x08080819u,0x08080819u,0x08080819u,0x08080819u,
+        0x08080819u,0x08080819u,0x08080819u,0x08080819u,
+        0x08080819u,0x0808082bu,0x0808082bu,0x0808082bu,
+        0x0808082bu,0x0808082bu,0x0808082bu,0x0808082bu,
+        0x0808082bu,0x0808082bu,0x0808082bu,0x0808082bu,
+        0x0808082bu,0x0808082bu,0x08081908u,0x08081908u,
+        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
+        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
+        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
+        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
+        0x08081908u,0x08081908u,0x08081908u,0x08081919u,
+        0x08081919u,0x08081919u,0x08081919u,0x08081919u,
+        0x08081919u,0x08081919u,0x08081919u,0x08081919u,
+        0x08081919u,0x08081919u,0x08081919u,0x0808192bu,
+        0x0808192bu,0x0808192bu,0x0808192bu,0x0808192bu,
+        0x0808192bu,0x0808192bu,0x08082b08u,0x08082b08u,
+        0x08082b08u,0x08082b08u,0x08082b08u,0x08082b08u,
+        0x08082b08u,0x08082b08u,0x08082b08u,0x08082b08u,
+        0x08082b08u,0x08082b08u,0x08082b08u,0x08082b08u,
+        0x08082b08u,0x08082b08u,0x08082b19u,0x08082b19u,
+        0x08082b19u,0x08082b19u,0x08082b19u,0x08082b19u,
+        0x08082b2bu,0x08082b2bu,0x08082b2bu,0x08082b2bu,
+        0x08082b2bu,0x08190808u,0x08190808u,0x08190808u,
+        0x08190808u,0x08190808u,0x08190808u,0x08190808u,
+        0x08190808u,0x08190808u,0x08190808u,0x08190808u,
+        0x08190808u,0x08190808u,0x08190808u,0x08190808u,
+        0x08190808u,0x08190808u,0x08190808u,0x08190808u,
+        0x08190808u,0x08190808u,0x08190819u,0x08190819u,
+        0x08190819u,0x08190819u,0x08190819u,0x08190819u,
+        0x08190819u,0x08190819u,0x08190819u,0x08190819u,
+        0x08190819u,0x08190819u,0x08190819u,0x0819082bu,
+        0x0819082bu,0x0819082bu,0x0819082bu,0x0819082bu,
+        0x0819082bu,0x08191908u,0x08191908u,0x08191908u,
+        0x08191908u,0x08191908u,0x08191908u,0x08191908u,
+        0x08191908u,0x08191908u,0x08191908u,0x08191908u,
+        0x08191908u,0x08191908u,0x08191919u,0x08191919u,
+        0x08191919u,0x08191919u,0x0819192bu,0x0819192bu,
+        0x0819192bu,0x08192b08u,0x08192b08u,0x08192b08u,
+        0x08192b08u,0x08192b08u,0x08192b08u,0x08192b08u,
+        0x08192b19u,0x08192b19u,0x08192b19u,0x08192b2bu,
+        0x08192b2bu,0x082b0808u,0x082b0808u,0x082b0808u,
+        0x082b0808u,0x082b0808u,0x082b0808u,0x082b0808u,
+        0x082b0808u,0x082b0808u,0x082b0808u,0x082b0808u,
+        0x082b0808u,0x082b0808u,0x082b0819u,0x082b0819u,
+        0x082b0819u,0x082b0819u,0x082b0819u,0x082b0819u,
+        0x082b082bu,0x082b082bu,0x082b082bu,0x082b082bu,
+        0x082b1908u,0x082b1908u,0x082b1908u,0x082b1908u,
+        0x082b1908u,0x082b1919u,0x082b1919u,0x082b1919u,
+        0x082b1919u,0x082b192bu,0x082b192bu,0x082b192bu,
+        0x082b2b08u,0x082b2b08u,0x082b2b08u,0x082b2b08u,
+        0x082b2b08u,0x082b2b08u,0x082b2b08u,0x082b2b19u,
+        0x082b2b19u,0x082b2b2bu,0x082b2b2bu,0x082b2b2bu,
+        0x082b2b2bu,0x082b2b2bu,0x19080808u,0x19080808u,
+        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
+        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
+        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
+        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
+        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
+        0x19080819u,0x19080819u,0x19080819u,0x19080819u,
+        0x19080819u,0x19080819u,0x19080819u,0x19080819u,
+        0x19080819u,0x19080819u,0x19080819u,0x19080819u,
+        0x19080819u,0x1908082bu,0x1908082bu,0x1908082bu,
+        0x1908082bu,0x1908082bu,0x1908082bu,0x19081908u,
+        0x19081908u,0x19081908u,0x19081908u,0x19081908u,
+        0x19081908u,0x19081908u,0x19081908u,0x19081908u,
+        0x19081908u,0x19081908u,0x19081908u,0x19081908u,
+        0x19081919u,0x19081919u,0x19081919u,0x19081919u,
+        0x19081919u,0x19081919u,0x1908192bu,0x1908192bu,
+        0x1908192bu,0x1908192bu,0x19082b08u,0x19082b08u,
+        0x19082b08u,0x19082b08u,0x19082b08u,0x19082b08u,
+        0x19082b08u,0x19082b19u,0x19082b19u,0x19082b19u,
+        0x19082b19u,0x19082b19u,0x19082b2bu,0x19190808u,
+        0x19190808u,0x19190808u,0x19190808u,0x19190808u,
+        0x19190808u,0x19190808u,0x19190808u,0x19190808u,
+        0x19190808u,0x19190808u,0x19190808u,0x19190819u,
+        0x19190819u,0x19190819u,0x19190819u,0x19190819u,
+        0x19190819u,0x1919082bu,0x1919082bu,0x1919082bu,
+        0x19191908u,0x19191908u,0x19191908u,0x19191908u,
+        0x19191908u,0x19191908u,0x19191908u,0x19191908u,
+        0x19191919u,0x19191919u,0x19191919u,0x19191919u,
+        0x1919192bu,0x1919192bu,0x1919192bu,0x19192b08u,
+        0x19192b08u,0x19192b08u,0x19192b08u,0x19192b08u,
+        0x19192b19u,0x19192b19u,0x19192b19u,0x19192b2bu,
+        0x192b0808u,0x192b0808u,0x192b0808u,0x192b0808u,
+        0x192b0808u,0x192b0808u,0x192b0808u,0x192b0808u,
+        0x192b0819u,0x192b082bu,0x192b082bu,0x192b082bu,
+        0x192b1908u,0x192b1908u,0x192b1919u,0x192b1919u,
+        0x192b1919u,0x192b1919u,0x192b2b08u,0x192b2b08u,
+        0x192b2b19u,0x192b2b2bu,0x192b2b2bu,0x192b2b2bu,
+        0x2b080808u,0x2b080808u,0x2b080808u,0x2b080808u,
+        0x2b080808u,0x2b080808u,0x2b080808u,0x2b080808u,
+        0x2b080808u,0x2b080808u,0x2b080808u,0x2b080808u,
+        0x2b080808u,0x2b080808u,0x2b080808u,0x2b080819u,
+        0x2b080819u,0x2b080819u,0x2b080819u,0x2b080819u,
+        0x2b080819u,0x2b080819u,0x2b08082bu,0x2b08082bu,
+        0x2b08082bu,0x2b08082bu,0x2b08082bu,0x2b08082bu,
+        0x2b081908u,0x2b081908u,0x2b081908u,0x2b081908u,
+        0x2b081908u,0x2b081908u,0x2b081908u,0x2b081908u,
+        0x2b081919u,0x2b081919u,0x2b081919u,0x2b08192bu,
+        0x2b08192bu,0x2b082b08u,0x2b082b08u,0x2b082b08u,
+        0x2b082b08u,0x2b082b08u,0x2b082b08u,0x2b082b08u,
+        0x2b082b19u,0x2b082b2bu,0x2b082b2bu,0x2b082b2bu,
+        0x2b082b2bu,0x2b082b2bu,0x2b190808u,0x2b190808u,
+        0x2b190808u,0x2b190808u,0x2b190808u,0x2b190808u,
+        0x2b190819u,0x2b190819u,0x2b190819u,0x2b19082bu,
+        0x2b19082bu,0x2b191908u,0x2b191908u,0x2b191908u,
+        0x2b191908u,0x2b191908u,0x2b191919u,0x2b191919u,
+        0x2b191919u,0x2b19192bu,0x2b192b08u,0x2b192b08u,
+        0x2b192b19u,0x2b192b2bu,0x2b192b2bu,0x2b2b0808u,
+        0x2b2b0808u,0x2b2b0808u,0x2b2b0808u,0x2b2b0808u,
+        0x2b2b0808u,0x2b2b0808u,0x2b2b0819u,0x2b2b0819u,
+        0x2b2b0819u,0x2b2b082bu,0x2b2b082bu,0x2b2b082bu,
+        0x2b2b082bu,0x2b2b082bu,0x2b2b082bu,0x2b2b1908u,
+        0x2b2b1908u,0x2b2b192bu,0x2b2b192bu,0x2b2b2b08u,
+        0x2b2b2b08u,0x2b2b2b08u,0x2b2b2b08u,0x2b2b2b08u,
+        0x2b2b2b08u,0x2b2b2b19u,0x2b2b2b19u,0x2b2b2b19u,
+        0x2b2b2b2bu,0x2b2b2b2bu,0x2b2b2b2bu,0x2b2b2b2bu
+);
+const uint KSIGNS[32] = uint[32](
+        0x03828100u,0x87060584u,0x8b0a0988u,0x0f8e8d0cu,
+        0x93121190u,0x17969514u,0x1b9a9918u,0x9f1e1d9cu,
+        0xa32221a0u,0x27a6a524u,0x2baaa928u,0xaf2e2dacu,
+        0x33b2b130u,0xb73635b4u,0xbb3a39b8u,0x3fbebd3cu,
+        0xc34241c0u,0x47c6c544u,0x4bcac948u,0xcf4e4dccu,
+        0x53d2d150u,0xd75655d4u,0xdb5a59d8u,0x5fdedd5cu,
+        0x63e2e160u,0xe76665e4u,0xeb6a69e8u,0x6feeed6cu,
+        0xf37271f0u,0x77f6f574u,0x7bfaf978u,0xff7e7dfcu
+);
+
+shared uvec2 grid2[512];
+shared uint kstab[32];
+shared float dg[2][128];
+shared int32_t tmps[2048];
+
+uint rdbyte(uint byteidx) {
+    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
+}
+uint get32(uint byteoff) {
+    return rdbyte(byteoff) | (rdbyte(byteoff + 1u) << 8u) | (rdbyte(byteoff + 2u) << 16u) | (rdbyte(byteoff + 3u) << 24u);
+}
+float half_at(uint byteidx) {
+    uint word = rdbyte(byteidx) | (rdbyte(byteidx + 1u) << 8u);
+    return unpackHalf2x16(word).x;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint sg = t >> 5u;
+    const uint n0 = gl_WorkGroupID.x * 128u;
+    const uint grp_e = gtab[gl_WorkGroupID.z].x;
+    const uint arow = gtab[gl_WorkGroupID.z].y;
+    const uint rows16 = gtab[gl_WorkGroupID.z].z;
+    const uint nb = pc.K >> 8u;
+    const uint ng = pc.K >> 5u;
+    const uint gxmax = (pc.N + 127u) >> 7u;
+    const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
+    const uint wbase = grp_e * pc.N * nb * 74u;
+    for (uint i = t; i < 512u; i += 256u) grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);
+    if (t < 32u) kstab[t] = KSIGNS[t];
+    barrier();
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        const uint blk256 = k0 >> 8u;
+        const uint ib = (k0 >> 5u) & 7u;
+        {
+            const uint n = t >> 1u;
+            const uint h = t & 1u;
+            const uint gn = n0 + n;
+            if (gn < pc.N) {
+                const uint bb = wbase + gn * nb * 74u + blk256 * 74u;
+                const float d = half_at(bb);
+                const uint sb = rdbyte(bb + 66u + ib);
+                const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
+                dg[h][n] = db;
+                const uint q01 = get32(bb + 2u + ib * 8u);
+                const uint q23 = get32(bb + 6u + ib * 8u);
+                for (uint jj = 0u; jj < 16u; ++jj) {
+                    const uint j = h * 16u + jj;
+                    const uint sub = j >> 3u, l = j & 7u;
+                    const uint q = (sub == 0u) ? (q01 & 0xFFFFu) : (sub == 1u) ? (q01 >> 16u)
+                                 : (sub == 2u) ? (q23 & 0xFFFFu) : (q23 >> 16u);
+                    const uint si = q >> 9u;
+                    const uint signs = (kstab[si >> 2u] >> ((si & 3u) * 8u)) & 0xFFu;
+                    const uvec2 g = grid2[q & 511u];
+                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
+                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
+                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
+                }
+            } else {
+                dg[h][n] = 0.0;
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (h * 16u + jj) * 128u + n] = int8_t(0);
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
+                dg[1u - h][n] = 0.0;
+            }
+        }
+        memoryBarrierBuffer();
+        barrier();
+        {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
+            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, bscr, wgid * 8192u + 0u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
+            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            const uint chunk = k0 >> 5u;
+            for (uint e = 0u; e < 8u; ++e) {
+                const uint idx = t + e * 256u;
+                const uint m = idx >> 7u, n = idx & 127u;
+                const uint gn = n0 + n;
+                if (m < rows16 && gn < pc.N) {
+                    const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
+                    const uint yo = (arow + m) * pc.N + gn;
+                    if (k0 == 0u && 0 == 0) y[yo] = val; else y[yo] += val;
+                }
+            }
+            barrier();
+        }
+        {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
+            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, bscr, wgid * 8192u + 1u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
+            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            const uint chunk = k0 >> 5u;
+            for (uint e = 0u; e < 8u; ++e) {
+                const uint idx = t + e * 256u;
+                const uint m = idx >> 7u, n = idx & 127u;
+                const uint gn = n0 + n;
+                if (m < rows16 && gn < pc.N) {
+                    const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
+                    const uint yo = (arow + m) * pc.N + gn;
+                    if (k0 == 0u && 1 == 0) y[yo] = val; else y[yo] += val;
+                }
+            }
+            barrier();
+        }
+        barrier();
+    }
+}

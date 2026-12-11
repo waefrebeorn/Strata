@@ -155,13 +155,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_rows.comp", "q5_gemm.comp", "argmax_rows.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_rows", "q5_gemm", "argmax_rows"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -580,7 +580,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
     if (xstride == 0) xstride = K;
     if (ystride == 0) ystride = N;
     const bool use_gemm = !std::getenv("PF_GEMV") &&
-                          (type == 12 || type == 8 || type == 14) && (scale == 1.0f || type == 8);
+                          (type == 12 || type == 8 || type == 14 || type == 30) && (scale == 1.0f || type == 8);
     if (!use_gemm) {
         if (type == 0) {  // batched F32 matvec over tokens (leg49): one dispatch
             vk::Dispatch d; d.p = &pipe["f32_mv"];
@@ -621,6 +621,11 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
                   vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(ystride)};
     } else if (type == 8) {
         d.p = &pipe["q8_gemm"];
+        d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
+                  vk::Arg::B(pf_BSCR),
+                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(scale), vk::Arg::V(ystride)};
+    } else if (type == 30) {
+        d.p = &pipe["bf16_gemm"];
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
                   vk::Arg::B(pf_BSCR),
                   vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(scale), vk::Arg::V(ystride)};
@@ -688,14 +693,18 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_qg = A((size_t)M * NH * 2 * HD); pf_qq = A((size_t)M * NH * HD); pf_gt = A((size_t)M * NH * HD);
         pf_k = A((size_t)M * NKV * HD); pf_v = A((size_t)M * NKV * HD); pf_attnout = A((size_t)M * NH * HD);
         pf_logits = A((size_t)M * NEXP); pf_idx = A((size_t)M * KUSE); pf_wsel = A((size_t)M * KUSE);
-        pf_ednall = A((size_t)M * KUSE * NE); pf_egu = A((size_t)M * KUSE * FF); pf_euu = A((size_t)M * KUSE * FF);
+        pf_ednall = A((size_t)M * KUSE * NE); pf_egu = A((size_t)(M * KUSE + 4096) * FF); pf_euu = A((size_t)(M * KUSE + 4096) * FF);  // leg55 padded rows
         pf_edns = A((size_t)M * NE); pf_sg = A(M); pf_ids = A(M); pf_emb = A((size_t)M * NE); pf_egs = A((size_t)M * FF);
         pf_ple_emb = A((size_t)M * 2048); pf_ple_key = A((size_t)M * HID); pf_ple_val = A((size_t)M * NE);
         pf_ple_kn = A((size_t)M * HID); pf_ple_qn = A((size_t)M * HID); pf_ple_gate = A((size_t)M * HC);
         pf_ple_gated = A((size_t)M * HID); pf_ple_nrm = A((size_t)M * HID);
         pf_pval = A((size_t)M * 31040 * 4); pf_pidx = A((size_t)M * 31040 * 4); pf_outidx = A((size_t)M * 4); pf_outval = A((size_t)M * 4);
         pf_headlog = ctx.alloc_device((size_t)M * 248320 * 4);  // VRAM: HV logits write+read measured slow @512
-        pf_gx = A((size_t)M * KUSE * NE);  // gathered pick rows [M*KUSE][NE] (leg47)
+        pf_gx = A((size_t)(M * KUSE + 4096) * NE);  // gathered expert-major rows (leg55, padded)
+        pf_eorder = A((size_t)(M * KUSE + 4096) * 4); pf_osc = A((size_t)(M * KUSE + 4096) * 4); pf_tokof = A((size_t)(M * KUSE + 4096) * 4);
+        pf_edn2 = A((size_t)(M * KUSE + 4096) * NE * 4);  // expert-major dn rows before scatter
+        pf_Ae = A((size_t)(M * KUSE + 4096) * NE); pf_SXe = A((size_t)(M * KUSE + 4096) * (NE / 32) * 4);
+        pf_gtab = A(4096 * 16);
         pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
         std::memset(pf_A.ptr, 0, pf_A.bytes);
         std::memset(pf_SX.ptr, 0, pf_SX.bytes);
@@ -944,19 +953,85 @@ int Runner::prefill(const int32_t* toks, int M_) {
             };
             // Grouped experts (leg45): one batched MMV per expert over its
             // gathered token rows; dn scattered into pf_ednall for batched wacc.
-            // Segmented experts (leg47): stage whole expert tensors once per
-            // layer, gather pick rows, ONE batched MMV per matmul (IDX segmented).
+            // Expert-sorted segmented experts (leg55): counting-sort picks by
+            // expert (groups padded to 16 rows), ONE batched MMV per matmul
+            // over expert-major rows -> same-expert weights stay L2-hot.
             const uint32_t NP = M * KUSE;
-            {   vk::Dispatch d; d.p = &pipe["gather_rows"];  // GPU gather (leg51): host memcpy of BAR buffers measured 291ms/layer
-                d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_gx), vk::Arg::V(NE), vk::Arg::V(KUSE)};
-                d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NP; d.tg[0] = 256; run1(d); }
-                        if (std::getenv("PF_PHASE")) pf_mark2(3);
-            gemv_x(pf_expg[il % 2], pf_gx, pf_egu, tg_all->type, NE, FF, NP, (uint32_t)ebg, NE, 0, 0, &pf_idx);
-            gemv_x(pf_expu[il % 2], pf_gx, pf_euu, tu_all->type, NE, FF, NP, (uint32_t)ebu, NE, 0, 0, &pf_idx);
+            uint32_t NPpad = 0;
+            uint32_t cnt[NEXP] = {};
+            uint32_t start[NEXP] = {};
+            {
+                const uint32_t* eidx = pf_idx.as<uint32_t>();
+                for (uint32_t pp = 0; pp < NP; ++pp) ++cnt[eidx[pp] % NEXP];
+                for (uint32_t e = 0; e < NEXP; ++e) { start[e] = NPpad; NPpad += cnt[e] ? ((cnt[e] + 15) & ~15u) : 0; }
+                uint32_t* eo = pf_eorder.as<uint32_t>();
+                uint32_t* osc = pf_osc.as<uint32_t>();
+                uint32_t* tokof = pf_tokof.as<uint32_t>();
+                uint32_t cur[NEXP]; for (uint32_t e = 0; e < NEXP; ++e) cur[e] = start[e];
+                for (uint32_t t = 0; t < M; ++t)
+                    for (uint32_t k = 0; k < KUSE; ++k) {
+                        const uint32_t pp = t * KUSE + k;
+                        const uint32_t e = eidx[pp] % NEXP;
+                        const uint32_t pos = cur[e]++;
+                        eo[pos] = e; osc[pos] = pp; tokof[pos] = t;
+                    }
+                for (uint32_t e = 0; e < NEXP; ++e)
+                    for (uint32_t pos = start[e] + cnt[e]; pos < start[e] + ((cnt[e] + 15) & ~15u); ++pos) {
+                        eo[pos] = e; osc[pos] = 0xFFFFFFFFu; tokof[pos] = cnt[e] ? tokof[start[e]] : 0;
+                    }
+            }
+            uint32_t nent = 0;
+            {   uint32_t* gt = pf_gtab.as<uint32_t>();
+                for (uint32_t e = 0; e < NEXP; ++e)
+                    for (uint32_t off = 0; off < cnt[e]; off += 16) {
+                        gt[nent * 4 + 0] = e; gt[nent * 4 + 1] = start[e] + off;
+                        gt[nent * 4 + 2] = cnt[e] - off < 16 ? cnt[e] - off : 16; gt[nent * 4 + 3] = 0; ++nent;
+                    }
+            }
+            {   vk::Dispatch d; d.p = &pipe["gather_idx_rows"];
+                d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gx), vk::Arg::V(NE)};
+                d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NPpad; d.tg[0] = 256; run1(d); }
+            if (std::getenv("PF_PHASE")) pf_mark2(3);
+            const bool pf_exact = std::getenv("PF_GEMV") != nullptr;
+            auto q8act_x = [&](vk::Buffer& Xb, uint32_t K, uint32_t xs) {
+                vk::Dispatch d; d.p = &pipe["q8_act"];
+                d.args = {vk::Arg::B(Xb), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(pf_SUM), vk::Arg::V(K), vk::Arg::V(xs)};
+                d.grid[0] = NPpad; d.tg[0] = 64; run1(d);
+            };
+            const char* gu_kern = tg_all->type == 16 ? "iq2xxs_gemm" : tg_all->type == 17 ? "iq2xs_gemm" : "iq2s_gemm";
+            const char* dn_kern = td_all->type == 17 ? "iq2xs_gemm" : td_all->type == 22 ? "iq2s_gemm" : "iq3xxs_gemm";
+            const uint32_t gu_bscr = (tg_all->type == 17 || tg_all->type == 22) ? 8192u : 4096u;
+            const uint32_t dn_bscr = (td_all->type == 17 || td_all->type == 22) ? 8192u : 4096u;
+            auto gemm_all = [&](const char* kern, vk::Buffer& Ws, vk::Buffer& Yb,
+                                uint32_t N, uint32_t K, uint32_t bscr_per) {
+                const uint32_t gx = (N + 127) / 128;
+                const size_t need = (size_t)nent * gx * bscr_per;
+                if (need > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need); pf_bscr_cap = pf_BSCR.bytes; }
+                vk::Dispatch d; d.p = &pipe[kern];
+                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(Yb), vk::Arg::B(pf_BSCR), vk::Arg::B(pf_gtab),
+                          vk::Arg::V(N), vk::Arg::V(K)};
+                d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent; d.tg[0] = 256; run1(d);
+            };
+            if (pf_exact) {
+            gemv_x(pf_expg[il % 2], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
+            gemv_x(pf_expu[il % 2], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
+            } else {
+                q8act_x(pf_gx, NE, NE);
+                gemm_all(gu_kern, pf_expg[il % 2], pf_egu, FF, NE, gu_bscr);
+                gemm_all(gu_kern, pf_expu[il % 2], pf_euu, FF, NE, gu_bscr);
+            }
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
-                d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NP)};
-                d.grid[0] = (FF * NP + 255) / 256; d.tg[0] = 256; run1(d); }
-            gemv_x(pf_expd[il % 2], pf_egu, pf_ednall, td_all->type, FF, NE, NP, (uint32_t)ebd, FF, 0, 0, &pf_idx);
+                d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NPpad)};
+                d.grid[0] = (FF * NPpad + 255) / 256; d.tg[0] = 256; run1(d); }
+            if (pf_exact) {
+            gemv_x(pf_expd[il % 2], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
+            } else {
+                q8act_x(pf_egu, FF, FF);
+                gemm_all(dn_kern, pf_expd[il % 2], pf_edn2, NE, FF, dn_bscr);
+            }
+            {   vk::Dispatch d; d.p = &pipe["scatter_rows"];
+                d.args = {vk::Arg::B(pf_edn2), vk::Arg::B(pf_osc), vk::Arg::B(pf_ednall), vk::Arg::V(NE)};
+                d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NPpad; d.tg[0] = 256; run1(d); }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(pf_block), vk::Arg::B(pf_ednall), vk::Arg::B(pf_wsel), vk::Arg::V(NE), vk::Arg::V(KUSE)};
                 d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
