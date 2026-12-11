@@ -360,19 +360,20 @@ int Runner::step(int32_t tok) {
                           vk::Arg::B(qkv), vk::Arg::B(zbuf), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
                 d.grid[0] = (CONVD + VD + 255) / 256; d.tg[0] = 256; run1(d); }
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
-                d.args = {vk::Arg::B(qkvz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u)};
+                d.args = {vk::Arg::B(qkvz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u), vk::Arg::V(1u), vk::Arg::V(CONVD + VD)};
                 d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
             const q4gguf::Tensor* tb = T(blk(il, "ssm_beta_alpha.weight"));
             gemv(DW(blk(il, "ssm_beta_alpha.weight")), mixed, ba, tb->type, NE, 2 * NVH);
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
-                d.args = {vk::Arg::B(qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS)};
+                d.args = {vk::Arg::B(qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS), vk::Arg::V(CONVD)};
                 d.grid[0] = NKH; d.grid[1] = 2; d.tg[0] = DK; run1(d); }
             {   vk::Dispatch d; d.p = &pipe["gdn_step"];
-                d.args = {vk::Arg::B(qkv), vk::Arg::B(qkv, KEYD * 4), vk::Arg::B(qkv, 2 * KEYD * 4),
-                          vk::Arg::B(zbuf), vk::Arg::B(ba), vk::Arg::B(ba, NVH * 4),
+                d.args = {vk::Arg::B(qkv), vk::Arg::B(qkv), vk::Arg::B(qkv),
+                          vk::Arg::B(zbuf), vk::Arg::B(ba), vk::Arg::B(ba),
                           vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
                           vk::Arg::B(delta_state[il]), vk::Arg::B(ybuf), vk::Arg::B(yout),
-                          vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE)};
+                          vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE),
+                          vk::Arg::V(1u), vk::Arg::V(CONVD), vk::Arg::V(2 * NVH)};
                 d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
             {   vk::Dispatch d; d.p = &pipe["gdn_norm_gate"];
                 d.args = {vk::Arg::B(ybuf), vk::Arg::B(zbuf), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
@@ -666,7 +667,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_loinj = A((size_t)M * (LR + HC)); pf_inject = A((size_t)M * HC);
         pf_mixed = A((size_t)M * NE); pf_block = A((size_t)M * NE);
         pf_qkvz = A((size_t)M * (CONVD + VD)); pf_qkv = A((size_t)M * CONVD);
-        pf_z = A((size_t)M * VD); pf_y = A((size_t)M * VD); pf_ba = A((size_t)M * 2 * NVH);
+        pf_z = A((size_t)M * VD); pf_y = A((size_t)M * VD); pf_ba = A((size_t)M * 2 * NVH); pf_yo = A((size_t)M * VD);
         pf_qg = A((size_t)M * NH * 2 * HD); pf_qq = A((size_t)M * NH * HD); pf_gt = A((size_t)M * NH * HD);
         pf_k = A((size_t)M * NKV * HD); pf_v = A((size_t)M * NKV * HD); pf_attnout = A((size_t)M * NH * HD);
         pf_logits = A((size_t)M * NEXP); pf_idx = A((size_t)M * KUSE); pf_wsel = A((size_t)M * KUSE);
@@ -791,31 +792,28 @@ int Runner::prefill(const int32_t* toks, int M_) {
             gemm_b(DW(blk(il, "attn_qkv_gate.weight")), tq->type, pf_mixed, pf_qkvz, NE, CONVD + VD, 1.0f, 0, 0, 0, M);
             const q4gguf::Tensor* tb = T(blk(il, "ssm_beta_alpha.weight"));
             gemm_b(DW(blk(il, "ssm_beta_alpha.weight")), tb->type, pf_mixed, pf_ba, NE, 2 * NVH, 1.0f, 0, 0, 0, M);
-            for (uint32_t t = 0; t < M; ++t) {
-                const size_t qz = (size_t)t * (CONVD + VD) * 4, qk = (size_t)t * CONVD * 4, zb = (size_t)t * VD * 4;
-                {   vk::Dispatch d; d.p = &pipe["gdn_prep_conv"];
-                    d.args = {vk::Arg::B(pf_qkvz, qz), vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
-                              vk::Arg::B(pf_qkv, qk), vk::Arg::B(pf_z, zb), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
-                    d.grid[0] = (CONVD + VD + 255) / 256; d.tg[0] = 256; run1(d); }
-                {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
-                    d.args = {vk::Arg::B(pf_qkvz, qz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u)};
-                    d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
-                {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
-                    d.args = {vk::Arg::B(pf_qkv, qk), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS)};
-                    d.grid[0] = NKH; d.grid[1] = 2; d.tg[0] = DK; run1(d); }
-                {   vk::Dispatch d; d.p = &pipe["gdn_step"];
-                    const size_t bao = (size_t)t * 2 * NVH * 4;
-                    d.args = {vk::Arg::B(pf_qkv, qk), vk::Arg::B(pf_qkv, qk + KEYD * 4), vk::Arg::B(pf_qkv, qk + 2 * KEYD * 4),
-                              vk::Arg::B(pf_z, zb), vk::Arg::B(pf_ba, bao), vk::Arg::B(pf_ba, bao + NVH * 4),
-                              vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
-                              vk::Arg::B(delta_state[il]), vk::Arg::B(pf_y, zb), vk::Arg::B(yout),
-                              vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE)};
-                    d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
-                {   vk::Dispatch d; d.p = &pipe["gdn_norm_gate"];
-                    d.args = {vk::Arg::B(pf_y, zb), vk::Arg::B(pf_z, zb), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
-                              vk::Arg::V(NVH), vk::Arg::V(DV), vk::Arg::V(EPS)};
-                    d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
-            }
+            {   vk::Dispatch d; d.p = &pipe["gdn_prep_conv"];
+                d.args = {vk::Arg::B(pf_qkvz), vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
+                          vk::Arg::B(pf_qkv), vk::Arg::B(pf_z), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
+                d.grid[0] = (CONVD + VD + 255) / 256; d.grid[1] = M; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
+                d.args = {vk::Arg::B(pf_qkvz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u), vk::Arg::V(M), vk::Arg::V(CONVD + VD)};
+                d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
+                d.args = {vk::Arg::B(pf_qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS), vk::Arg::V(CONVD)};
+                d.grid[0] = NKH; d.grid[1] = 2; d.grid[2] = M; d.tg[0] = DK; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["gdn_step"];
+                d.args = {vk::Arg::B(pf_qkv), vk::Arg::B(pf_qkv), vk::Arg::B(pf_qkv),
+                          vk::Arg::B(pf_z), vk::Arg::B(pf_ba), vk::Arg::B(pf_ba),
+                          vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
+                          vk::Arg::B(delta_state[il]), vk::Arg::B(pf_y), vk::Arg::B(pf_yo),
+                          vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE),
+                          vk::Arg::V(M), vk::Arg::V(CONVD), vk::Arg::V(2 * NVH)};
+                d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["gdn_norm_gate"];
+                d.args = {vk::Arg::B(pf_y), vk::Arg::B(pf_z), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
+                          vk::Arg::V(NVH), vk::Arg::V(DV), vk::Arg::V(EPS)};
+                d.grid[0] = NVH; d.grid[2] = M; d.tg[0] = DV; run1(d); }
             const q4gguf::Tensor* to = T(blk(il, "ssm_out.weight"));
             gemm_b(DW(blk(il, "ssm_out.weight")), to->type, pf_y, pf_block, VD, NE, 1.0f, 0, 0, 0, M);
             if (il == 0 && std::getenv("PF_TRACE")) {

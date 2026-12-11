@@ -23,15 +23,21 @@ float silu(float v) { return v / (1.0 + exp(-v)); }
 
 void main() {
     const uint c = gl_GlobalInvocationID.x;
+    const uint tok = gl_WorkGroupID.y;  // batched prefill: token index (decode: grid.y=1)
+    const uint qs = pc.conv_dim + pc.value_dim;
     if (c < pc.conv_dim) {
         const uint ns = pc.d_conv - 1u;
         float acc = 0.0;
-        for (uint t = 0u; t < ns; ++t)
-            acc += convw[c * pc.d_conv + t] * state[t * pc.conv_dim + c];
-        acc += convw[c * pc.d_conv + ns] * qkvz[c];
-        qkv[c] = silu(acc);
+        for (uint t = 0u; t < ns; ++t) {
+            const int p = int(tok) + int(t) - int(ns);
+            const float xv = p < 0 ? state[uint(p + int(ns)) * pc.conv_dim + c]
+                                   : qkvz[uint(p) * qs + c];
+            acc += convw[c * pc.d_conv + t] * xv;
+        }
+        acc += convw[c * pc.d_conv + ns] * qkvz[tok * qs + c];
+        qkv[tok * pc.conv_dim + c] = silu(acc);
     } else {
         const uint j = c - pc.conv_dim;
-        if (j < pc.value_dim) z[j] = qkvz[pc.conv_dim + j];
+        if (j < pc.value_dim) z[tok * pc.value_dim + j] = qkvz[tok * qs + pc.conv_dim + j];
     }
 }

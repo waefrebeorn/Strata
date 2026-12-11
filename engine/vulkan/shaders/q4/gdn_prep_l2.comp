@@ -9,7 +9,7 @@ layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) buffer QKV { float qkv[]; };
 
-layout(push_constant) uniform PC { uint key_dim; uint d_k; float eps; } pc;
+layout(push_constant) uniform PC { uint key_dim; uint d_k; float eps; uint qstride; } pc;
 
 shared float red[128];
 
@@ -17,7 +17,7 @@ void main() {
     const uint head = gl_WorkGroupID.x;
     const uint which = gl_WorkGroupID.y;
     const uint tid = gl_LocalInvocationIndex;
-    const uint off = which * pc.key_dim + head * pc.d_k;
+    const uint off = gl_WorkGroupID.z * pc.qstride + which * pc.key_dim + head * pc.d_k;
     float v = qkv[off + tid];
     red[tid] = v * v;
     barrier();

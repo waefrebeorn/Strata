@@ -79,10 +79,10 @@ int main() {
                        vk::Arg::V(conv_dim), vk::Arg::V(cs.vd), vk::Arg::V(cs.dc)};
             d1.grid[0] = (conv_dim + cs.vd + 255) / 256; d1.tg[0] = 256;
             vk::Dispatch d2; d2.p = &psh;
-            d2.args = {vk::Arg::B(bqkvz), vk::Arg::B(bst), vk::Arg::V(conv_dim), vk::Arg::V(cs.dc)};
+            d2.args = {vk::Arg::B(bqkvz), vk::Arg::B(bst), vk::Arg::V(conv_dim), vk::Arg::V(cs.dc), vk::Arg::V(1u), vk::Arg::V(conv_dim + cs.vd)};
             d2.grid[0] = (conv_dim + 255) / 256; d2.tg[0] = 256;
             vk::Dispatch d3; d3.p = &pl2;
-            d3.args = {vk::Arg::B(bqkv), vk::Arg::V(cs.kd), vk::Arg::V(cs.dk), vk::Arg::V(eps)};
+            d3.args = {vk::Arg::B(bqkv), vk::Arg::V(cs.kd), vk::Arg::V(cs.dk), vk::Arg::V(eps), vk::Arg::V(conv_dim)};
             d3.grid[0] = cs.nk; d3.grid[1] = 2; d3.tg[0] = cs.dk;
             ctx.run({d1, d2, d3});
 

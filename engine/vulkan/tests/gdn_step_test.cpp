@@ -40,12 +40,13 @@ int main() {
     }
     std::vector<double> state((size_t)NVH * DV * DK, 0.0);
     std::vector<float> gstate(state.size(), 0.0f);
-    vk::Buffer bb = ctx.alloc(beta.size() * 4), ba = ctx.alloc(alpha.size() * 4);
+    vk::Buffer bb = ctx.alloc(2 * NVH * 4);  // beta[0..NVH) alpha[NVH..2NVH) combined (leg48 kernel)
+    vk::Buffer ba = bb;
     vk::Buffer bl = ctx.alloc(alog.size() * 4), bd = ctx.alloc(dtb.size() * 4);
     vk::Buffer bs = ctx.alloc(gstate.size() * 4);
     vk::Buffer by = ctx.alloc((size_t)NVH * DV * 4), bo = ctx.alloc((size_t)NVH * DV * 4);
     std::memcpy(bb.ptr, beta.data(), beta.size() * 4);
-    std::memcpy(ba.ptr, alpha.data(), alpha.size() * 4);
+    std::memcpy((char*)bb.ptr + NVH * 4, alpha.data(), alpha.size() * 4);
     std::memcpy(bl.ptr, alog.data(), alog.size() * 4);
     std::memcpy(bd.ptr, dtb.data(), dtb.size() * 4);
 
@@ -78,18 +79,19 @@ int main() {
                 refout[h * DV + j] = refy[h * DV + j] * sigmoid(z[h * DV + j]);
             }
         }
-        vk::Buffer bq = ctx.alloc(q.size() * 4), bk = ctx.alloc(k.size() * 4);
-        vk::Buffer bv = ctx.alloc(v.size() * 4), bz = ctx.alloc(z.size() * 4);
+        vk::Buffer bq = ctx.alloc((q.size() + k.size() + v.size()) * 4);  // combined q|k|v (leg48 kernel)
+        vk::Buffer bk = bq, bv = bq;
+        vk::Buffer bz = ctx.alloc(z.size() * 4);
         std::memcpy(bq.ptr, q.data(), q.size() * 4);
-        std::memcpy(bk.ptr, k.data(), k.size() * 4);
-        std::memcpy(bv.ptr, v.data(), v.size() * 4);
+        std::memcpy((char*)bq.ptr + q.size() * 4, k.data(), k.size() * 4);
+        std::memcpy((char*)bq.ptr + (q.size() + k.size()) * 4, v.data(), v.size() * 4);
         std::memcpy(bz.ptr, z.data(), z.size() * 4);
         std::memcpy(bs.ptr, gstate.data(), gstate.size() * 4);
         vk::Dispatch d; d.p = &p;
         d.args = {vk::Arg::B(bq), vk::Arg::B(bk), vk::Arg::B(bv), vk::Arg::B(bz), vk::Arg::B(bb),
                   vk::Arg::B(ba), vk::Arg::B(bl), vk::Arg::B(bd), vk::Arg::B(bs), vk::Arg::B(by),
                   vk::Arg::B(bo), vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV),
-                  vk::Arg::V(qscale)};
+                  vk::Arg::V(qscale), vk::Arg::V(1u), vk::Arg::V(0u), vk::Arg::V(2 * NVH)};
         d.grid[0] = NVH; d.tg[0] = 128;
         ctx.run({d});
         const float* gy = by.as<float>();

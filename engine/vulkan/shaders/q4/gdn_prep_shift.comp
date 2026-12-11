@@ -9,13 +9,15 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer QKVZ { float qkvz[]; };
 layout(set = 0, binding = 1) buffer STATE { float state[]; };
 
-layout(push_constant) uniform PC { uint conv_dim; uint d_conv; } pc;
+layout(push_constant) uniform PC { uint conv_dim; uint d_conv; uint ntok; uint qstride; } pc;
 
 void main() {
     const uint idx = gl_GlobalInvocationID.x;
     if (idx >= pc.conv_dim) return;
     const uint ns = pc.d_conv - 1u;
-    for (uint t = 0u; t + 1u < ns; ++t)
-        state[t * pc.conv_dim + idx] = state[(t + 1u) * pc.conv_dim + idx];
-    if (ns > 0u) state[(ns - 1u) * pc.conv_dim + idx] = qkvz[idx];
+    for (uint t = 0u; t < ns; ++t) {
+        const int p = int(pc.ntok) - int(ns) + int(t);
+        state[t * pc.conv_dim + idx] = p < 0 ? state[(uint(p + int(ns))) * pc.conv_dim + idx]
+                                             : qkvz[uint(p) * pc.qstride + idx];
+    }
 }

@@ -19,7 +19,7 @@ shared float red[128];
 void main() {
     const uint h = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
-    const uint off = h * pc.dv;
+    const uint off = gl_WorkGroupID.z * pc.nvh * pc.dv + h * pc.dv;
     float v = y[off + tid];
     red[tid] = v * v;
     barrier();

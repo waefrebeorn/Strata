@@ -85,7 +85,7 @@ private:
     vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
     vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
     vk::Buffer pf_expg, pf_expu, pf_expd;  // whole-tensor expert staging (leg47)
-    vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba;
+    vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
     vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
     vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
     vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
