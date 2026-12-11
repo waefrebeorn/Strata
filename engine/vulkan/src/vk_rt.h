@@ -196,6 +196,7 @@ public:
 
     Buffer alloc(size_t bytes);                      // host-visible+coherent, zeroed
     Buffer alloc_staging(size_t bytes);              // host-RAM staging (fast memcpy in, DMA out); falls back to alloc()
+    Buffer alloc_dl_hv(size_t bytes);              // DEVICE_LOCAL|HOST_VISIBLE|COHERENT only (aperture); empty Buffer if none fits (wakeup #73)
     Buffer alloc_device(size_t bytes, bool vram_only = false);  // DEVICE_LOCAL, GPU-fill zeroed; .ptr=null
     // Sub-view of an arena Buffer (wakeup #55): shares the arena VkBuffer;
     // bindings resolve at off via BufferImpl::base_off. Views are unregistered:

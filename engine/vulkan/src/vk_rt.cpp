@@ -1361,6 +1361,65 @@ std::vector<size_t> Context::arena_sub_bounds(Buffer& arena) {
     return out;
 }
 
+// Host-visible buffer restricted to DEVICE_LOCAL|HOST_VISIBLE|COHERENT
+// (VRAM aperture) memory. GPU reads of sysmem-backed buffers can go stale
+// in GPU L2 (CPU writes not snooped), which hangs host->GPU spin flags
+// (wakeup #73). Returns an empty Buffer when no aperture memory fits;
+// callers fall back to per-take alloc() (tiny takes still land aperture).
+Buffer Context::alloc_dl_hv(size_t bytes) {
+    Impl& i = *impl_;
+    BufferImpl* b = new BufferImpl;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) { delete b; return Buffer{}; }
+    b->size = bytes;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
+    uint32_t type = UINT32_MAX;
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        if (!((req.memoryTypeBits >> t) & 1u)) continue;
+        const VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if (!(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+            !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+            !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) continue;
+        const uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+        VkDeviceSize budget = (h < i.heap_budget.size() && i.heap_budget[h]) ? i.heap_budget[h] : i.mem_props.memoryHeaps[h].size;
+        VkDeviceSize used = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        VkDeviceSize res = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
+        VkDeviceSize a = budget > used + res ? budget - used - res : 0;
+        if (a < req.size) continue;
+        type = t;
+        break;
+    }
+    VkResult ar = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (type != UINT32_MAX) {
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
+    }
+    if (ar != VK_SUCCESS || vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS ||
+        vkMapMemory(i.dev, b->mem, 0, bytes, 0, &b->mapped) != VK_SUCCESS) {
+        if (b->buf) vkDestroyBuffer(i.dev, b->buf, nullptr);
+        if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
+        delete b;
+        return Buffer{};
+    }
+    b->alloc_size = req.size;
+    b->mem_type = type;
+    {
+        uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
+        if (h < i.heap_used.size()) i.heap_used[h] += req.size;
+    }
+    i.bufs.push_back(b);
+    allocated_ += bytes;
+    Buffer r; r.handle = b; r.ptr = b->mapped; r.bytes = bytes;
+    return r;
+}
+
 Buffer Context::alloc_staging(size_t bytes) {
     Impl& i = *impl_;
     BufferImpl* b = new BufferImpl;

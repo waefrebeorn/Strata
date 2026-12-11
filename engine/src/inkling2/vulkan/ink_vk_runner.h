@@ -878,15 +878,17 @@ struct InkVulkanRunner {
         std::vector<size_t> scratch_bounds;
         size_t host_off = 0;
         std::vector<size_t> host_bounds;
-        bool host_arena_suppress = false;  // doorbell block: independent allocs (GAP #72)
+        bool host_arena_failed = false;    // aperture arena ran out: fall back per-take (wakeup #73)
         auto host_take = [&](size_t n) -> vk::Buffer {
-            if (!scratch_arena_on || std::getenv("INK_VK_NO_HOST_ARENA") || host_arena_suppress) return cx->alloc(n);
+            if (!scratch_arena_on || std::getenv("INK_VK_NO_HOST_ARENA") || host_arena_failed) return cx->alloc(n);
             n = align256(n);
             if (host_arenas_.empty() || host_off + n > host_arenas_.back().bytes) {
                 size_t want = n;
                 if (!host_arenas_.empty()) want = std::max(want, host_arenas_.back().bytes * 2);
-                want = std::max(want, (size_t)(16ull << 20));
-                host_arenas_.push_back(cx->alloc_staging(want));
+                want = std::max(want, (size_t)(4ull << 20));  // small start: aperture heap is nearly full at init
+                vk::Buffer na = cx->alloc_dl_hv(want);
+                if (!na.handle) { host_arena_failed = true; return cx->alloc(n); }
+                host_arenas_.push_back(na);
                 host_bounds = cx->arena_sub_bounds(host_arenas_.back());
                 host_off = 0;
             }
@@ -969,7 +971,6 @@ struct InkVulkanRunner {
             doorbell_on_ = (e[0] != '0') && mod->pool_on_;
         if (doorbell_on_) {
             copylane_on_ = false;
-            host_arena_suppress = true;  // GAP #72: arena views hang doorbell GPU spin (unrooted)
             b_mirror_ = host_take((size_t)c.n_visits * 40 * 4);
             b_flags_  = host_take((size_t)c.n_visits * 4);
             b_ready_  = host_take((size_t)c.n_visits * 4);
@@ -983,7 +984,6 @@ struct InkVulkanRunner {
             b_uoff_c_ = host_take((size_t)c.top_k * 4);
             b_ucnt_c_ = host_take((size_t)c.top_k * 4);
             b_meta_c_ = host_take(16 * 4);
-            host_arena_suppress = false;
             for (vk::Buffer* fb : {&b_flags_, &b_done_, &b_ready_})
                 if (fb->ptr) memset(fb->ptr, 0, (size_t)c.n_visits * 4);
             worker_ = std::thread([this] { doorbell_worker(); });
