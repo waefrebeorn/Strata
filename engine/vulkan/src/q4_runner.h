@@ -35,7 +35,7 @@ struct Runner {
     vk::Buffer qg, qq, gtbuf, kbuf, vbuf, attnout;
     vk::Buffer logits, idxbuf, wselbuf, eg, eu, edn, sgbuf, idbuf, emb1;
     vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
-    vk::Buffer exp_gu, exp_dn;  // expert staging
+    vk::Buffer exp_gu, exp_dn, exp_all;  // expert staging (legacy per-expert + batched)
     vk::Buffer pval, pidx, outidx, outval;
     std::vector<vk::Buffer> conv_state, delta_state, kcache, vcache;
 
@@ -52,14 +52,18 @@ private:
     void gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
               uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0);
     void hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head);
-    void run1(vk::Dispatch& d) {
+    void run1(vk::Dispatch& d) { tape.push_back(d); }
+    void flush() {
+        if (tape.empty()) return;
         if (std::getenv("Q4RUN_PROFILE")) {
             auto t0 = std::chrono::steady_clock::now();
-            ctx.run({d});
+            ctx.run_graph(tape);
             prof_run_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            ++prof_nd;
-        } else ctx.run({d});
+            prof_nd += tape.size();
+        } else ctx.run_graph(tape);
+        tape.clear();
     }
+    std::vector<vk::Dispatch> tape;
     double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
 };
 

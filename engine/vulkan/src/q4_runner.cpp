@@ -116,6 +116,7 @@ void Runner::hc_mix(const std::string& norm, const std::string& down, const std:
         d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d);
     }
     if (std::getenv("Q4RUN_TRACE")) {
+        flush();
         const float* m = mixed.as<float>(); const float* g8 = gatebuf.as<float>(); const float* x8 = xn.as<float>();
         std::fprintf(stderr, "trace mix(%s): xn0=%g gate0=%g mixed0=%g mixed1=%g\n", norm.c_str(), x8[0], g8[0], m[0], m[1]);
     }
@@ -175,6 +176,18 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     std::memset(ple_hist.ptr, 0, 9 * HID * 4);
     for (auto& t : model.tensors) if (is_expert3d(t.name)) maxexp = std::max(maxexp, (size_t)t.nbytes);
     exp_gu = ctx.alloc(maxexp); exp_dn = ctx.alloc(maxexp);
+    {   // batched staging: 8 experts x (gate+up+down) in one buffer
+        size_t need = 0;
+        for (int il = 0; il < nlay; ++il) {
+            size_t ssum = 0;
+            for (const char* fam : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                const q4gguf::Tensor* t = T(blk(il, fam));
+                if (t) ssum += (size_t)t->nbytes / NEXP;
+            }
+            need = std::max(need, 8 * ssum);
+        }
+        exp_all = ctx.alloc(need);
+    }
 
     // dense uploads (skip experts + PLE table tensor)
     size_t up_bytes = 0;
@@ -208,6 +221,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
 }
 
 void Runner::reset_state() {
+    flush();
     pos = 0;
     for (auto& b : conv_state) std::memset(b.ptr, 0, b.bytes);
     for (auto& b : delta_state) std::memset(b.ptr, 0, b.bytes);
@@ -225,6 +239,7 @@ int Runner::step(int32_t tok) {
         d.args = {vk::Arg::B(DW("token_embd.weight")), vk::Arg::B(idbuf), vk::Arg::B(emb1),
                   vk::Arg::V(NE), vk::Arg::V((uint32_t)(te->nbytes / te->dims[1]))};
         d.grid[0] = 1; d.tg[0] = 256; run1(d);
+        flush();  // host reads emb1 below
         float* st = streams.as<float>(); const float* e = emb1.as<float>();
         for (uint32_t s = 0; s < HC; ++s) std::memcpy(st + (size_t)s * NE, e, NE * 4);
         if (std::getenv("Q4RUN_TRACE"))
@@ -284,6 +299,7 @@ int Runner::step(int32_t tok) {
                           vk::Arg::B(ple_gated), vk::Arg::B(streams), vk::Arg::V(HID), vk::Arg::V(4u),
                           vk::Arg::V(3u), vk::Arg::V(9u)};
                 d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
+            flush();  // ple_conv (in tape) reads ple_hist; host shifts it below
             float* hist = ple_hist.as<float>();
             std::memmove(hist, hist + HID, 8 * HID * 4);
             std::memcpy(hist + 8 * HID, ple_nrm.as<float>(), HID * 4);
@@ -380,32 +396,38 @@ int Runner::step(int32_t tok) {
         {   vk::Dispatch d; d.p = &pipe["moe_route"];
             d.args = {vk::Arg::B(logits), vk::Arg::B(idxbuf), vk::Arg::B(wselbuf), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
             d.grid[0] = 1; d.tg[0] = 256; run1(d); }
+        flush();  // host reads idx/wsel below; experts staged before more tape
         std::memset(block.ptr, 0, NE * 4);
         const uint32_t* eidx = idxbuf.as<uint32_t>();
-        // expert tensors: name -> (tensor ptr) per kind, staged by memcpy
-        auto stage = [&](const char* fam, uint32_t e) {
-            const q4gguf::Tensor* t = T(blk(il, fam));
-            const size_t eb = (size_t)t->nbytes / NEXP;
+        {
             const bool prof = std::getenv("Q4RUN_PROFILE") != nullptr;
+            const q4gguf::Tensor* tg_all = T(blk(il, "ffn_gate_exps.weight"));
+            const q4gguf::Tensor* tu_all = T(blk(il, "ffn_up_exps.weight"));
+            const q4gguf::Tensor* td_all = T(blk(il, "ffn_down_exps.weight"));
+            const size_t ebg = (size_t)tg_all->nbytes / NEXP, ebu = (size_t)tu_all->nbytes / NEXP,
+                         ebd = (size_t)td_all->nbytes / NEXP;
+            const size_t estr = ebg + ebu + ebd;
             auto t0 = std::chrono::steady_clock::now();
-            std::memcpy(exp_gu.ptr, (const uint8_t*)shard_base[t->shard] + t->file_off + (size_t)e * eb, eb);
+            for (uint32_t s = 0; s < KUSE; ++s) {
+                const uint32_t e = eidx[s] % NEXP;
+                uint8_t* dst = (uint8_t*)exp_all.ptr + (size_t)s * estr;
+                std::memcpy(dst, (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
+                std::memcpy(dst + ebg, (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
+                std::memcpy(dst + ebg + ebu, (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
+            }
             if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            return t;
-        };
-        for (uint32_t s = 0; s < KUSE; ++s) {
-            const uint32_t e = eidx[s] % NEXP;
-            const q4gguf::Tensor* tg = stage("ffn_gate_exps.weight", e);
-            gemv(exp_gu, mixed, eg, tg->type, NE, FF);
-            const q4gguf::Tensor* tu = stage("ffn_up_exps.weight", e);
-            gemv(exp_gu, mixed, eu, tu->type, NE, FF);
-            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
-                d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF)};
-                d.grid[0] = (FF + 255) / 256; d.tg[0] = 256; run1(d); }
-            const q4gguf::Tensor* td = stage("ffn_down_exps.weight", e);
-            gemv(exp_gu, eg, edn, td->type, FF, NE);
-            {   vk::Dispatch d; d.p = &pipe["wacc"];
-                d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(s)};
-                d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
+            for (uint32_t s = 0; s < KUSE; ++s) {
+                const size_t off = (size_t)s * estr;
+                gemv(exp_all, mixed, eg, tg_all->type, NE, FF, 1.0f, off);
+                gemv(exp_all, mixed, eu, tu_all->type, NE, FF, 1.0f, off + ebg);
+                {   vk::Dispatch d; d.p = &pipe["silu_mul"];
+                    d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF)};
+                    d.grid[0] = (FF + 255) / 256; d.tg[0] = 256; run1(d); }
+                gemv(exp_all, eg, edn, td_all->type, FF, NE, 1.0f, off + ebg + ebu);
+                {   vk::Dispatch d; d.p = &pipe["wacc"];
+                    d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(s)};
+                    d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
+            }
         }
         {   // shared expert
             vk::Dispatch d; d.p = &pipe["dot1_sig"];
@@ -430,6 +452,7 @@ int Runner::step(int32_t tok) {
             d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
     }
 
+    flush();  // caller reads streams / argmax after step()
     ++pos;
     if (std::getenv("Q4RUN_PROFILE") && pos % 8 == 0)
         std::fprintf(stderr, "profile @pos %u: run=%.2fs (%llu disp) stage=%.2fs\n", pos, prof_run_s,
@@ -446,6 +469,7 @@ int Runner::step(int32_t tok) {
     {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
         d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
         d.grid[0] = 1; d.tg[0] = 256; run1(d); }
+    flush();  // argmax result read below
     return (int)outidx.as<uint32_t>()[0];
 }
 
