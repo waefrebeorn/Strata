@@ -514,6 +514,76 @@ struct InkVulkanModel {
         // piece; cold experts stay in the wraps. INK_VK_EXPERT_POOL_MB caps
         // (0=off); unset = auto from vram_free() - trunk - workspace reserve.
         // UMA (vram_free()==0) stays off exactly as before.
+        // Wraps body as a lambda so it can overlap the pool copy on a
+        // thread (wakeup #50): imports append to Impl bufs; the pool
+        // copy's transfer() allocates no Impl buffers when staging is
+        // pre-reserved below, so the wrap thread is the only writer.
+        // Escape: INK_VK_NO_WRAP_ASYNC=1.
+        uint64_t sec1_map_len = 0, s4_start = 0, s4_end = 0, overlap = 0;
+        uint64_t chunk_start[kMaxSec4Chunks]{};
+        uint64_t chunk_end[kMaxSec4Chunks]{};
+        auto do_wraps = [&]() -> bool {
+            // 1. Wrap Section 1 (trunk + DSpark)
+            sec1_map_off = (sec1_off / pg) * pg;
+            const uint64_t sec1_end_pg = std::min<uint64_t>(map_len, ((sec1_off + sec1_bytes + pg - 1) / pg) * pg);
+            sec1_map_len = std::max<uint64_t>(pg, sec1_end_pg > sec1_map_off ? (sec1_end_pg - sec1_map_off) : pg);
+            if (sec1_map_len <= hw_max_buf) {
+                sec1_buf = cx.wrap(base + sec1_map_off, sec1_map_len);
+            } else {
+                sec1_buf = cx.wrap(base + sec1_map_off, sec1_map_len, 1ull << 30);
+            }
+            // A binding reaches only its own chunk, so a tensor running past that chunk would read zeros there.
+            for (const auto* tab : {&man.T, &man.D}) {
+                for (const auto& kv : *tab) {
+                    const uint64_t at = (sec1_off - sec1_map_off) + kv.second.off;
+                    if (sec1_buf.span_at(at) < kv.second.bytes) {
+                        err = "Section 1 tensor " + kv.first + " (" + std::to_string(kv.second.bytes) +
+                              " bytes) crosses a device buffer chunk; its tail would read as zeros";
+                        return false;
+                    }
+                }
+            }
+
+            // 2. Partition Section 4 into 1..kMaxSec4Chunks page-aligned Vulkan buffers with minimal expert-aligned overlap
+            uint64_t max_eb = 0;
+            for (uint64_t eb : exp_body_bytes) max_eb = std::max(max_eb, eb);
+            s4_start = (sec4_off / pg) * pg;
+            s4_end = std::min<uint64_t>(map_len, ((sec4_off + sec4_bytes + pg - 1) / pg) * pg);
+            if (s4_end <= s4_start) s4_end = std::min<uint64_t>(map_len, s4_start + pg);
+
+            overlap = ((max_eb + 2 * pg - 1) / pg) * pg;
+            if (eff_max_buf <= overlap) {
+                err = "INK_VK_MAX_BUF_MB too small for expert size";
+                return false;
+            }
+
+            n_sec4_chunks = 0;
+            uint64_t cur = s4_start;
+            while (cur < s4_end) {
+                if (n_sec4_chunks >= kMaxSec4Chunks) {
+                    err = "Section 4 (" + std::to_string((s4_end - s4_start) >> 20) + " MiB) exceeds " +
+                          std::to_string(kMaxSec4Chunks) + " Vulkan buffers of " +
+                          std::to_string(eff_max_buf >> 20) + " MiB each";
+                    return false;
+                }
+                const uint64_t end = std::min<uint64_t>(s4_end, cur + eff_max_buf);
+                chunk_start[n_sec4_chunks] = cur;
+                chunk_end[n_sec4_chunks] = end;
+                sec4_bufs[n_sec4_chunks] = cx.wrap(base + cur, end - cur);
+                ++n_sec4_chunks;
+                if (end >= s4_end) break;
+                cur = ((end - overlap) / pg) * pg;
+            }
+            if (n_sec4_chunks == 0) {
+                err = "failed to wrap Section 4 Vulkan buffer";
+                return false;
+            }
+
+            return true;
+        };
+        bool wraps_async = false;
+        bool wrap_ok = true;
+        std::thread wrap_thread;
         pool_off_of_.assign(experts.size(), UINT64_MAX);
         {
             uint64_t cap_mb = ~0ull;
@@ -569,6 +639,17 @@ struct InkVulkanModel {
                     if (free0 > pool_bytes + sec1_bytes + (128ull << 20))
                         cx.reserve_vram(free0 - pool_bytes - sec1_bytes - (128ull << 20));
                     pool_buf_ = cx.alloc_device(pool_bytes);
+                    wraps_async = !std::getenv("INK_VK_NO_WRAP_ASYNC");
+                    if (wraps_async) {
+                        size_t batch = 0, cnt = 0;
+                        for (size_t g = 0; g < experts.size() && cnt < 128; ++g) {
+                            if (pool_off_of_[g] == UINT64_MAX) continue;
+                            batch += (size_t)exp_body_bytes[g];
+                            ++cnt;
+                        }
+                        cx.reserve_transfer(batch);
+                        wrap_thread = std::thread([&] { wrap_ok = do_wraps(); });
+                    }
                     std::vector<vk::Context::Transfer> ws;
                     for (size_t g = 0; g < experts.size(); ++g) {
                         if (pool_off_of_[g] == UINT64_MAX) continue;
@@ -593,64 +674,12 @@ struct InkVulkanModel {
         }
 
         if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert pool copy %.2fs\n", vk::now_s() - tw0);
-        // 1. Wrap Section 1 (trunk + DSpark)
-        sec1_map_off = (sec1_off / pg) * pg;
-        const uint64_t sec1_end_pg = std::min<uint64_t>(map_len, ((sec1_off + sec1_bytes + pg - 1) / pg) * pg);
-        const uint64_t sec1_map_len = std::max<uint64_t>(pg, sec1_end_pg > sec1_map_off ? (sec1_end_pg - sec1_map_off) : pg);
-        if (sec1_map_len <= hw_max_buf) {
-            sec1_buf = cx.wrap(base + sec1_map_off, sec1_map_len);
-        } else {
-            sec1_buf = cx.wrap(base + sec1_map_off, sec1_map_len, 1ull << 30);
-        }
-        // A binding reaches only its own chunk, so a tensor running past that chunk would read zeros there.
-        for (const auto* tab : {&man.T, &man.D}) {
-            for (const auto& kv : *tab) {
-                const uint64_t at = (sec1_off - sec1_map_off) + kv.second.off;
-                if (sec1_buf.span_at(at) < kv.second.bytes) {
-                    err = "Section 1 tensor " + kv.first + " (" + std::to_string(kv.second.bytes) +
-                          " bytes) crosses a device buffer chunk; its tail would read as zeros";
-                    return false;
-                }
-            }
-        }
-
-        // 2. Partition Section 4 into 1..kMaxSec4Chunks page-aligned Vulkan buffers with minimal expert-aligned overlap
-        uint64_t max_eb = 0;
-        for (uint64_t eb : exp_body_bytes) max_eb = std::max(max_eb, eb);
-        const uint64_t s4_start = (sec4_off / pg) * pg;
-        uint64_t s4_end = std::min<uint64_t>(map_len, ((sec4_off + sec4_bytes + pg - 1) / pg) * pg);
-        if (s4_end <= s4_start) s4_end = std::min<uint64_t>(map_len, s4_start + pg);
-
-        const uint64_t overlap = ((max_eb + 2 * pg - 1) / pg) * pg;
-        if (eff_max_buf <= overlap) {
-            err = "INK_VK_MAX_BUF_MB too small for expert size";
+        if (wraps_async) {
+            wrap_thread.join();
+            if (!wrap_ok) return false;
+        } else if (!do_wraps()) {
             return false;
         }
-
-        uint64_t chunk_start[kMaxSec4Chunks]{};
-        uint64_t chunk_end[kMaxSec4Chunks]{};
-        n_sec4_chunks = 0;
-        uint64_t cur = s4_start;
-        while (cur < s4_end) {
-            if (n_sec4_chunks >= kMaxSec4Chunks) {
-                err = "Section 4 (" + std::to_string((s4_end - s4_start) >> 20) + " MiB) exceeds " +
-                      std::to_string(kMaxSec4Chunks) + " Vulkan buffers of " +
-                      std::to_string(eff_max_buf >> 20) + " MiB each";
-                return false;
-            }
-            const uint64_t end = std::min<uint64_t>(s4_end, cur + eff_max_buf);
-            chunk_start[n_sec4_chunks] = cur;
-            chunk_end[n_sec4_chunks] = end;
-            sec4_bufs[n_sec4_chunks] = cx.wrap(base + cur, end - cur);
-            ++n_sec4_chunks;
-            if (end >= s4_end) break;
-            cur = ((end - overlap) / pg) * pg;
-        }
-        if (n_sec4_chunks == 0) {
-            err = "failed to wrap Section 4 Vulkan buffer";
-            return false;
-        }
-
         if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: sec1+sec4 wraps %.2fs\n", vk::now_s() - tw0);
         // 3. Flatten each buffer's dl-wrap pieces into sec4_piece_bufs, then remap every
         //    expert's (body_off, chunk_idx) to (flat piece index, offset inside that piece).
