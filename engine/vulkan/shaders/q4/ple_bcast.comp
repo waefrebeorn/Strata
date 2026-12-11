@@ -1,0 +1,19 @@
+// ple_bcast.comp - gated[s][i] = value[i] * gate[s].
+// Thread per element over [hc][ne]. Buffers: VALUE f32 [ne], GATE f32 [hc],
+// GATED f32 out [hc][ne]. Push {ne, hc}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer VALUE { float v[]; };
+layout(set = 0, binding = 1) readonly buffer GATE { float g[]; };
+layout(set = 0, binding = 2) writeonly buffer GATED { float o[]; };
+
+layout(push_constant) uniform PC { uint ne; uint hc; } pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.ne * pc.hc) return;
+    const uint s = idx / pc.ne;
+    o[idx] = v[idx - s * pc.ne] * g[s];
+}

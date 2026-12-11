@@ -1,0 +1,31 @@
+// ple_conv.comp - PLE dilated causal depthwise conv + silu + residual add:
+//   out[c] = hidden[c] + gated[c] + silu(sum_k w[k][c] * x[c, t-(K-1-k)*dil])
+// x[c, back] reads NRM (back=0) or HIST taps (back>0): HIST holds the last
+// n_taps normalised vectors oldest-first; tap `back` is at index n_taps-back.
+// WCONV is uploaded as F32 [K][hc_dim] tap-major (w[k + K*c]).
+// Thread per channel. Buffers: NRM f32, HIST f32, WCONV f32, GATED f32,
+// OUT f32 in/out (= hidden). Push {dim, K, dilation, n_taps}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer NRM { float nrm[]; };
+layout(set = 0, binding = 1) readonly buffer HIST { float hist[]; };
+layout(set = 0, binding = 2) readonly buffer WCONV { float wc[]; };
+layout(set = 0, binding = 3) readonly buffer GATED { float gated[]; };
+layout(set = 0, binding = 4) buffer OUT { float o[]; };
+
+layout(push_constant) uniform PC { uint dim; uint K; uint dilation; uint n_taps; } pc;
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.dim) return;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.K; ++k) {
+        const uint back = (pc.K - 1u - k) * pc.dilation;
+        float xv = (back == 0u) ? nrm[c] : hist[(pc.n_taps - back) * pc.dim + c];
+        acc += wc[k + pc.K * c] * xv;
+    }
+    float co = acc / (1.0 + exp(-acc));
+    o[c] = o[c] + gated[c] + co;
+}

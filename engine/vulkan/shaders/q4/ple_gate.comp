@@ -1,0 +1,35 @@
+// ple_gate.comp - PLE per-stream gate: sc = dot(kn[s], qn[s]) / sqrt(ne);
+// gate[s] = sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6))).
+// One workgroup (256 threads, stride ne) per stream. Buffers: KN f32
+// [hc][ne], QN f32 [hc][ne], GATE f32 [hc]. Push {ne, hc}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer KN { float kn[]; };
+layout(set = 0, binding = 1) readonly buffer QN { float qn[]; };
+layout(set = 0, binding = 2) writeonly buffer GATE { float g[]; };
+
+layout(push_constant) uniform PC { uint ne; uint hc; } pc;
+
+shared float red[256];
+
+void main() {
+    const uint s = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = s * pc.ne;
+    float part = 0.0;
+    for (uint i = tid; i < pc.ne; i += 256u) part += kn[off + i] * qn[off + i];
+    red[tid] = part;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        barrier();
+    }
+    if (tid == 0u) {
+        float sc = red[0] / sqrt(float(pc.ne));
+        float a = max(abs(sc), 1e-6);
+        float sg = (sc > 0.0) ? 1.0 : ((sc < 0.0) ? -1.0 : 0.0);
+        g[s] = 1.0 / (1.0 + exp(-sg * sqrt(a)));
+    }
+}
