@@ -59,6 +59,8 @@ add_executable(q5k_unembed_test tests/q5k_unembed_test.cpp)
 target_link_libraries(q5k_unembed_test PRIVATE vk_rt)
 add_executable(iq3xxs_mv_test tests/iq3xxs_mv_test.cpp)
 target_link_libraries(iq3xxs_mv_test PRIVATE vk_rt)
+add_executable(q4_gguf_test tests/q4_gguf_test.cpp src/q4_gguf.cpp)
+target_include_directories(q4_gguf_test PRIVATE src)
 
 # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
 # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
