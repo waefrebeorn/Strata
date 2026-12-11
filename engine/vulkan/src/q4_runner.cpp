@@ -554,8 +554,8 @@ int Runner::step(int32_t tok) {
         for (auto& kv : prof_seg)
             std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
                          (unsigned long long)kv.second.second);
-        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs wait=%.2fs pool hits=%llu miss=%llu\n",
-                     prof_stage_s, prof_rec_s, prof_wait_s,
+        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs sub=%.2fs wait=%.2fs pool hits=%llu miss=%llu\n",
+                     prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s,
                      (unsigned long long)pool_hits, (unsigned long long)pool_miss);
     }
     if (nlay != 40) return -1;

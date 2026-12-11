@@ -144,6 +144,7 @@ struct Context::Impl {
     size_t dset_pool_at = 0;      // pool the next set comes from
     uint32_t dset_pool_left = 0;  // sets left in dset_pools[dset_pool_at]
     int tapes_in_flight = 0;      // submitted, not yet waited
+    std::vector<VkFence> fence_pool;  // recycled submit fences (create/destroy per submit measured ~450us on NVIDIA)
     uint64_t bind_epoch = 0;      // bumped by every descriptor-cache drop; stales recorded tapes
 };
 
@@ -3262,9 +3263,12 @@ void Context::submit(Recorded& r) {
     if (!r.cb) return;
     if (!fresh(r)) fatal("submit", "tape is stale: a buffer was freed after it was recorded");
     Impl& i = *impl_;
-    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence;
-    vk_check(vkCreateFence(i.dev, &fci, nullptr, &fence), "vkCreateFence");
+    if (!i.fence_pool.empty()) { fence = i.fence_pool.back(); i.fence_pool.pop_back(); }
+    else {
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        vk_check(vkCreateFence(i.dev, &fci, nullptr, &fence), "vkCreateFence");
+    }
     VkCommandBuffer cb = (VkCommandBuffer)r.cb;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -3345,7 +3349,8 @@ double Context::wait(Recorded& r) {    if (!r.cb) return 0;
                 fprintf(stderr, "[slowdbg] k=%zu %s %.1f ms\n", k, r.names[k].c_str(), ns / 1e6);
         }
     }
-    vkDestroyFence(i.dev, fence, nullptr);
+    vkResetFences(i.dev, 1, &fence);
+    i.fence_pool.push_back(fence);
     r.fence = nullptr;
     discard(r);
     return gpu;
@@ -3371,7 +3376,8 @@ double Context::wait_keep(Recorded& r) {
             g_dispatch_n[r.names[k]] += 1;
         }
     }
-    vkDestroyFence(i.dev, fence, nullptr);
+    vkResetFences(i.dev, 1, &fence);
+    i.fence_pool.push_back(fence);
     r.fence = nullptr;
     return gpu;
 }

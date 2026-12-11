@@ -71,9 +71,12 @@ private:
         if (tape.empty()) return;
         auto t0 = std::chrono::steady_clock::now();
         vk::Context::Recorded r = ctx.record_graph(tape);
+        auto t1 = std::chrono::steady_clock::now();
         ctx.submit(r);
-        if (std::getenv("Q4RUN_PROFILE"))
-            prof_rec_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (std::getenv("Q4RUN_PROFILE")) {
+            prof_rec_s += std::chrono::duration<double>(t1 - t0).count();
+            prof_sub_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+        }
         pending.push_back({r, cur_seg.empty() ? "other" : cur_seg, (uint64_t)tape.size()});
         tape.clear();
     }
@@ -95,7 +98,7 @@ private:
     std::string cur_seg;
     std::map<std::string, std::pair<double, uint64_t>> prof_seg;
     double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
-    double prof_rec_s = 0.0, prof_wait_s = 0.0;
+    double prof_rec_s = 0.0, prof_wait_s = 0.0, prof_sub_s = 0.0;
 };
 
 }  // namespace q4run
