@@ -671,7 +671,7 @@ void Context::reserve_vram(uint64_t bytes) {
 // dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
 // Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus
 // our live allocations on that heap, not the raw heap size.
-static uint32_t pick_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need) {
+static uint32_t pick_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need, bool prefer_sysmem = false) {
     auto avail = [&](uint32_t t) -> VkDeviceSize {
         uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
         VkDeviceSize b = (h < i.heap_budget.size() && i.heap_budget[h])
@@ -685,8 +685,12 @@ static uint32_t pick_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need) {
     auto allowed = [&](uint32_t t) {
         return t != UINT32_MAX && ((type_bits >> t) & 1u) && avail(t) >= need;
     };
-    for (uint32_t t : {i.device_local_host_visible_type, i.host_visible_type})
+    const uint32_t pref[2] = {i.device_local_host_visible_type, i.host_visible_type};
+    const int npref = prefer_sysmem ? 2 : 2;
+    for (int pi = 0; pi < npref; ++pi) {
+        uint32_t t = prefer_sysmem ? pref[1 - pi] : pref[pi];
         if (allowed(t)) return t;
+    }
     uint32_t best = UINT32_MAX;
     for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
         VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
@@ -1669,7 +1673,25 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
     // On small-BAR dGPUs the host-import path device-losts ANV (latching the
     // device dead), so prefer the DEVICE_LOCAL staged upload whenever a pure
     // DEVICE_LOCAL heap exists and the wrap is big enough to matter.
-    const bool dl_first = has_pure_device_local(i) && bytes >= (64ull << 20);
+    // Overflow-import probe (wakeup #67): when a wrap physically cannot fit
+    // the pure DEVICE_LOCAL heap anyway, it would land in the host tier
+    // (512MB grid, driver alloc + memcpy per sub-chunk ~98ms each). Zero-copy
+    // host-import of the (already resident) source arena skips both. Wraps
+    // that DO fit still staged-upload device-local (sec1 stays VRAM-resident).
+    // Escape: STRATA_VK_NO_WRAP_IMPORT=1.
+    bool dl_overflow = false;
+    if (!std::getenv("STRATA_VK_NO_WRAP_IMPORT") && has_pure_device_local(i)) {
+        uint64_t phys_free = UINT64_MAX;
+        for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+            const VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+            if (!(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+            const uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+            const uint64_t u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+            phys_free = std::min(phys_free, i.mem_props.memoryHeaps[h].size - std::min(u, i.mem_props.memoryHeaps[h].size));
+        }
+        dl_overflow = phys_free < bytes;
+    }
+    const bool dl_first = has_pure_device_local(i) && bytes >= (64ull << 20) && !dl_overflow;
     if (aligned && i.get_mem_host_ptr_props && !i.host_import_broken && !dl_first) {
         // VK_EXT_external_memory_host zero-copy import.
         const uint64_t span = (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
@@ -1848,7 +1870,12 @@ staged:
                     // stack is impossible (>2 GiB single GTT BO, RADV
                     // GFX1201) and aborted the load 2 runs in 8.
                     if (host_from_off == ~0ull) host_from_off = coff;
-                    t = pick_mem_type(i, req.memoryTypeBits, req.size);
+                    // Sysmem GTT over BAR aperture (wakeup #67): host-visible
+                    // DEVICE_LOCAL is BAR -- host memcpy crawls ~3GB/s and
+                    // GPU reads are MMIO-bound. True sysmem: RAM-speed writes,
+                    // PCIe-DMA reads. Escape: STRATA_VK_WRAP_BAR=1.
+                    t = pick_mem_type(i, req.memoryTypeBits, req.size,
+                                      !std::getenv("STRATA_VK_WRAP_BAR"));
                     if (t == UINT32_MAX) {
                         // GTT full for this piece too: shrink the grid; the
                         // marker keeps the overflow on the host side.
@@ -1932,7 +1959,7 @@ staged:
                     vk_check(vkMapMemory(i.dev, b->mem, 0, clen, 0, &b->mapped),
                              "vkMapMemory");
                     std::memcpy(b->mapped, cp, clen);
-                    top->subs.push_back(b);
+                top->subs.push_back(b);
                     impl_->bufs.push_back(b);
                     r.chunks->push_back(b);
                     continue;
@@ -2030,7 +2057,14 @@ staged:
                     }
                 }
                 if (!staging.handle) {
-                    staging = alloc((size_t)std::min<VkDeviceSize>(stage, clen));
+                    // RAM staging (wakeup #67): alloc() may land the staging
+                    // buffer in BAR-visible device memory, where host memcpy
+                    // crawls at PCIe-write speed (~3GB/s measured on wraps).
+                    // alloc_staging prefers true host RAM. Escape:
+                    // STRATA_VK_NO_WRAP_RAM_STAGE=1.
+                    staging = std::getenv("STRATA_VK_NO_WRAP_RAM_STAGE")
+                                  ? alloc((size_t)std::min<VkDeviceSize>(stage, clen))
+                                  : alloc_staging((size_t)std::min<VkDeviceSize>(stage, clen));
                     VkCommandBufferAllocateInfo cai{
                         VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
                     cai.commandPool = i.pool;

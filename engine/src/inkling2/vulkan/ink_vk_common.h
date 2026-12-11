@@ -600,6 +600,7 @@ struct InkVulkanModel {
             }
 
             }  // end inline sec1 wrap (or early-thread result above)
+            if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: wrap sec1 done %.2fs\n", vk::now_s() - tw0);
 
             // 2. Partition Section 4 into 1..kMaxSec4Chunks page-aligned Vulkan buffers with minimal expert-aligned overlap
             uint64_t max_eb = 0;
@@ -627,6 +628,7 @@ struct InkVulkanModel {
                 chunk_start[n_sec4_chunks] = cur;
                 chunk_end[n_sec4_chunks] = end;
                 sec4_bufs[n_sec4_chunks] = cx.wrap(base + cur, end - cur);
+                if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: wrap sec4 chunk %zu done %.2fs\n", (size_t)n_sec4_chunks, vk::now_s() - tw0);
                 ++n_sec4_chunks;
                 if (end >= s4_end) break;
                 cur = ((end - overlap) / pg) * pg;
