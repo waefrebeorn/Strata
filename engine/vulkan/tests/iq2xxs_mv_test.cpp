@@ -179,7 +179,7 @@ int main() {
         d.args.push_back(vk::Arg::V(r * nb * 66));
         d.args.push_back(vk::Arg::V(0u));
         d.args.push_back(vk::Arg::V(r));
-        d.grid[0] = (r + 7) / 8;
+        d.grid[0] = (r + 15) / 16;
         d.tg[0] = 256;
         return ctx.run({d});
     };

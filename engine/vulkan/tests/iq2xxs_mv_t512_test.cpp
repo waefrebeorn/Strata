@@ -179,7 +179,7 @@ int main() {
         d.args.push_back(vk::Arg::V(r * nb * 66));
         d.args.push_back(vk::Arg::V(0u));
         d.args.push_back(vk::Arg::V(r));
-        d.grid[0] = (r + 7) / 8;
+        d.grid[0] = (r + 15) / 16;
         d.tg[0] = 256;
         return ctx.run({d});
     };
@@ -220,7 +220,7 @@ int main() {
     d.args.push_back(vk::Arg::V(trows * nb * 66));
     d.args.push_back(vk::Arg::V(0u));
     d.args.push_back(vk::Arg::V(trows));
-    d.grid[0] = (ttrows + 7) / 8;
+    d.grid[0] = (ttrows + 15) / 16;
     d.tg[0] = 256;
     double tms = 0.0;
     { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }
