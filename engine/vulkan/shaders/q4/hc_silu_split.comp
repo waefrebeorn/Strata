@@ -1,0 +1,23 @@
+// hc_silu_split.comp - HC step 3+5: lo = silu(lo_inj[0..hc_lr]) in place;
+// inject_out = lo_inj[hc_lr..hc_lr+hc] copied out (unscaled, pre-silu tail).
+// Thread per element of LO_INJ (hc_lr+hc). Buffers: LO_INJ f32 in/out
+// (first hc_lr entries become silu'd lo), INJECT f32 [hc] out.
+// Push {hc_lr, hc}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer LO { float lo[]; };
+layout(set = 0, binding = 1) writeonly buffer INJECT { float inj[]; };
+
+layout(push_constant) uniform PC { uint hc_lr; uint hc; } pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < pc.hc_lr) {
+        float v = lo[i];
+        lo[i] = v / (1.0 + exp(-v));
+    } else if (i < pc.hc_lr + pc.hc) {
+        inj[i - pc.hc_lr] = lo[i];
+    }
+}

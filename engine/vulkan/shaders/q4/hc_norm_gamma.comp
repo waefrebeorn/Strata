@@ -1,0 +1,37 @@
+// hc_norm_gamma.comp - HC pre-mix step 1: per-stream RMSNorm x gamma.
+// One workgroup (256 threads) per stream; stride-256 reduction over D.
+// gamma layout is [s][i] contiguous per stream (GGUF ne0=n_embd), unlike
+// q4_rms_norm's shared w[d]. Buffers: X f32 [hc][D], GAMMA f32 [hc][D],
+// OUT f32 [hc][D]. Push {D, eps}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer GAMMA { float g[]; };
+layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
+
+layout(push_constant) uniform PC { uint D; float eps; } pc;
+
+shared float red[256];
+
+void main() {
+    const uint s = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = s * pc.D;
+    float ss = 0.0;
+    for (uint d = tid; d < pc.D; d += 256u) {
+        float v = x[off + d];
+        ss += v * v;
+    }
+    red[tid] = ss;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        barrier();
+    }
+    const float inv = inversesqrt(red[0] / float(pc.D) + pc.eps);
+    for (uint d = tid; d < pc.D; d += 256u) {
+        o[off + d] = x[off + d] * inv * g[off + d];
+    }
+}
