@@ -173,6 +173,13 @@ uint grid_byte(uint entry, uint j) {
     return (word >> ((j & 3u) * 8u)) & 0xFFu;
 }
 
+uint get32(uint byteoff) {
+    const uint wi = byteoff >> 2u;
+    const uint sh = (byteoff & 3u) * 8u;
+    if (sh == 0u) return w[wi];
+    return (w[wi] >> sh) | (w[wi + 1u] << (32u - sh));
+}
+
 void main() {
     const uint row = gl_GlobalInvocationID.x;
     if (row >= pc.rows) return;
@@ -185,17 +192,16 @@ void main() {
         for (uint ib = 0u; ib < 8u; ++ib) {
             const uint qoff = blk + 2u + ib * 8u;
             // aux0: bytes 0..3 = grid indices aux8[0..3]; aux1: bytes 4..7
-            uint aux8v[4];
-            for (uint l = 0u; l < 4u; ++l) aux8v[l] = byte_at(qoff + l);
-            uint aux1 = byte_at(qoff + 4u) | (byte_at(qoff + 5u) << 8u) |
-                        (byte_at(qoff + 6u) << 16u) | (byte_at(qoff + 7u) << 24u);
+            // (packed funnel reads: 2 word loads per group, not 8 byte loads)
+            const uint aux0 = get32(qoff);
+            const uint aux1 = get32(qoff + 4u);
             const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
             for (uint l = 0u; l < 4u; ++l) {
                 const uint spk = (aux1 >> (7u * l)) & 0x7Fu;
                 const uint signs = (KSIGNS[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
                 const uint xbase = b * 256u + ib * 32u + l * 8u;
                 for (uint j = 0u; j < 8u; ++j) {
-                    float v = db * float(grid_byte(aux8v[l], j));
+                    float v = db * float(grid_byte((aux0 >> (l * 8u)) & 0xFFu, j));
                     if ((signs & (1u << j)) != 0u) v = -v;
                     acc += v * x[xbase + j];
                 }
