@@ -9,8 +9,8 @@ layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
 layout(set=0, binding=10) readonly buffer ActB { uint act[]; };
 // Cooperative act staging (slice3m): chunk acts in shared -> dots read
 // low-latency shared instead of global (probe: act loads were 74% of time).
-shared uint sh_act[8 * 576];
-shared float sh_ad[8 * 72];
+shared uint sh_act[4 * 576];
+shared float sh_ad[4 * 72];
 layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
 layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
 layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
@@ -56,11 +56,11 @@ void main() {
     const uint sub = lane >> 2u;    // 32-elem sub-block within 256-block
     const uint l4 = lane & 3u;      // 8-elem chunk
 
-    for (int t0 = 0; t0 < n; t0 += 8) {
-        const int mm = min(8, n - t0);
-        uint pid[8], tk[8];
-        float ag[8], au[8];
-        for (int i = 0; i < 8; ++i) {
+    for (int t0 = 0; t0 < n; t0 += 4) {
+        const int mm = min(4, n - t0);
+        uint pid[4], tk[4];
+        float ag[4], au[4];
+        for (int i = 0; i < 4; ++i) {
             const uint p = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
             pid[i] = p; tk[i] = p >> 3;
             ag[i] = 0.0; au[i] = 0.0;
@@ -70,7 +70,7 @@ void main() {
         if (gu_code == 20u || gu_code == 21u || gu_code == 22u || gu_code == 23u) {
             barrier();
             const uint tid256 = gl_LocalInvocationIndex;
-            for (uint idx = tid256; idx < 4608u; idx += 256u) {
+            for (uint idx = tid256; idx < 2304u; idx += 256u) {
                 const uint ti = idx / 576u;
                 const uint rem = idx % 576u;
                 const uint bb = rem >> 6;          // block group 0..8
@@ -79,7 +79,7 @@ void main() {
                 const uint cw = subw & 7u;
                 sh_act[idx] = (int(ti) < mm) ? act[(tk[ti] * 72u + blk) * 9u + 1u + cw] : 0u;
             }
-            for (uint sidx = tid256; sidx < 576u; sidx += 256u) {
+            for (uint sidx = tid256; sidx < 288u; sidx += 256u) {
                 const uint ti = sidx / 72u;
                 const uint blk = sidx % 72u;
                 sh_ad[sidx] = (int(ti) < mm) ? uintBitsToFloat(act[(tk[ti] * 72u + blk) * 9u]) : 0.0;
