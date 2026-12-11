@@ -22,6 +22,15 @@ shared int32_t tmps[2048];
 uint rdbyte(uint byteidx) {
     return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
 }
+
+uint ld32(uint a) {  // unaligned word load via w4 lanes (leg98)
+    uvec4 v = w4[a >> 4u]; uvec4 v2 = w4[(a >> 4u) + 1u];
+    uint ln = (a >> 2u) & 3u;
+    uint lo = ln == 0u ? v.x : ln == 1u ? v.y : ln == 2u ? v.z : v.w;
+    uint hi = ln == 0u ? v.y : ln == 1u ? v.z : ln == 2u ? v.w : v2.x;
+    uint s = (a & 3u) * 8u;
+    return s == 0u ? lo : (lo >> s) | (hi << (32u - s));
+}
 int32_t s8of(uint b) {
     int32_t v = int32_t(b);
     return v - ((v & 128) << 1);
@@ -60,24 +69,32 @@ void main() {
             } else { dg[(k0 >> 5u) & 1u][0][t] = 0.0; dg[(k0 >> 5u) & 1u][1][t] = 0.0; }
         }
         // dequant full 32x32 tile into two half-tiles (zero-padded opposite halves)
-        for (uint e = 0u; e < 4u; ++e) {
-            const uint idx = t * 4u + e;
-            const uint j = idx >> 5u, n = idx & 31u;   // j = k-local 0..31
+        // leg98: thread owns row n=t>>3, 4 consecutive k (e0%32==0 -> quad/ch128 uniform, l=kk+e)
+        {
+            const uint n = t >> 3u;
+            const uint kk = (t & 7u) * 4u;
             const uint gn = n0 + n;
-            int32_t sv = -32;
+            const uint ee0 = e0 + kk;
+            const uint ch128 = ee0 >> 7u;
+            const uint quad = (ee0 >> 5u) & 3u;
+            uint qw = 0u, hw2 = 0u;
             if (gn < pc.N) {
-                const uint ee = e0 + j;
-                const uint ch128 = ee >> 7u;
-                const uint quad = (ee >> 5u) & 3u;
-                const uint l = ee & 31u;
                 const uint bb = gn * nb * 210u + blk * 210u;
-                const uint qlb = rdbyte(bb + ch128 * 64u + (quad & 1u) * 32u + l);
-                const uint nib = (quad < 2u) ? (qlb & 0xFu) : (qlb >> 4u);
-                const uint hb = (rdbyte(bb + 128u + ch128 * 32u + l) >> (quad * 2u)) & 3u;
-                sv = int32_t(nib | (hb << 4u)) - 32;
+                qw = ld32(bb + ch128 * 64u + (quad & 1u) * 32u + kk);
+                hw2 = ld32(bb + 128u + ch128 * 32u + kk);
             }
-            bscr[j * 36u + n] = int8_t(j < 16u ? sv : 0);
-            bscr[1152u + j * 36u + n] = int8_t(j >= 16u ? sv : 0);
+            for (uint e = 0u; e < 4u; ++e) {
+                const uint j = kk + e;
+                int32_t sv = -32;
+                if (gn < pc.N) {
+                    const uint qlb = (qw >> (e * 8u)) & 0xFFu;
+                    const uint nib = (quad < 2u) ? (qlb & 0xFu) : (qlb >> 4u);
+                    const uint hb = ((hw2 >> (e * 8u)) >> (quad * 2u)) & 3u;
+                    sv = int32_t(nib | (hb << 4u)) - 32;
+                }
+                bscr[j * 36u + n] = int8_t(j < 16u ? sv : 0);
+                bscr[1152u + j * 36u + n] = int8_t(j >= 16u ? sv : 0);
+            }
         }
         barrier();
         coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;

@@ -24,6 +24,15 @@ uint rdbyte(uint byteidx) {
     return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
 }
 
+uint ld32(uint a) {  // unaligned word load via w4 lanes (leg98)
+    uvec4 v = w4[a >> 4u]; uvec4 v2 = w4[(a >> 4u) + 1u];
+    uint ln = (a >> 2u) & 3u;
+    uint lo = ln == 0u ? v.x : ln == 1u ? v.y : ln == 2u ? v.z : v.w;
+    uint hi = ln == 0u ? v.y : ln == 1u ? v.z : ln == 2u ? v.w : v2.x;
+    uint s = (a & 3u) * 8u;
+    return s == 0u ? lo : (lo >> s) | (hi << (32u - s));
+}
+
 void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint sg = t >> 5u;
@@ -44,21 +53,20 @@ void main() {
             const uint gn = n0 + t;
             if (gn < pc.N) {
                 const uint bb = gn * nb * 34u + blk * 34u;
-                const uint hw = rdbyte(bb) | (rdbyte(bb + 1u) << 8u);
+                const uint hw = ld32(bb) & 0xFFFFu;  // leg98
                 dg[(k0 >> 5u) & 1u][t] = unpackHalf2x16(hw).x;
             } else dg[(k0 >> 5u) & 1u][t] = 0.0;
         }
-        for (uint e = 0u; e < 4u; ++e) {
-            const uint idx = t * 4u + e;
-            const uint j = idx >> 5u, n = idx & 31u;
+        {  // leg98: thread owns row n=t>>3, 4 consecutive k, one word load
+            const uint n = t >> 3u;
+            const uint kk = (t & 7u) * 4u;
             const uint gn = n0 + n;
-            int32_t sv = 0;
-            if (gn < pc.N) {
-                const uint bb = gn * nb * 34u + blk * 34u;
-                const int32_t bv = int32_t(rdbyte(bb + 2u + j));
-                sv = bv - ((bv & 128) << 1);
+            uint qw = 0u;
+            if (gn < pc.N) qw = ld32(gn * nb * 34u + blk * 34u + 2u + kk);
+            for (uint e = 0u; e < 4u; ++e) {
+                const int32_t bv = int32_t((qw >> (e * 8u)) & 0xFFu);
+                bscr[(kk + e) * 36u + n] = int8_t(bv - ((bv & 128) << 1));
             }
-            bscr[j * 36u + n] = int8_t(sv);
         }
         barrier();
         coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;

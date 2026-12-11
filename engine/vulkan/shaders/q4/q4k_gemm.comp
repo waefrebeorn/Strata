@@ -88,19 +88,29 @@ void main() {
                 dm[(k0 >> 5u) & 1u][t] = 0.0;
             }
         }
-        // 2) dequant B tile: 1024 elems, 4 per thread. idx -> j=idx>>5 (k), n=idx&31
-        for (uint e = 0u; e < 4u; ++e) {
-            const uint idx = t * 4u + e;
-            const uint j = idx >> 5u, n = idx & 31u;
+        // 2) dequant B tile: thread owns row n=t>>3, 4 consecutive k (leg98: word load, was rdbyte/elem)
+        {
+            const uint n = t >> 3u;
+            const uint kk = (t & 7u) * 4u;
             const uint gn = n0 + n;
-            int8_t v = int8_t(0);
+            uint qw = 0u;
             if (gn < pc.N) {
                 const uint bb = gn * nb * 144u + blk * 144u;
-                const uint qbyte = rdbyte(bb + 16u + pr * 32u + j);
-                const uint qv = (hf == 1u) ? ((qbyte >> 4u) & 0xFu) : (qbyte & 0xFu);
-                v = int8_t(qv);
+                const uint qa_ = bb + 16u + pr * 32u + kk;
+                const uvec4 q4v = w4[qa_ >> 4u];
+                const uint qc = (qa_ >> 2u) & 3u;
+                qw = qc == 0u ? q4v.x : qc == 1u ? q4v.y : qc == 2u ? q4v.z : q4v.w;
             }
-            bscr[j * 36u + n] = v;
+            for (uint e = 0u; e < 4u; ++e) {
+                const uint j = kk + e;
+                int8_t v = int8_t(0);
+                if (gn < pc.N) {
+                    const uint qbyte = (qw >> (e * 8u)) & 0xFFu;
+                    const uint qv = (hf == 1u) ? (qbyte >> 4u) : (qbyte & 0xFu);
+                    v = int8_t(qv);
+                }
+                bscr[j * 36u + n] = v;
+            }
         }
         barrier();
         // 3) MMA

@@ -25,6 +25,15 @@ uint rdbyte(uint byteidx) {
     return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
 }
 
+uint ld32(uint a) {  // unaligned word load via w4 lanes (leg98)
+    uvec4 v = w4[a >> 4u]; uvec4 v2 = w4[(a >> 4u) + 1u];
+    uint ln = (a >> 2u) & 3u;
+    uint lo = ln == 0u ? v.x : ln == 1u ? v.y : ln == 2u ? v.z : v.w;
+    uint hi = ln == 0u ? v.y : ln == 1u ? v.z : ln == 2u ? v.w : v2.x;
+    uint s = (a & 3u) * 8u;
+    return s == 0u ? lo : (lo >> s) | (hi << (32u - s));
+}
+
 void main() {
     const uint t = gl_LocalInvocationID.x;
     const uint sg = t >> 5u;
@@ -46,27 +55,31 @@ void main() {
             if (gn < pc.N) {
                 const uint bb = gn * pc.K * 2u + blk * 64u;
                 float mx = 0.0;
-                for (uint j = 0u; j < 32u; ++j) {
-                    const uint hw = rdbyte(bb + j * 2u) | (rdbyte(bb + j * 2u + 1u) << 8u);
-                    mx = max(mx, abs(uintBitsToFloat(hw << 16u)));
+                for (uint j = 0u; j < 32u; j += 2u) {
+                    const uint w = ld32(bb + j * 2u);
+                    mx = max(mx, abs(uintBitsToFloat((w & 0xFFFFu) << 16u)));
+                    mx = max(mx, abs(uintBitsToFloat(w & 0xFFFF0000u)));
                 }
                 dg[t] = mx * (1.0 / 127.0);
                 sgi[t] = mx > 0.0 ? 127.0 / mx : 0.0;
             } else { dg[t] = 0.0; sgi[t] = 0.0; }
         }
         barrier();
-        for (uint e = 0u; e < 4u; ++e) {
-            const uint idx = t * 4u + e;
-            const uint j = idx >> 5u, n = idx & 31u;
+        {  // leg98: thread owns row n=t>>3, 4 consecutive k = 2 word loads
+            const uint n = t >> 3u;
+            const uint kk = (t & 7u) * 4u;
             const uint gn = n0 + n;
-            int32_t sv = 0;
+            uint w0 = 0u, w1 = 0u;
             if (gn < pc.N) {
-                const uint bb = gn * pc.K * 2u + blk * 64u;
-                const uint hw = rdbyte(bb + j * 2u) | (rdbyte(bb + j * 2u + 1u) << 8u);
-                const float f = uintBitsToFloat(hw << 16u) * sgi[n];
-                sv = int32_t(f + (f >= 0.0 ? 0.5 : -0.5));
+                const uint bb = gn * pc.K * 2u + blk * 64u + kk * 2u;
+                w0 = ld32(bb); w1 = ld32(bb + 4u);
             }
-            bscr[j * 36u + n] = int8_t(sv);
+            for (uint e = 0u; e < 4u; ++e) {
+                const uint hw = (e & 1u) == 0u ? ((e == 0u ? w0 : w1) & 0xFFFFu) : ((e == 1u ? w0 : w1) >> 16u);
+                const float f = uintBitsToFloat(hw << 16u) * sgi[n];
+                const int32_t sv = (gn < pc.N) ? int32_t(f + (f >= 0.0 ? 0.5 : -0.5)) : 0;
+                bscr[(kk + e) * 36u + n] = int8_t(sv);
+            }
         }
         barrier();
         coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
