@@ -1,0 +1,39 @@
+#version 450
+// q8_act.comp - activation int8 quantizer for prefill GEMM.
+// Input f32 X[M][K] (K multiple of 32). Output int8 A[M][K] packed 4/uint
+// + f32 scales S[M][K/32]: per (row, 32-group) scale = max|x|/127.
+// One workgroup (64 threads) per row: thread g owns group g (32 elems as
+// 8x vec4 loads), grid (M,1,1), local 64. Push {K}.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) writeonly buffer A { uint a[]; };
+layout(set = 0, binding = 2) writeonly buffer S { float s[]; };
+layout(set = 0, binding = 3) writeonly buffer SUM { int sum[]; };  // per (row,group) sum of int8 values
+layout(push_constant) uniform PC { uint K; } pc;
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint g = gl_LocalInvocationID.x;      // group in [0,64)
+    const uint ng = pc.K >> 5u;                  // groups per row (<=64)
+    const uint base = (row * pc.K) >> 2u;        // vec4 index of row start
+    vec4 v[8];
+    float mx = 0.0;
+    if (g < ng) {
+        for (uint i = 0u; i < 8u; ++i) {
+            v[i] = x4[base + g * 8u + i];
+            mx = max(mx, max(max(abs(v[i].x), abs(v[i].y)), max(abs(v[i].z), abs(v[i].w))));
+        }
+    }
+    const float inv = (mx > 0.0) ? (127.0 / mx) : 0.0;
+    if (g < ng) {
+        int tot = 0;
+        for (uint i = 0u; i < 8u; ++i) {
+            vec4 q = clamp(round(v[i] * inv), -127.0, 127.0);
+            tot += int(q.x) + int(q.y) + int(q.z) + int(q.w);
+            uint pk = uint(int(q.x) & 0xFF) | (uint(int(q.y) & 0xFF) << 8u) |
+                      (uint(int(q.z) & 0xFF) << 16u) | (uint(int(q.w) & 0xFF) << 24u);
+            a[(row * pc.K >> 2u) + g * 8u + i] = pk;
+        }
+        sum[row * ng + g] = tot;
+        s[row * ng + g] = mx * (1.0 / 127.0);
+    }
+}
