@@ -478,8 +478,12 @@ int Runner::step(int32_t tok) {
         flushsync();  // host reads idx/wsel below; experts staged before more tape
         const auto route_t0 = std::chrono::steady_clock::now();  // GPU queue drained here: host window below is pure bubble
         cur_seg = "expert";
-        std::memset(block.ptr, 0, NE * 4);
-        const uint32_t* eidx = idxbuf.as<uint32_t>();
+        {   vk::Dispatch d; d.p = &pipe["fill_zero"];  // leg84: GPU zero (host BAR memset was 33us/layer)
+            d.args = {vk::Arg::B(block), vk::Arg::V(NE / 4)};
+            d.grid[0] = (NE / 4 + 255) / 256; d.tg[0] = 256; run1(d); }
+        uint32_t eidx_buf[KUSE];
+        std::memcpy(eidx_buf, idxbuf.ptr, KUSE * 4);  // leg84: one wide BAR read vs 8 scalar loads
+        const uint32_t* eidx = eidx_buf;
         {
             const bool prof = std::getenv("Q4RUN_PROFILE") != nullptr;
             const q4gguf::Tensor* tg_all = T(blk(il, "ffn_gate_exps.weight"));
