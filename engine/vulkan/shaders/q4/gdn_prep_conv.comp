@@ -1,0 +1,37 @@
+// gdn_prep_conv.comp - GatedDeltaNet depthwise conv + silu (one token).
+// Thread per channel c in [0, conv_dim). Conv weight layout is the GGUF flat
+// order for dims (d_conv, conv_dim): weight[c*d_conv + t]. Conv state is
+// time-major [ns][conv_dim] (ns = d_conv-1), matching wubu_gdn_prep.c after
+// the 2026-12-11 indexing fix. Output: silu'd qkv slice -> QKV[c]; z slice
+// copied from QKVZ[conv_dim..] -> Z[0..value_dim). State shift is a separate
+// dispatch (gdn_prep_shift.comp) so reads/writes never race.
+// Buffers: QKVZ f32, CONVW f32, STATE f32, QKV f32, Z f32.
+// Push {conv_dim, value_dim, d_conv}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer QKVZ { float qkvz[]; };
+layout(set = 0, binding = 1) readonly buffer CONVW { float convw[]; };
+layout(set = 0, binding = 2) readonly buffer STATE { float state[]; };
+layout(set = 0, binding = 3) writeonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 4) writeonly buffer Z { float z[]; };
+
+layout(push_constant) uniform PC { uint conv_dim; uint value_dim; uint d_conv; } pc;
+
+float silu(float v) { return v / (1.0 + exp(-v)); }
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c < pc.conv_dim) {
+        const uint ns = pc.d_conv - 1u;
+        float acc = 0.0;
+        for (uint t = 0u; t < ns; ++t)
+            acc += convw[c * pc.d_conv + t] * state[t * pc.conv_dim + c];
+        acc += convw[c * pc.d_conv + ns] * qkvz[c];
+        qkv[c] = silu(acc);
+    } else {
+        const uint j = c - pc.conv_dim;
+        if (j < pc.value_dim) z[j] = qkvz[pc.conv_dim + j];
+    }
+}

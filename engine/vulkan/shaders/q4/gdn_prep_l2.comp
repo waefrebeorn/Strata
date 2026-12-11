@@ -1,0 +1,30 @@
+// gdn_prep_l2.comp - per-k-head L2 normalisation of q and k in place.
+// One workgroup (128 threads = d_k) per k-head; grid.x = n_k_head covers q
+// heads, grid.y = 2 covers q (0) then k (1) at offset key_dim. EPS is the
+// model's rms/L2 epsilon (push float; C side uses 1e-6).
+// Buffers: QKV f32 (in-place q|k|v). Push {key_dim, d_k, eps}.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) buffer QKV { float qkv[]; };
+
+layout(push_constant) uniform PC { uint key_dim; uint d_k; float eps; } pc;
+
+shared float red[128];
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint which = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = which * pc.key_dim + head * pc.d_k;
+    float v = qkv[off + tid];
+    red[tid] = v * v;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        barrier();
+    }
+    const float inv = inversesqrt(red[0] + pc.eps);
+    qkv[off + tid] = v * inv;
+}

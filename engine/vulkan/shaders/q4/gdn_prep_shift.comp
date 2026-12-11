@@ -1,0 +1,21 @@
+// gdn_prep_shift.comp - conv state shift for GDN prep (one token).
+// state[t] <- state[t+1] for t < ns-1; state[ns-1] <- QKVZ[0..conv_dim).
+// Must run AFTER gdn_prep_conv (which reads the old state). Buffers:
+// QKVZ f32 (read), STATE f32 (read-write). Push {conv_dim, d_conv}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer QKVZ { float qkvz[]; };
+layout(set = 0, binding = 1) buffer STATE { float state[]; };
+
+layout(push_constant) uniform PC { uint conv_dim; uint d_conv; } pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.conv_dim) return;
+    const uint ns = pc.d_conv - 1u;
+    for (uint t = 0u; t + 1u < ns; ++t)
+        state[t * pc.conv_dim + idx] = state[(t + 1u) * pc.conv_dim + idx];
+    if (ns > 0u) state[(ns - 1u) * pc.conv_dim + idx] = qkvz[idx];
+}
