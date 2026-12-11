@@ -1,0 +1,34 @@
+// gdn_norm_gate.comp - grouped RMSNorm + sigmoid gate for GDN output.
+// One workgroup (128 threads = d_v) per v-head. y is normalised per head
+// (shared gamma ssm_norm[i], i = position within head), THEN multiplied by
+// sigmoid(z) - order matters (rms(y*s) != rms(y)); see wubu_qwen4_layer.c.
+// In-place on Y. Buffers: Y f32 (4096), Z f32 (4096), NORM f32 (128).
+// Push {n_v_head, d_v, eps}.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) buffer Y { float y[]; };
+layout(set = 0, binding = 1) readonly buffer Z { float z[]; };
+layout(set = 0, binding = 2) readonly buffer NORM { float n[]; };
+
+layout(push_constant) uniform PC { uint nvh; uint dv; float eps; } pc;
+
+shared float red[128];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = h * pc.dv;
+    float v = y[off + tid];
+    red[tid] = v * v;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        barrier();
+    }
+    const float inv = inversesqrt(red[0] / float(pc.dv) + pc.eps);
+    float outv = v * inv * n[tid];
+    outv *= 1.0 / (1.0 + exp(-z[off + tid]));
+    y[off + tid] = outv;
+}

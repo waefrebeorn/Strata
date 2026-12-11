@@ -65,6 +65,8 @@ add_executable(gdn_prep_test tests/gdn_prep_test.cpp)
 target_link_libraries(gdn_prep_test PRIVATE vk_rt)
 add_executable(gdn_step_test tests/gdn_step_test.cpp)
 target_link_libraries(gdn_step_test PRIVATE vk_rt)
+add_executable(gdn_norm_gate_test tests/gdn_norm_gate_test.cpp)
+target_link_libraries(gdn_norm_gate_test PRIVATE vk_rt)
 
 # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
 # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
