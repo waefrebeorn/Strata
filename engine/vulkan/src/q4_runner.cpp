@@ -930,7 +930,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                       vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
             d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         flush();
-        if (il + 1 < nlay) { drain_except_last(); stage_layer(il + 1, (il + 1) % 2); }  // overlap staging w/ GPU (leg51)
+        if (il + 1 < nlay) { drain_except_last(); }  // staging moved to layer start (leg77)
 
         if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_attn_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
         // ---- ffn half ----
@@ -1051,6 +1051,11 @@ int Runner::prefill(const int32_t* toks, int M_) {
             d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_exp_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
         flush();
+        // Leg77c: stage next layer NOW. ffn(il) tape is newest pending and
+        // keeps running (~19ms) during the 21ms memcpy; drain_except_last
+        // waits attn(il) (set[(il+1)%2] last read by ffn(il-1), drained at
+        // the mid-layer drain). Safe: ffn(il) reads set[il%2], not the target.
+        if (il + 1 < nlay) { drain_except_last(); stage_layer(il + 1, (il + 1) % 2); }
     }
 
     pos += M;
