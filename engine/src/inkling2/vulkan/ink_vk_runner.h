@@ -44,6 +44,14 @@ inline constexpr int kVulkanDflash2CtxCut = 3072;
 
 namespace ink_vk {
 
+inline bool env_is(const char* n, char c) { const char* v = std::getenv(n); return v && v[0] == c; }
+// slice3m exact-class MoE kernels are DEFAULT-ON (wakeup #39): gu_reg verified
+// fp-exact on bench512 + dump147-clean (146/147 argmax, rest = Q8 rounding
+// vs situ), dn_sh dump147 byte-identical. Escape: INK_VK_NO_MOE_REG=1 /
+// INK_VK_MOE_REG=0 (resp. DNSH). DNREG stays opt-in (lossy Q8 h class).
+inline bool moe_reg_default_on() { return !env_is("INK_VK_NO_MOE_REG", '1') && !env_is("INK_VK_MOE_REG", '0'); }
+inline bool moe_dnsh_default_on() { return !env_is("INK_VK_NO_MOE_DNSH", '1') && !env_is("INK_VK_MOE_DNSH", '0'); }
+
 inline bool InkVulkanModel::read_section0_json(int fd, uint64_t off, uint64_t len, std::string& out, std::string& err) {
     if (len == 0) { out.clear(); return true; }
     std::vector<uint8_t> raw(len);
@@ -3011,7 +3019,7 @@ struct InkVulkanRunner {
                             d.grid[0] = 9; d.grid[1] = (uint32_t)(c.n_experts * 32); d.grid[2] = 1;
                         }
                         if (M >= kMoePfMinM && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21 || layer_homog_gu[ip] == 22 || layer_homog_gu[ip] == 23) && M <= 2048 &&
-                            std::getenv("INK_VK_MOE_REG") && std::getenv("INK_VK_MOE_REG")[0] == '1') {
+                            moe_reg_default_on()) {
                             // slice3m: Q8-stage activations, then register-reuse gu (IQ1_S layers)
                             vk::Dispatch qa;
                             qa.barrier = true;
@@ -3075,7 +3083,7 @@ struct InkVulkanRunner {
                             d.grid[0] = 18; d.grid[1] = (uint32_t)c.n_experts; d.grid[2] = 1;
                         }
                         if (M >= kMoePfMinM && layer_homog_dn[ip] == 20 && M <= 512 &&
-                            std::getenv("INK_VK_MOE_REG") && std::getenv("INK_VK_MOE_REG")[0] == '1' &&
+                            moe_reg_default_on() &&
                             std::getenv("INK_VK_MOE_DNREG") && std::getenv("INK_VK_MOE_DNREG")[0] == '1') {
                             // slice3m: Q8-stage h activations, then register-reuse dn (Q2_0 layers)
                             vk::Dispatch qa;
@@ -3088,7 +3096,7 @@ struct InkVulkanRunner {
                             d.p = &p_moe_dn_reg;  // indirect via b_moe_meta, same as situ dn
                         }
                         if (M >= kMoePfMinM && layer_homog_dn[ip] == 20 &&
-                            std::getenv("INK_VK_MOE_DNSH") && std::getenv("INK_VK_MOE_DNSH")[0] == '1') {
+                            moe_dnsh_default_on()) {
                             // slice3m: exact situ dn math, h staged in shared (Q2_0 layers)
                             d.p = &p_moe_dn_sh;  // indirect via b_moe_meta, same as situ dn
                         }
