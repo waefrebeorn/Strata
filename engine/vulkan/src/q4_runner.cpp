@@ -86,6 +86,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     vk::Dispatch d; d.p = &pipe[nm];
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
     if (type == 8) d.args.push_back(vk::Arg::V(scale));
+    if (type == 0) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // f32 xstride/ystride (decode M=1)
     if (type == 16 || type == 17 || type == 22 || type == 18) {
         const uint32_t iqbs = type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : 98;
         d.args.push_back(vk::Arg::V(rows * (n_in / 256) * iqbs));  // estr (single expert)
@@ -522,7 +523,7 @@ int Runner::step(int32_t tok) {
         {   // shared expert
             vk::Dispatch d; d.p = &pipe["dot1_sig"];
             d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(mixed), vk::Arg::B(sgbuf),
-                      vk::Arg::V(NE)};
+                      vk::Arg::V(NE), vk::Arg::V(0u)};
             d.grid[0] = 1; d.tg[0] = 256; run1(d);
             const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_shexp.weight"));
             gemv(DW(blk(il, "ffn_gate_shexp.weight")), mixed, eg, tg->type, NE, FF);
@@ -580,6 +581,13 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
     const bool use_gemm = !std::getenv("PF_GEMV") &&
                           (type == 12 || type == 8 || type == 14) && (scale == 1.0f || type == 8);
     if (!use_gemm) {
+        if (type == 0) {  // batched F32 matvec over tokens (leg49): one dispatch
+            vk::Dispatch d; d.p = &pipe["f32_mv"];
+            d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
+                      vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride)};
+            d.grid[0] = (N + 7) / 8; d.grid[2] = M; d.tg[0] = 256; run1(d);
+            return;
+        }
         for (uint32_t t = 0; t < M; ++t)
             gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
         return;
@@ -913,12 +921,10 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         }
         {   // shared expert
-            for (uint32_t t = 0; t < M; ++t) {
-                vk::Dispatch d; d.p = &pipe["dot1_sig"];
-                d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
-                          vk::Arg::B(pf_sg, t * 4), vk::Arg::V(NE)};
-                d.grid[0] = 1; d.tg[0] = 256; run1(d);
-            }
+            {   vk::Dispatch d; d.p = &pipe["dot1_sig"];
+                d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(pf_mixed),
+                          vk::Arg::B(pf_sg), vk::Arg::V(NE), vk::Arg::V(NE)};
+                d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256; run1(d); }
             const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_shexp.weight"));
             gemm_b(DW(blk(il, "ffn_gate_shexp.weight")), tg->type, pf_mixed, pf_egs, NE, FF, 1.0f, 0, 0, 0, M);
             const q4gguf::Tensor* tu = T(blk(il, "ffn_up_shexp.weight"));

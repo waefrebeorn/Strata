@@ -10,7 +10,7 @@ layout(set = 0, binding = 0) readonly buffer W { float w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 
-layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+layout(push_constant) uniform PC { uint n_in; uint rows; uint xstride; uint ystride; } pc;  // token=WG.z (decode: grid.z=1)
 
 shared float red[256];
 
@@ -23,7 +23,8 @@ void main() {
     float acc = 0.0;
     if (live) {
         const uint base = row * pc.n_in;
-        for (uint j = lane; j < pc.n_in; j += 32u) acc += w[base + j] * x[j];
+        const uint xoff = gl_WorkGroupID.z * pc.xstride;
+        for (uint j = lane; j < pc.n_in; j += 32u) acc += w[base + j] * x[xoff + j];
     }
     red[t] = acc;
     barrier();
@@ -35,5 +36,5 @@ void main() {
     barrier();
     if (lane < 2u) red[t] += red[t + 2u];
     barrier();
-    if (lane == 0u && live) o[row] = red[t] + red[t + 1u];
+    if (lane == 0u && live) o[gl_WorkGroupID.z * pc.ystride + row] = red[t] + red[t + 1u];
 }

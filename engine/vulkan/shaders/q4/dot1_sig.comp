@@ -9,19 +9,20 @@ layout(set = 0, binding = 0) readonly buffer W { float w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 
-layout(push_constant) uniform PC { uint D; } pc;
+layout(push_constant) uniform PC { uint D; uint xstride; } pc;  // token=WG.z (decode: grid.z=1)
 
 shared float red[256];
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
+    const uint xoff = gl_WorkGroupID.z * pc.xstride;
     float part = 0.0;
-    for (uint i = tid; i < pc.D; i += 256u) part += w[i] * x[i];
+    for (uint i = tid; i < pc.D; i += 256u) part += w[i] * x[xoff + i];
     red[tid] = part;
     barrier();
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (tid < stride) red[tid] += red[tid + stride];
         barrier();
     }
-    if (tid == 0u) o[0] = 1.0 / (1.0 + exp(-red[0]));
+    if (tid == 0u) o[gl_WorkGroupID.z] = 1.0 / (1.0 + exp(-red[0]));
 }

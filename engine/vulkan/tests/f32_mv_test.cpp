@@ -26,7 +26,7 @@ static int run_case(vk::Context& pipe_ctx, vk::Pipeline& p, uint32_t rows, uint3
     std::memcpy(bW.ptr, W.data(), W.size() * 4);
     std::memcpy(bX.ptr, X.data(), nin * 4);
     vk::Dispatch d; d.p = &p;
-    d.args = {vk::Arg::B(bW), vk::Arg::B(bX), vk::Arg::B(bY), vk::Arg::V(nin), vk::Arg::V(rows)};
+    d.args = {vk::Arg::B(bW), vk::Arg::B(bX), vk::Arg::B(bY), vk::Arg::V(nin), vk::Arg::V(rows), vk::Arg::V(0u), vk::Arg::V(rows)};
     d.grid[0] = (rows + 7) / 8; d.tg[0] = 256;
     if (timing) {
         std::vector<vk::Dispatch> tape(100, d);
