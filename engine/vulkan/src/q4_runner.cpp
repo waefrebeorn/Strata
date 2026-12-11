@@ -85,8 +85,32 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     vk::Dispatch d; d.p = &pipe[nm];
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows)};
     if (type == 8) d.args.push_back(vk::Arg::V(scale));
+    if (type == 16 || type == 17 || type == 22 || type == 18) {
+        const uint32_t iqbs = type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : 98;
+        d.args.push_back(vk::Arg::V(rows * (n_in / 256) * iqbs));  // estr (single expert)
+        d.args.push_back(vk::Arg::V(0u));                                // xstride
+        d.args.push_back(vk::Arg::V(rows));                              // rows_per
+    }
     d.grid[0] = (type == 12 || type == 16 || type == 17 || type == 22 || type == 18 || type == 14 || type == 8 || type == 0)
                     ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
+    run1(d);
+}
+
+void Runner::gemv_b(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
+                    uint32_t n_in, uint32_t rows_per, uint32_t estr, uint32_t xstride) {
+    const char* nm = nullptr;
+    switch (type) {
+        case 16: nm = "iq2xxs_mv"; break;
+        case 17: nm = "iq2xs_mv"; break;
+        case 22: nm = "iq2s_mv"; break;
+        case 18: nm = "iq3xxs_mv"; break;
+        default: std::fprintf(stderr, "runner: no batched GEMV for type %u\n", type); return;
+    }
+    vk::Dispatch d; d.p = &pipe[nm];
+    const uint32_t rows = rows_per * KUSE;
+    d.args = {vk::Arg::B(W), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows),
+              vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per)};
+    d.grid[0] = (rows + 7) / 8; d.tg[0] = 256;
     run1(d);
 }
 
@@ -158,7 +182,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     qg = A(NH * 2 * HD); qq = A(NH * HD); gtbuf = A(NH * HD);
     kbuf = A(NKV * HD); vbuf = A(NKV * HD); attnout = A(NH * HD);
     logits = A(NEXP); idxbuf = A(KUSE); wselbuf = A(KUSE);
-    eg = A(FF); eu = A(FF); edn = A(NE); sgbuf = A(1); idbuf = A(1); emb1 = A(NE);
+    eg = A(FF * KUSE); eu = A(FF * KUSE); edn = A(NE * KUSE); sgbuf = A(1); idbuf = A(1); emb1 = A(NE);
     ple_emb = A(NE); ple_key = A(HID); ple_val = A(NE); ple_kn = A(HID); ple_qn = A(HID);
     ple_gated = A(HID); ple_nrm = A(HID); ple_gate4 = A(HC); ple_hist = A(9 * HID);
     pval = A(1024); pidx = A(1024); outidx = A(1); outval = A(1);
@@ -176,18 +200,17 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     }
     std::memset(ple_hist.ptr, 0, 9 * HID * 4);
     for (auto& t : model.tensors) if (is_expert3d(t.name)) maxexp = std::max(maxexp, (size_t)t.nbytes);
-    exp_gu = ctx.alloc(maxexp); exp_dn = ctx.alloc(maxexp);
-    {   // batched staging: 8 experts x (gate+up+down) in one buffer
-        size_t need = 0;
+    {   // batched staging buffers: KUSE expert slices per kind, sized to worst layer
+        size_t need_g = 0, need_u = 0, need_d = 0;
         for (int il = 0; il < nlay; ++il) {
-            size_t ssum = 0;
-            for (const char* fam : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
-                const q4gguf::Tensor* t = T(blk(il, fam));
-                if (t) ssum += (size_t)t->nbytes / NEXP;
-            }
-            need = std::max(need, 8 * ssum);
+            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
+            const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
+            const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
+            if (tg) need_g = std::max(need_g, (size_t)KUSE * tg->nbytes / NEXP);
+            if (tu) need_u = std::max(need_u, (size_t)KUSE * tu->nbytes / NEXP);
+            if (td) need_d = std::max(need_d, (size_t)KUSE * td->nbytes / NEXP);
         }
-        exp_all = ctx.alloc(need);
+        exp_g = ctx.alloc(need_g); exp_u = ctx.alloc(need_u); exp_dnb = ctx.alloc(need_d);
     }
 
     // dense uploads (skip experts + PLE table tensor)
@@ -410,28 +433,26 @@ int Runner::step(int32_t tok) {
             const q4gguf::Tensor* td_all = T(blk(il, "ffn_down_exps.weight"));
             const size_t ebg = (size_t)tg_all->nbytes / NEXP, ebu = (size_t)tu_all->nbytes / NEXP,
                          ebd = (size_t)td_all->nbytes / NEXP;
-            const size_t estr = ebg + ebu + ebd;
             auto t0 = std::chrono::steady_clock::now();
             for (uint32_t s = 0; s < KUSE; ++s) {
                 const uint32_t e = eidx[s] % NEXP;
-                uint8_t* dst = (uint8_t*)exp_all.ptr + (size_t)s * estr;
-                std::memcpy(dst, (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
-                std::memcpy(dst + ebg, (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
-                std::memcpy(dst + ebg + ebu, (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
+                std::memcpy((uint8_t*)exp_g.ptr + (size_t)s * ebg,
+                            (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
+                std::memcpy((uint8_t*)exp_u.ptr + (size_t)s * ebu,
+                            (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
+                std::memcpy((uint8_t*)exp_dnb.ptr + (size_t)s * ebd,
+                            (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
             }
             if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            for (uint32_t s = 0; s < KUSE; ++s) {
-                const size_t off = (size_t)s * estr;
-                gemv(exp_all, mixed, eg, tg_all->type, NE, FF, 1.0f, off);
-                gemv(exp_all, mixed, eu, tu_all->type, NE, FF, 1.0f, off + ebg);
-                {   vk::Dispatch d; d.p = &pipe["silu_mul"];
-                    d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF)};
-                    d.grid[0] = (FF + 255) / 256; d.tg[0] = 256; run1(d); }
-                gemv(exp_all, eg, edn, td_all->type, FF, NE, 1.0f, off + ebg + ebu);
-                {   vk::Dispatch d; d.p = &pipe["wacc"];
-                    d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(s)};
-                    d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
-            }
+            gemv_b(exp_g, mixed, eg, tg_all->type, NE, FF, (uint32_t)ebg, 0);
+            gemv_b(exp_u, mixed, eu, tu_all->type, NE, FF, (uint32_t)ebu, 0);
+            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
+                d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
+                d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
+            gemv_b(exp_dnb, eg, edn, td_all->type, FF, NE, (uint32_t)ebd, FF);
+            {   vk::Dispatch d; d.p = &pipe["wacc"];
+                d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
+                d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
         }
         {   // shared expert
             vk::Dispatch d; d.p = &pipe["dot1_sig"];
@@ -448,7 +469,7 @@ int Runner::step(int32_t tok) {
             const q4gguf::Tensor* td = T(blk(il, "ffn_down_shexp.weight"));
             gemv(DW(blk(il, "ffn_down_shexp.weight")), eg, edn, td->type, FF, NE);
             vk::Dispatch d3; d3.p = &pipe["wacc"];
-            d3.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(sgbuf), vk::Arg::V(NE), vk::Arg::V(0u)};
+            d3.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(sgbuf), vk::Arg::V(NE), vk::Arg::V(1u)};
             d3.grid[0] = (NE + 255) / 256; d3.tg[0] = 256; run1(d3);
         }
         {   vk::Dispatch d; d.p = &pipe["hc_combine"];

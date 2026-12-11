@@ -176,6 +176,9 @@ int main() {
         d.args.push_back(vk::Arg::B(by));
         d.args.push_back(vk::Arg::V(n_in));
         d.args.push_back(vk::Arg::V(r));
+        d.args.push_back(vk::Arg::V(r * nb * 66));
+        d.args.push_back(vk::Arg::V(0u));
+        d.args.push_back(vk::Arg::V(r));
         d.grid[0] = (r + 7) / 8;
         d.tg[0] = 256;
         return ctx.run({d});
@@ -200,24 +203,28 @@ int main() {
                  rows, n_in, max_rel, ms * 1e3, bad);
     if (bad) return 1;
 
-    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
-    const uint32_t trows = 512;
-    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 66);
-    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 66);
+    // Timing shape: BATCHED 8 experts x 512 rows (real gu/up dispatch), report-only.
+    // Batched-indexing parity is gated by q4_runner_test ladder (full model).
+    const uint32_t trows = 512, nexp = 8, ttrows = trows * nexp;
+    vk::Buffer tw = ctx.alloc_device((size_t)ttrows * nb * 66);
+    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)ttrows * nb * 66);
     else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
-    vk::Buffer ty = ctx.alloc(trows * 4);
+    vk::Buffer ty = ctx.alloc(ttrows * 4);
     vk::Dispatch d;
     d.p = &p;
     d.args.push_back(vk::Arg::B(tw));
     d.args.push_back(vk::Arg::B(bx));
     d.args.push_back(vk::Arg::B(ty));
     d.args.push_back(vk::Arg::V(n_in));
+    d.args.push_back(vk::Arg::V(ttrows));
+    d.args.push_back(vk::Arg::V(trows * nb * 66));
+    d.args.push_back(vk::Arg::V(0u));
     d.args.push_back(vk::Arg::V(trows));
-    d.grid[0] = (trows + 7) / 8;
+    d.grid[0] = (ttrows + 7) / 8;
     d.tg[0] = 256;
     double tms = 0.0;
     { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }
-    double gib = (double)trows * nb * 66 / (1024.0 * 1024 * 1024);
+    double gib = (double)ttrows * nb * 66 / (1024.0 * 1024 * 1024);
     std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
                  trows, n_in, tms * 1e3, gib / tms);
     std::fprintf(stderr, "PASS iq2xxs_mv\n");

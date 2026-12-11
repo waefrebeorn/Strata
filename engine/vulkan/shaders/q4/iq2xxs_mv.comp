@@ -15,7 +15,7 @@ layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 
-layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
 
 const uint IQ2XXS_GRID_LO[256] = uint[256](
         0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -200,7 +200,9 @@ void main() {
     if (t < 32u) ks[t] = KSIGNS[t];
     barrier();
     const uint nb = pc.n_in / 256u;
-    const uint base = live ? row * nb * 66u : 0u;
+    const uint ex = row / pc.rows_per;
+    const uint lrow = row % pc.rows_per;
+    const uint base = live ? ex * pc.estr + lrow * nb * 66u : 0u;
     const uint sub = lane >> 3u;   // 0..3
     const uint j = lane & 7u;
     float acc = 0.0;
@@ -217,7 +219,7 @@ void main() {
                 const uint signs = (ks[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
                 float v = db * float(grid_byte_sh((aux0 >> (sub * 8u)) & 0xFFu, j));
                 if ((signs & (1u << j)) != 0u) v = -v;
-                acc += v * x[b * 256u + ib * 32u + lane];
+                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
             }
         }
     }

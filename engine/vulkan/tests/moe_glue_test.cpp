@@ -109,27 +109,28 @@ int main() {
 
     // --- wacc ---
     {
-        const uint32_t N = 2048, K = 8, S = 3;
-        std::vector<float> blk(N), dn(N), ws(K);
+        const uint32_t N = 2048, K = 8;
+        std::vector<float> blk(N), dn((size_t)K * N), ws(K);
         for (auto& v : blk) v = rng_f();
         for (auto& v : dn) v = rng_f();
         for (auto& v : ws) v = rng_f() * 0.5f;
-        vk::Buffer bb = ctx.alloc(N * 4), bd = ctx.alloc(N * 4), bw = ctx.alloc(K * 4);
+        vk::Buffer bb = ctx.alloc(N * 4), bd = ctx.alloc((size_t)K * N * 4), bw = ctx.alloc(K * 4);
         std::memcpy(bb.ptr, blk.data(), N * 4);
-        std::memcpy(bd.ptr, dn.data(), N * 4);
+        std::memcpy(bd.ptr, dn.data(), (size_t)K * N * 4);
         std::memcpy(bw.ptr, ws.data(), K * 4);
         vk::Dispatch d; d.p = &pwacc;
-        d.args = {vk::Arg::B(bb), vk::Arg::B(bd), vk::Arg::B(bw), vk::Arg::V(N), vk::Arg::V(S)};
+        d.args = {vk::Arg::B(bb), vk::Arg::B(bd), vk::Arg::B(bw), vk::Arg::V(N), vk::Arg::V(K)};
         d.grid[0] = (N + 255) / 256; d.tg[0] = 256;
         ctx.run({d});
         const float* gb = bb.as<float>();
         double w = 0.0;
         for (uint32_t i = 0; i < N; ++i) {
-            double want = blk[i] + (double)ws[S] * dn[i];
+            double want = blk[i];
+            for (uint32_t s2 = 0; s2 < K; ++s2) want += (double)ws[s2] * dn[(size_t)s2 * N + i];
             w = std::max(w, std::fabs(gb[i] - want) / (std::fabs(want) + 1e-6));
         }
         std::fprintf(stderr, "wacc worst=%.3g\n", w);
-        if (w > 1e-5) ++bad;
+        if (w > 1e-4) ++bad;  // batched 8-term f32 sum; was 1e-5 for single-term
     }
     if (bad) return 1;
     std::fprintf(stderr, "PASS moe_glue\n");

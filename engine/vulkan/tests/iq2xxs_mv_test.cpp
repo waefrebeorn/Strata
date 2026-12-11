@@ -176,6 +176,9 @@ int main() {
         d.args.push_back(vk::Arg::B(by));
         d.args.push_back(vk::Arg::V(n_in));
         d.args.push_back(vk::Arg::V(r));
+        d.args.push_back(vk::Arg::V(r * nb * 66));
+        d.args.push_back(vk::Arg::V(0u));
+        d.args.push_back(vk::Arg::V(r));
         d.grid[0] = (r + 7) / 8;
         d.tg[0] = 256;
         return ctx.run({d});
@@ -212,6 +215,9 @@ int main() {
     d.args.push_back(vk::Arg::B(bx));
     d.args.push_back(vk::Arg::B(ty));
     d.args.push_back(vk::Arg::V(n_in));
+    d.args.push_back(vk::Arg::V(trows));
+    d.args.push_back(vk::Arg::V(trows * nb * 66));
+    d.args.push_back(vk::Arg::V(0u));
     d.args.push_back(vk::Arg::V(trows));
     d.grid[0] = (trows + 7) / 8;
     d.tg[0] = 256;

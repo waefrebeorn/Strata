@@ -13,7 +13,7 @@ layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 
-layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
 
 const uint IQ2S_GRID_LO[1024] = uint[1024](
         0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -573,7 +573,9 @@ void main() {
     float acc = 0.0;
     for (uint i = t; i < 1024u; i += 256u) { grid_lo[i] = IQ2S_GRID_LO[i]; grid_hi[i] = IQ2S_GRID_HI[i]; }
     barrier();
-    const uint base = live ? row * nb * 82u : 0u;
+    const uint ex = row / pc.rows_per;
+    const uint lrow = row % pc.rows_per;
+    const uint base = live ? ex * pc.estr + lrow * nb * 82u : 0u;
     if (live) {
         for (uint b = 0u; b < nb; ++b) {
             const uint blk = base + b * 82u;
@@ -588,7 +590,7 @@ void main() {
                 const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
                 float v = db * grid_byte_signed_sh(gidx, j);
                 if ((signs & (1u << j)) != 0u) v = -v;
-                acc += v * x[b * 256u + ib * 32u + lane];
+                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
             }
         }
     }
