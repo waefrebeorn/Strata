@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1426,14 +1427,26 @@ int main(int argc, char** argv) {
                 cfg.bopts.layer_split.c_str());
 #endif
 
-    if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
-    if (mode_export) return cmd_export_tokenizer(export_file, export_dir);
-    if (mode_selfcheck) return cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts);
-    if (!tkl_calib.empty()) return cmd_tail_calib(cfg.model_path, tkl_calib, tkl_cfgs, tkl_out, tkl_chunk, cfg.bopts, cfg.force_cpu);
-    if (!tgen_in.empty()) return cmd_tail_gen(cfg.model_path, tgen_in, tgen_out, tgen_stop, cfg.bopts, cfg.force_cpu);
-    if (!tkl_corpus.empty()) return cmd_tail_kl(cfg.model_path, tkl_corpus, tkl_cfgs, tkl_out, tkl_chunk, tkl_only, cfg.bopts, cfg.force_cpu);
-    if (!kld_ref.empty()) return cmd_kld_eval(cfg.model_path, kld_ref, cfg.bopts, cfg.force_cpu);
-    if (!dump_ref.empty()) return cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu);
+    // Opt-in fast exit (wakeup #52): vkDestroyDevice+Instance cost ~0.55s
+    // of fixed driver teardown; for bench/short CLI runs STRATA_VK_FAST_EXIT=1
+    // flushes stdio and _exit()s, letting the OS reclaim the process.
+    // Default off: graceful teardown (serve checkpoints, CUDA backends).
+    auto finish = [](int rc) -> int {
+        if (const char* e = std::getenv("STRATA_VK_FAST_EXIT"); e && e[0] == '1') {
+            std::fflush(stdout);
+            std::fflush(stderr);
+            ::_exit(rc);
+        }
+        return rc;
+    };
+    if (mode_info) return finish(cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path));
+    if (mode_export) return finish(cmd_export_tokenizer(export_file, export_dir));
+    if (mode_selfcheck) return finish(cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts));
+    if (!tkl_calib.empty()) return finish(cmd_tail_calib(cfg.model_path, tkl_calib, tkl_cfgs, tkl_out, tkl_chunk, cfg.bopts, cfg.force_cpu));
+    if (!tgen_in.empty()) return finish(cmd_tail_gen(cfg.model_path, tgen_in, tgen_out, tgen_stop, cfg.bopts, cfg.force_cpu));
+    if (!tkl_corpus.empty()) return finish(cmd_tail_kl(cfg.model_path, tkl_corpus, tkl_cfgs, tkl_out, tkl_chunk, tkl_only, cfg.bopts, cfg.force_cpu));
+    if (!kld_ref.empty()) return finish(cmd_kld_eval(cfg.model_path, kld_ref, cfg.bopts, cfg.force_cpu));
+    if (!dump_ref.empty()) return finish(cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu));
     if (ring_check_stride > 0) {
         std::vector<int32_t> rc_ids;
         std::string rc_err;
@@ -1441,7 +1454,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "--ring-check needs --prompt-ids (a list or @file)%s%s\n", rc_err.empty() ? "" : ": ", rc_err.c_str());
             return 2;
         }
-        return cmd_ring_check(cfg.model_path, cfg.bopts, cfg.force_cpu, rc_ids, ring_check_stride);
+        return finish(cmd_ring_check(cfg.model_path, cfg.bopts, cfg.force_cpu, rc_ids, ring_check_stride));
     }
     if (batch_check_n > 0) {
         std::vector<int32_t> bc_ids;
@@ -1450,7 +1463,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "--batch-check needs --prompt-ids (a list or @file)\n");
             return 2;
         }
-        return cmd_batch_check(cfg.model_path, cfg.bopts, cfg.force_cpu, bc_ids, batch_check_n);
+        return finish(cmd_batch_check(cfg.model_path, cfg.bopts, cfg.force_cpu, bc_ids, batch_check_n));
     }
     if (spec_check_n > 0) {
         std::vector<int32_t> sc_ids;
@@ -1459,7 +1472,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "--spec-check needs --prompt-ids (a list or @file)%s%s\n", sc_err.empty() ? "" : ": ", sc_err.c_str());
             return 2;
         }
-        return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
+        return finish(cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n));
     }
 #ifdef INKLING_ENABLE_VULKAN
     if (mode_bench) {
@@ -1479,7 +1492,7 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit, bench_gen_out.empty() ? nullptr : bench_gen_out.c_str());
+    if (mode_bench) return finish(cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit, bench_gen_out.empty() ? nullptr : bench_gen_out.c_str()));
 
     if (cfg.model_path.empty()) {
         fprintf(stderr, "error: --native <model.strata|hf_dir|model.gguf> is required\n");

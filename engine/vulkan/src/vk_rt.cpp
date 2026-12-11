@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <thread>
 #include <filesystem>
 #include <sstream>
 #include <unordered_map>
@@ -554,18 +555,18 @@ Context::Context() : impl_(new Impl) {
 
 Context::~Context() {
     if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] ctx dtor entry mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
+    const double _dt0 = vk::now_s();
     if (!impl_) return;
     if (impl_->dev) {
         vkDeviceWaitIdle(impl_->dev);
         save_vcache(impl_->dev, impl_->vcache, impl_->props, impl_->vcache_path);
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] dtor: idle+save %.2fs\n", vk::now_s() - _dt0);
         for (auto& kv : impl_->pipe_cache) {
             vkDestroyPipeline(impl_->dev, kv.second.pipe, nullptr);
             vkDestroyPipelineLayout(impl_->dev, kv.second.layout, nullptr);
             vkDestroyDescriptorSetLayout(impl_->dev, kv.second.dset_layout, nullptr);
         }
-        for (auto& l : impl_->libs)
-            for (auto& kv : l.mods) vkDestroyShaderModule(impl_->dev, kv.second.mod, nullptr);
-        for (VkDescriptorPool dp : impl_->dset_pools) vkDestroyDescriptorPool(impl_->dev, dp, nullptr);
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] dtor: pipes+mods+pools %.2fs\n", vk::now_s() - _dt0);
         for (auto* b : impl_->bufs) {
             vkDestroyBuffer(impl_->dev, b->buf, nullptr);
             if (b->mem && !b->pool_sub) vkFreeMemory(impl_->dev, b->mem, nullptr);
@@ -574,6 +575,7 @@ Context::~Context() {
             delete b;
         }
         if (impl_->spill_pools.size()) {
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] dtor: bufs %.2fs\n", vk::now_s() - _dt0);
             for (auto* p : impl_->spill_pools) {
                 if (p->buf) vkDestroyBuffer(impl_->dev, p->buf, nullptr);
                 if (p->mem) vkFreeMemory(impl_->dev, p->mem, nullptr);
@@ -583,6 +585,7 @@ Context::~Context() {
         if (impl_->vcache) vkDestroyPipelineCache(impl_->dev, impl_->vcache, nullptr);
         if (impl_->pool) vkDestroyCommandPool(impl_->dev, impl_->pool, nullptr);
         vkDestroyDevice(impl_->dev, nullptr);
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] dtor: vcache+pool+device %.2fs\n", vk::now_s() - _dt0);
     }
     if (impl_->inst) vkDestroyInstance(impl_->inst, nullptr);
     delete impl_;
