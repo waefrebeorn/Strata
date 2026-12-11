@@ -96,15 +96,6 @@ void main() {
             int8_t v = int8_t(0);
             if (gn < pc.N) {
                 const uint bb = gn * nb * 144u + blk * 144u;
-                const uvec4 hv = w4[bb >> 4u];
-                const uint s0 = (hv.y >> 0u) & 0xFFu, s1 = (hv.y >> 8u) & 0xFFu,
-                           s2 = (hv.y >> 16u) & 0xFFu, s3 = (hv.y >> 24u) & 0xFFu;
-                const uint s4 = (hv.z >> 0u) & 0xFFu, s5 = (hv.z >> 8u) & 0xFFu,
-                           s6 = (hv.z >> 16u) & 0xFFu, s7 = (hv.z >> 24u) & 0xFFu;
-                const uint s8 = (hv.w >> 0u) & 0xFFu, s9 = (hv.w >> 8u) & 0xFFu,
-                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
-                uint dq, mq;
-                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
                 const uint qbyte = rdbyte(bb + 16u + pr * 32u + j);
                 const uint qv = (hf == 1u) ? ((qbyte >> 4u) & 0xFu) : (qbyte & 0xFu);
                 v = int8_t(qv);
