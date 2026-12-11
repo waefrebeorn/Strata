@@ -1,0 +1,32 @@
+// q8_act_g32.comp - Q8_1_G32 activation staging for the Q4K DP4A GEMV.
+// One thread per 32-element group: scale = amax/127 (0 -> 1), int8 codes
+// round-to-nearest packed LSB-first into uint words. Buffers: X(f32), XQ(uint),
+// SC(f32 per group). Grid (ceil(groups/256),1,1), local 256. Push {n}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer XQ { uint xq[]; };
+layout(set = 0, binding = 2) writeonly buffer SC { float sc[]; };
+
+layout(push_constant) uniform PC { uint n; } pc;
+
+void main() {
+    const uint g = gl_GlobalInvocationID.x;
+    if (g * 32u >= pc.n) return;
+    float amax = 0.0;
+    for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(x[g * 32u + i]));
+    float s = amax > 0.0 ? amax / 127.0 : 1.0;
+    sc[g] = s;
+    const float inv = 1.0 / s;
+    for (uint w = 0u; w < 8u; ++w) {
+        uint packed = 0u;
+        for (uint k = 0u; k < 4u; ++k) {
+            float v = x[g * 32u + w * 4u + k] * inv;
+            int q = int(round(clamp(v, -127.0, 127.0)));
+            packed |= (uint(q) & 0xFFu) << (k * 8u);
+        }
+        xq[g * 8u + w] = packed;
+    }
+}

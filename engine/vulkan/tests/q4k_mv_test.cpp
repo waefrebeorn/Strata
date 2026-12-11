@@ -90,8 +90,9 @@ int main() {
     // keep d/dmin finite+normal: force exponent bits of the two fp16 halves
     for (size_t blk = 0; blk < (size_t)rows * nb; ++blk) {
         uint8_t* b = &W[blk * 144];
-        b[1] = (uint8_t)((b[1] & 0x7F) | 0x30);        // d ~ 2^-1.. range
-        b[3] = (uint8_t)((b[3] & 0x7F) | 0x20);        // dmin smaller
+        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);  // d in [1,2)
+        uint16_t mv = (uint16_t)(0x2C00u + (rng_byte() & 0x3F) * 16u);  // dmin in [0.125,0.25)
+        std::memcpy(b, &dv, 2); std::memcpy(b + 2, &mv, 2);
     }
     std::vector<float> x(n_in);
     for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
@@ -124,6 +125,7 @@ int main() {
         for (uint32_t b = 0; b < nb; ++b)
             want += cpu_block_dot(&W[((size_t)r * nb + b) * 144], &x[b * 256]);
         double got = y[r];
+        if (!std::isfinite(got) || !std::isfinite(want)) { std::fprintf(stderr, "nonfinite row %u\n", r); ++bad; }
         double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
         if (rel > max_rel) max_rel = rel;
         if (rel > 1e-3 && ++bad < 5)
