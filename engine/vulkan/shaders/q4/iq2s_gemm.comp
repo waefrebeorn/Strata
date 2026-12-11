@@ -536,7 +536,7 @@ const uint IQ2S_GRID_HI[1024] = uint[1024](
 shared uvec2 grid2[1024];
 
 shared float dg[2][128];
-shared int32_t tmps[2048];
+shared int32_t tmps[4096];
 
 uint rdbyte(uint byteidx) {
     return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
@@ -612,33 +612,21 @@ void main() {
             coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
             coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
             coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(fb, bscr, wgid * 8192u + 0u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
             coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+            coopMatLoad(fb, bscr, wgid * 8192u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
             coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, bscr, wgid * 8192u + 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
+            coopMatStore(acc, tmps, sg * 256u + 2048u, 16u, gl_CooperativeMatrixLayoutRowMajor);
             barrier();
             const uint chunk = k0 >> 5u;
             for (uint e = 0u; e < 8u; ++e) {
                 const uint idx = t + e * 256u;
                 const uint m = idx >> 7u, n = idx & 127u;
-                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
-            }
-            barrier();
-        }
-        {
-            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
-            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
-            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(fb, bscr, wgid * 8192u + 1u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
-            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
-            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            barrier();
-            const uint chunk = k0 >> 5u;
-            for (uint e = 0u; e < 8u; ++e) {
-                const uint idx = t + e * 256u;
-                const uint m = idx >> 7u, n = idx & 127u;
-                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
+                const float sxm = sx[(arow + m) * ng + chunk];
+                accr[e] += sxm * (dg[0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
+                                + dg[1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
             }
             barrier();
         }
