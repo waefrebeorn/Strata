@@ -62,14 +62,22 @@ void main() {
         const uint j = base + tid;
         float s = -1e30;
         if (j <= p) {
-            float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+            float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0;
             const uint koff4 = (j * kvstride + kvi * pc.hd) >> 2u;
-            for (uint i4 = 0u; i4 < hd4; ++i4) {
-                const vec4 qv = q4[(qoff >> 2u) + i4];
-                const vec4 kv = kc4[koff4 + i4];
-                d0 += qv.x * kv.x; d1 += qv.y * kv.y; d2 += qv.z * kv.z; d3 += qv.w * kv.w;
+            const uint qo4 = qoff >> 2u;
+            uint i4 = 0u;
+            for (; i4 + 7u < hd4; i4 += 8u) {
+                const vec4 q0 = q4[qo4 + i4], q1 = q4[qo4 + i4 + 1u], q2 = q4[qo4 + i4 + 2u], q3 = q4[qo4 + i4 + 3u];
+                const vec4 q4v = q4[qo4 + i4 + 4u], q5 = q4[qo4 + i4 + 5u], q6 = q4[qo4 + i4 + 6u], q7 = q4[qo4 + i4 + 7u];
+                const vec4 k0 = kc4[koff4 + i4], k1 = kc4[koff4 + i4 + 1u], k2 = kc4[koff4 + i4 + 2u], k3 = kc4[koff4 + i4 + 3u];
+                const vec4 k4 = kc4[koff4 + i4 + 4u], k5 = kc4[koff4 + i4 + 5u], k6 = kc4[koff4 + i4 + 6u], k7 = kc4[koff4 + i4 + 7u];
+                d0 += dot(q0, k0); d1 += dot(q1, k1); d2 += dot(q2, k2); d3 += dot(q3, k3);
+                d4 += dot(q4v, k4); d5 += dot(q5, k5); d6 += dot(q6, k6); d7 += dot(q7, k7);
             }
-            float d = (d0 + d1) + (d2 + d3);
+            for (; i4 < hd4; ++i4) {
+                d0 += dot(q4[qo4 + i4], kc4[koff4 + i4]);
+            }
+            float d = ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
             for (uint i = hd4 * 4u; i < pc.hd; ++i) {
                 const uint c4 = i & 3u;
                 const float qq = c4 == 0u ? q4[(qoff + i) >> 2u].x : c4 == 1u ? q4[(qoff + i) >> 2u].y : c4 == 2u ? q4[(qoff + i) >> 2u].z : q4[(qoff + i) >> 2u].w;
