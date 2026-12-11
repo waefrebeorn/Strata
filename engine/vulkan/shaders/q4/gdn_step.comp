@@ -39,6 +39,7 @@ shared float sh_beta[16];
 shared float sh_G[16];
 shared float sh_g[16];
 shared float sh_sc[16];  // exp(G_last - G_s)
+shared float sh_ig[16];  // leg99: 1/exp(G_s) (was exp() per (t,s) pair)
 
 float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
 float softplus(float v) {
@@ -89,7 +90,7 @@ void main() {
                 sh_g[c] = exp(G);
             }
             const float Gl = sh_G[cn - 1u];
-            for (uint c = 0u; c < C; ++c) sh_sc[c] = exp(Gl - sh_G[c]);
+            for (uint c = 0u; c < C; ++c) { sh_sc[c] = exp(Gl - sh_G[c]); sh_ig[c] = 1.0 / sh_g[c]; }
         }
         barrier();
         // Grams (only lower triangle entries used)
@@ -120,7 +121,7 @@ void main() {
                     const float vj = v[tok * pc.qstride + 2u * pc.dk * pc.nkh + h * pc.dv + j];
                     u = sh_beta[t] * (vj - sh_g[t] * s0k[t]);
                     for (uint s = 0u; s < t; ++s)
-                        u -= Gkk[t][s] * sh_beta[t] * exp(sh_G[t] - sh_G[s]) * Ush[s][j];
+                        u -= Gkk[t][s] * sh_beta[t] * sh_g[t] * sh_ig[s] * Ush[s][j];  // leg99
                 }
                 Ush[t][j] = u;
             }
@@ -137,7 +138,7 @@ void main() {
                 const uint tok = t0 + t;
                 float acc = sh_g[t] * s0q[t];
                 for (uint s = 0u; s <= t; ++s)
-                    acc += Gqk[t][s] * exp(sh_G[t] - sh_G[s]) * Ush[s][j];
+                    acc += Gqk[t][s] * sh_g[t] * sh_ig[s] * Ush[s][j];  // leg99
                 const float yv = acc * pc.qscale;
                 const uint ooff = tok * vtot + h * pc.dv + j;
                 y[ooff] = yv;
