@@ -3096,7 +3096,7 @@ struct InkVulkanRunner {
                             d.p = &p_moe_dn_reg;  // indirect via b_moe_meta, same as situ dn
                         }
                         if (M >= 32 && layer_homog_dn[ip] == 20 &&
-                            moe_dnsh_default_on()) {  // wakeup #41: M>=32 (p64 +3.4 ppts over REG alone)
+                            moe_dnsh_default_on() && !env_is("INK_VK_MOE_DNREG", '1')) {  // wakeup #41: M>=32 (p64 +3.4 ppts over REG alone); #43: DNREG (opt-in) takes precedence over default-on DNSH
                             // slice3m: exact situ dn math, h staged in shared (Q2_0 layers)
                             d.p = &p_moe_dn_sh;  // indirect via b_moe_meta, same as situ dn
                         }
