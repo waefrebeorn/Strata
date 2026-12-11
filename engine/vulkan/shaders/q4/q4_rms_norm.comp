@@ -1,0 +1,37 @@
+// q4_rms_norm.comp - RMSNorm leaf for the Qwen4 q4lite Vulkan port.
+// One workgroup (256 threads) per row; shared tree reduction. y = x *
+// inversesqrt(mean(x^2)+eps) * w. eps comes from the model metadata
+// (qwen4exp.attention.layer_norm_rms_epsilon = 1e-6) via push constant.
+// Buffers: X(f32), W(f32), Y(f32). Grid (rows,1,1), local 256. Push {D, eps}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint D; float eps; } pc;
+
+shared float red[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = row * pc.D;
+    float ss = 0.0;
+    for (uint d = tid; d < pc.D; d += 256u) {
+        float v = x[off + d];
+        ss += v * v;
+    }
+    red[tid] = ss;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        barrier();
+    }
+    const float inv = inversesqrt(red[0] / float(pc.D) + pc.eps);
+    for (uint d = tid; d < pc.D; d += 256u) {
+        y[off + d] = x[off + d] * inv * w[d];
+    }
+}
