@@ -988,6 +988,7 @@ struct InkVulkanRunner {
                 if (fb->ptr) memset(fb->ptr, 0, (size_t)c.n_visits * 4);
             worker_ = std::thread([this] { doorbell_worker(); });
             fprintf(stderr, "[ink_vk] doorbell: ON (in-graph staging)\n");
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: misc doorbell done %.3fs\n", vk::now_s() - _rt0);
         }
         b_moe_uexp  = scratch_take(c.n_experts * 4);
         b_moe_uoff  = scratch_take(c.n_experts * 4);
@@ -999,6 +1000,7 @@ struct InkVulkanRunner {
         b_q8act     = scratch_take(2048 * 72 * 9 * 4);
         b_q8h       = scratch_take(4096 * 36 * 9 * 4);
         cx->transfer({vk::Context::write(b_gridtab, 0, kInkMoeGridTab, sizeof(kInkMoeGridTab))});
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: misc gridtab done %.3fs\n", vk::now_s() - _rt0);
         b_moe_h     = scratch_take(MB * c.top_k * c.inter * 4);
         b_moe_yp    = scratch_take(MB * c.top_k * D * 4);
         b_moe_raw   = scratch_take(MB * D * 4);
@@ -1007,6 +1009,7 @@ struct InkVulkanRunner {
         b_h_out     = scratch_take(MB * D * 4);
         b_h_norm    = scratch_take(MB * D * 4);
         b_h_gather  = scratch_take(64ul * D * 4);
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: misc scratch2 done %.3fs\n", vk::now_s() - _rt0);
         // Logits buffer: up to min(max_batch, 64) rows simultaneously (prefill uses last-token-only mode!)
         const size_t logits_bytes = (size_t)std::min(max_batch, 64) * c.vocab_padded * 4;
         b_logits    = scratch_take(logits_bytes);
