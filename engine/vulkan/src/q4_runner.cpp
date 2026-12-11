@@ -31,7 +31,14 @@ const float QSCALE = 0.08838834764831845f;  // 1/sqrt(128)
 float fp16f(uint16_t h) {
     uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 0x1F, frac = h & 0x3FF;
     uint32_t b;
-    if (exp == 0) b = sign | (frac << 13);
+    if (exp == 0) {
+        if (frac == 0) b = sign;
+        else {  // subnormal: renormalize (frac<<13 alone yields 1e-37-class garbage)
+            uint32_t e = 0, f = frac;
+            while ((f & 0x400u) == 0) { f <<= 1; ++e; }
+            b = sign | ((113u - e) << 23) | ((f & 0x3FFu) << 13);
+        }
+    }
     else if (exp == 31) b = sign | (0xFFu << 23) | (frac << 13);
     else b = sign | ((exp + 112) << 23) | (frac << 13);
     float f; std::memcpy(&f, &b, 4); return f;

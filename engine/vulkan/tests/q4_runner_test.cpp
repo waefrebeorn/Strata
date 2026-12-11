@@ -35,22 +35,22 @@ int main(int argc, char** argv) {
     std::string mode = argc > 4 ? argv[4] : "4";
     q4run::Runner r;
     std::string err;
-    const int nlay = (mode == "full" || mode == "prefill" || mode == "pfbench") ? 40 : mode == "pf1" ? 1 : mode == "pf0" ? 0 : mode == "pfx" ? (argc > 5 ? std::atoi(argv[5]) : 2) : std::atoi(mode.c_str());
+    const int nlay = (mode == "full" || mode == "prefill" || mode == "pfbench" || mode == "pfbench2") ? 40 : mode == "pf1" ? 1 : mode == "pf0" ? 0 : mode == "pfx" ? (argc > 5 ? std::atoi(argv[5]) : 2) : std::atoi(mode.c_str());
     if (!r.init({argv[1], argv[2]}, nlay, &err)) {
         std::fprintf(stderr, "init failed: %s\n", err.c_str());
         return 2;
     }
     std::fprintf(stderr, "device: %s\n", r.ctx.device_name().c_str());
     int bad = 0;
-    if (mode == "prefill" || mode == "pf1" || mode == "pf0" || mode == "pfx" || mode == "pfbench") {
+    if (mode == "prefill" || mode == "pf1" || mode == "pf0" || mode == "pfx" || mode == "pfbench" || mode == "pfbench2") {
         // leg44 gate: prefill(M=8) streams/argmax vs sequential decode steps.
         const int32_t toks8[8] = {310, 25, 900, 12345, 310, 77, 2024, 555};
         const int32_t toks1[1] = {310};
         const int32_t* toks = mode == "pf1" || mode == "pf0" ? toks1 : toks8;
         static std::vector<int32_t> bench_toks;
-        const int M = mode == "pfbench" ? (argc > 5 ? std::atoi(argv[5]) : 512)
+        const int M = mode == "pfbench" || mode == "pfbench2" ? (argc > 5 ? std::atoi(argv[5]) : 512)
                                         : mode == "pf1" || mode == "pf0" ? 1 : mode == "pfx" ? 2 : 8, HID = 8192;
-        if (mode == "pfbench") {
+        if (mode == "pfbench" || mode == "pfbench2") {
             bench_toks.resize(M);
             for (int i = 0; i < M; ++i) bench_toks[i] = 310 + (i * 37) % 1000;
             toks = bench_toks.data();
@@ -60,6 +60,14 @@ int main(int argc, char** argv) {
             auto bt1 = std::chrono::steady_clock::now();
             double bel = std::chrono::duration<double>(bt1 - bt0).count();
             std::fprintf(stderr, "pfbench: %d tok in %.3fs = %.1f tok/s last=%d (skeleton replay)\n", M, bel, M / bel, blast);
+            if (mode == "pfbench2") {
+                r.reset_state();
+                auto bt2 = std::chrono::steady_clock::now();
+                int blast2 = r.prefill(toks, M);
+                auto bt3 = std::chrono::steady_clock::now();
+                double bel2 = std::chrono::duration<double>(bt3 - bt2).count();
+                std::fprintf(stderr, "pfbench2: %d tok in %.3fs = %.1f tok/s last=%d (steady)\n", M, bel2, M / bel2, blast2);
+            }
             std::fprintf(stderr, "PASS q4_runner\n");
             return 0;
         }
