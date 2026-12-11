@@ -1813,10 +1813,22 @@ staged:
             Buffer staging{};
             VkCommandBuffer ucb = VK_NULL_HANDLE;
             VkFence ufence = VK_NULL_HANDLE;
+            // Double-buffered staged upload (wakeup #71): two staging slots;
+            // a slot's fence is waited only before REUSE, so host memcpy for
+            // slice i+1 overlaps the device copy of slice i. Single-slot
+            // behavior (wait per slice) under STRATA_VK_NO_DBL_STAGE=1.
+            Buffer staging_b{};
+            VkCommandBuffer ucb_b = VK_NULL_HANDLE;
+            VkFence ufence_b = VK_NULL_HANDLE;
+            const bool dbl_stage = !std::getenv("STRATA_VK_NO_DBL_STAGE");
+            bool slot_pending[2] = {false, false};
             auto cleanup_up = [&]() {
                 if (ucb) vkFreeCommandBuffers(i.dev, i.pool, 1, &ucb);
                 if (ufence) vkDestroyFence(i.dev, ufence, nullptr);
                 if (staging.handle) free(staging);
+                if (ucb_b) vkFreeCommandBuffers(i.dev, i.pool, 1, &ucb_b);
+                if (ufence_b) vkDestroyFence(i.dev, ufence_b, nullptr);
+                if (staging_b.handle) free(staging_b);
             };
             bool ok = true;
             bool retry_smaller = false;
@@ -2075,30 +2087,63 @@ staged:
                     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
                     vk_check(vkCreateFence(i.dev, &fci, nullptr, &ufence),
                              "vkCreateFence");
+                    if (dbl_stage) {
+                        staging_b = std::getenv("STRATA_VK_NO_WRAP_RAM_STAGE")
+                                        ? alloc((size_t)std::min<VkDeviceSize>(stage, clen))
+                                        : alloc_staging((size_t)std::min<VkDeviceSize>(stage, clen));
+                        VkCommandBufferAllocateInfo cai2{
+                            VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                        cai2.commandPool = i.pool;
+                        cai2.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                        cai2.commandBufferCount = 1;
+                        vk_check(vkAllocateCommandBuffers(i.dev, &cai2, &ucb_b),
+                                 "vkAllocateCommandBuffers");
+                        vk_check(vkCreateFence(i.dev, &fci, nullptr, &ufence_b),
+                                 "vkCreateFence");
+                    }
                 }
                 BufferImpl* st = (BufferImpl*)staging.handle;
+                BufferImpl* st_b = staging_b.handle ? (BufferImpl*)staging_b.handle : st;
                 std::fprintf(stderr, "strata-vk: dl-wrap chunk %llu type=%u staged, uploading\n",
                              (unsigned long long)c, t);
                 std::fflush(stderr);
-                for (VkDeviceSize off = 0; off < clen; off += st->size) {
-                    VkDeviceSize n =
-                        std::min<VkDeviceSize>((VkDeviceSize)st->size, clen - off);
-                    std::memcpy(st->mapped, cp + off, n);
-                    VkCommandBufferBeginInfo bi2{
-                        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-                    bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                    vk_check(vkBeginCommandBuffer(ucb, &bi2), "vkBeginCommandBuffer");
-                    VkBufferCopy reg{0, off, n};
-                    vkCmdCopyBuffer(ucb, st->buf, b->buf, 1, &reg);
-                    vk_check(vkEndCommandBuffer(ucb), "vkEndCommandBuffer");
-                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-                    si.commandBufferCount = 1;
-                    si.pCommandBuffers = &ucb;
-                    vk_check(vkQueueSubmit(i.queue, 1, &si, ufence), "vkQueueSubmit");
-                    vk_check(vkWaitForFences(i.dev, 1, &ufence, VK_TRUE, UINT64_MAX),
-                             "vkWaitForFences");
-                    vk_check(vkResetFences(i.dev, 1, &ufence), "vkResetFences");
-                    vk_check(vkResetCommandBuffer(ucb, 0), "vkResetCommandBuffer");
+                {
+                    unsigned slice_idx = 0;
+                    for (VkDeviceSize off = 0; off < clen; off += st->size, ++slice_idx) {
+                        const unsigned slot = dbl_stage ? (slice_idx & 1u) : 0u;
+                        BufferImpl* ss = slot ? st_b : st;
+                        VkCommandBuffer& scb = slot ? ucb_b : ucb;
+                        VkFence& sfen = slot ? ufence_b : ufence;
+                        if (slot_pending[slot]) {
+                            vk_check(vkWaitForFences(i.dev, 1, &sfen, VK_TRUE, UINT64_MAX),
+                                     "vkWaitForFences");
+                            vk_check(vkResetFences(i.dev, 1, &sfen), "vkResetFences");
+                            slot_pending[slot] = false;
+                        }
+                        VkDeviceSize n =
+                            std::min<VkDeviceSize>((VkDeviceSize)ss->size, clen - off);
+                        std::memcpy(ss->mapped, cp + off, n);
+                        VkCommandBufferBeginInfo bi2{
+                            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                        bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                        vk_check(vkBeginCommandBuffer(scb, &bi2), "vkBeginCommandBuffer");
+                        VkBufferCopy reg{0, off, n};
+                        vkCmdCopyBuffer(scb, ss->buf, b->buf, 1, &reg);
+                        vk_check(vkEndCommandBuffer(scb), "vkEndCommandBuffer");
+                        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                        si.commandBufferCount = 1;
+                        si.pCommandBuffers = &scb;
+                        vk_check(vkQueueSubmit(i.queue, 1, &si, sfen), "vkQueueSubmit");
+                        slot_pending[slot] = true;
+                    }
+                    for (unsigned slot = 0; slot < 2; ++slot) {
+                        if (!slot_pending[slot]) continue;
+                        VkFence sfen = slot ? ufence_b : ufence;
+                        vk_check(vkWaitForFences(i.dev, 1, &sfen, VK_TRUE, UINT64_MAX),
+                                 "vkWaitForFences");
+                        vk_check(vkResetFences(i.dev, 1, &sfen), "vkResetFences");
+                        slot_pending[slot] = false;
+                    }
                 }
                 top->subs.push_back(b);
                 impl_->bufs.push_back(b);
