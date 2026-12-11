@@ -197,6 +197,13 @@ public:
     Buffer alloc(size_t bytes);                      // host-visible+coherent, zeroed
     Buffer alloc_staging(size_t bytes);              // host-RAM staging (fast memcpy in, DMA out); falls back to alloc()
     Buffer alloc_device(size_t bytes, bool vram_only = false);  // DEVICE_LOCAL, GPU-fill zeroed; .ptr=null
+    // Sub-view of an arena Buffer (wakeup #55): shares the arena VkBuffer;
+    // bindings resolve at off via BufferImpl::base_off. Views are unregistered:
+    // never free() them, never destroy the arena while views live.
+    Buffer arena_view(Buffer& arena, size_t off, size_t bytes);
+    // Cumulative end offset of each sub-chunk of an arena (1 entry if
+    // unchunked). Carve views so none straddles a bound in this list.
+    std::vector<size_t> arena_sub_bounds(Buffer& arena);
     // Zero-copy wrap of page-aligned host memory (VK_EXT_external_memory_host
     // or host-visible imported pointer). On asahi the UMA heap makes this the
     // Metal shared-storage equivalent. Falls back to alloc+copy when the

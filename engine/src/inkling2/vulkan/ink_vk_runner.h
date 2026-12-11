@@ -239,6 +239,7 @@ struct InkVulkanRunner {
     // 40 SWA visits -> ring [max_slots, swa_ring, 8, 128] FP16 per SWA visit
     // 8 Global visits -> linear [max_slots, max_ctx, 8, 128] FP16 per Global visit
     std::vector<vk::Buffer> kv_k;        // [48]
+    vk::Buffer kv_arena_, aux_arena_;  // wakeup #55 arenas backing kv_k/sc_* views
     std::vector<vk::Buffer> kv_v;        // [48]
     std::vector<int> visit_kv_stride;     // [48]: swa_ring for SWA, max_ctx for global
 
@@ -775,28 +776,73 @@ struct InkVulkanRunner {
 
         size_t kv_bytes_tot = 0, sc_bytes_tot = 0;
         const size_t kv_elem_bytes = kv_is_fp8 ? 1ul : sizeof(uint16_t);
+        // Arena carve (wakeup #55): one alloc per pool instead of ~480
+        // alloc_device calls (~0.46s of driver alloc latency). Views are
+        // offset bindings into kv_arena_/aux_arena_. Escape: INK_VK_NO_KV_ARENA=1.
+        const bool kv_arena_on = !std::getenv("INK_VK_NO_KV_ARENA");
+        const auto align256 = [](size_t x) { return (x + 255) & ~(size_t)255; };
+        size_t kv_off = 0, aux_off = 0;
+        if (kv_arena_on) {
+            size_t kv_tot = 0, aux_tot = 0;
+            for (int v = 0; v < c.n_visits; ++v) {
+                const int ip = c.phys_for_visit(v);
+                const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
+                kv_tot += 2 * align256((size_t)max_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes);
+                const size_t tkvb0 = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
+                const size_t sckv0 = (size_t)max_slots * 3 * (c.n_kv * c.head_dim) * sizeof(float);
+                const size_t scd0  = (size_t)max_slots * 3 * c.hidden * sizeof(float);
+                aux_tot += 2 * align256(tkvb0) + 2 * align256(sckv0) + 2 * align256(scd0)
+                         + 2 * align256(32ul * (c.n_kv * c.head_dim) * sizeof(float))
+                         + 2 * align256(32ul * c.hidden * sizeof(float));
+            }
+            kv_arena_ = cx->alloc_device(kv_tot + align256(2 * (size_t)max_slots * max_ctx * c.n_kv * c.head_dim * kv_elem_bytes));
+            aux_arena_ = cx->alloc_device(aux_tot + align256(2 * (size_t)max_slots * 3 * c.hidden * sizeof(float)));
+        }
+        std::vector<size_t> kv_bounds, aux_bounds;
+        if (kv_arena_on) { kv_bounds = cx->arena_sub_bounds(kv_arena_); aux_bounds = cx->arena_sub_bounds(aux_arena_); }
+        auto pad_to_bound = [](size_t& off, size_t bytes, const std::vector<size_t>& b) {
+            for (size_t end : b) if (off < end && off + bytes > end) { off = end; return; }
+        };
+        auto kv_view = [&](size_t n) { pad_to_bound(kv_off, n, kv_bounds); vk::Buffer r = cx->arena_view(kv_arena_, kv_off, n); kv_off += align256(n); return r; };
+        auto aux_view = [&](size_t n) { pad_to_bound(aux_off, n, aux_bounds); vk::Buffer r = cx->arena_view(aux_arena_, aux_off, n); aux_off += align256(n); return r; };
         for (int v = 0; v < c.n_visits; ++v) {
             const int ip = c.phys_for_visit(v);
             const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
             visit_kv_stride[v] = stride;
             const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes;
-                    kv_k[v] = cx->alloc_device(kvb);
-            kv_v[v] = cx->alloc_device(kvb);
             kv_bytes_tot += 2 * kvb;
             const size_t tkvb = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
-            tree_k[v] = cx->alloc_device(tkvb);
-            tree_v[v] = cx->alloc_device(tkvb);
-
             const size_t sc_kv = (size_t)max_slots * 3 * (c.n_kv * c.head_dim) * sizeof(float);
             const size_t sc_d  = (size_t)max_slots * 3 * c.hidden * sizeof(float);
-            sc_hist_k[v]    = cx->alloc_device(sc_kv);
-            sc_hist_v[v]    = cx->alloc_device(sc_kv);
-            sc_hist_attn[v] = cx->alloc_device(sc_d);
-            sc_hist_mlp[v]  = cx->alloc_device(sc_d);
-            sc_ring_k[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
-            sc_ring_v[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
-            sc_ring_attn[v] = cx->alloc_device(32ul * c.hidden * sizeof(float));
-            sc_ring_mlp[v]  = cx->alloc_device(32ul * c.hidden * sizeof(float));
+            if (kv_arena_on) {
+                kv_k[v] = kv_view(kvb);
+                kv_v[v] = kv_view(kvb);
+                tree_k[v] = aux_view(tkvb);
+                tree_v[v] = aux_view(tkvb);
+                sc_hist_k[v] = aux_view(sc_kv);
+                sc_hist_v[v] = aux_view(sc_kv);
+                sc_hist_attn[v] = aux_view(sc_d);
+                sc_hist_mlp[v] = aux_view(sc_d);
+                const size_t sck = 32ul * (c.n_kv * c.head_dim) * sizeof(float);
+                const size_t scdd = 32ul * c.hidden * sizeof(float);
+                sc_ring_k[v] = aux_view(sck);
+                sc_ring_v[v] = aux_view(sck);
+                sc_ring_attn[v] = aux_view(scdd);
+                sc_ring_mlp[v] = aux_view(scdd);
+            } else {
+                kv_k[v] = cx->alloc_device(kvb);
+                kv_v[v] = cx->alloc_device(kvb);
+                tree_k[v] = cx->alloc_device(tkvb);
+                tree_v[v] = cx->alloc_device(tkvb);
+                sc_hist_k[v]    = cx->alloc_device(sc_kv);
+                sc_hist_v[v]    = cx->alloc_device(sc_kv);
+                sc_hist_attn[v] = cx->alloc_device(sc_d);
+                sc_hist_mlp[v]  = cx->alloc_device(sc_d);
+                sc_ring_k[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
+                sc_ring_v[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
+                sc_ring_attn[v] = cx->alloc_device(32ul * c.hidden * sizeof(float));
+                sc_ring_mlp[v]  = cx->alloc_device(32ul * c.hidden * sizeof(float));
+            }
             sc_bytes_tot += 2 * sc_kv + 2 * sc_d;
         }
         // one slot's short-conv snapshot (snapshot_slot / restore_slot) stages through this

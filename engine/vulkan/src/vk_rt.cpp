@@ -59,6 +59,7 @@ struct BufferImpl {
     uint32_t mem_type = UINT32_MAX; // memory type index for owned+imported mem
     bool pool_sub = false;          // mem is the shared spill pool: never freed here
     std::vector<BufferImpl*> subs;  // chunked wrap > maxStorageBufferRange
+    VkDeviceSize base_off = 0;      // arena_view: descriptor offset of this view
 };
 
 struct PipelineImpl {
@@ -1291,6 +1292,53 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
 // aperture) -- memcpy into the aperture runs ~3GB/s vs ~15GB/s into
 // RAM, and the DMA engine then reads RAM at PCIe speed. Falls back
 // to alloc() when no suitable RAM type exists (UMA stacks).
+Buffer Context::arena_view(Buffer& arena, size_t off, size_t bytes) {
+    BufferImpl* ai = (BufferImpl*)arena.handle;
+    if (!ai)
+        fatal("arena_view", "null arena");
+    // Resolve the view start to (sub impl, local offset), mirroring run_graph's
+    // chunked resolve: a chunk-halved/mirrored arena has several VkBuffers.
+    BufferImpl* base = ai;
+    VkDeviceSize local = (VkDeviceSize)off;
+    if (arena.chunks && !arena.chunks->empty()) {
+        size_t idx = arena.stride ? off / arena.stride : 0;
+        if (idx >= arena.chunks->size())
+            fatal("arena_view", "view past arena end");
+        base = (BufferImpl*)(*arena.chunks)[idx];
+        local = (VkDeviceSize)(off - idx * arena.stride);
+        if (local + bytes > base->size)
+            fatal("arena_view", "view straddles sub-chunk bound (pad carve to arena_sub_bounds)");
+    } else {
+        if (!ai->buf || off + bytes > ai->size)
+            fatal("arena_view", "view past arena end");
+    }
+    BufferImpl* v = new BufferImpl;
+    v->buf = base->buf;
+    v->mem = VK_NULL_HANDLE;
+    v->pool_sub = true;  // shared mem: free() must never release it
+    v->base_off = local;
+    v->size = local + (VkDeviceSize)bytes;  // binding range = size - local
+    Buffer r;
+    r.handle = v;
+    r.bytes = bytes;
+    return r;
+}
+
+std::vector<size_t> Context::arena_sub_bounds(Buffer& arena) {
+    std::vector<size_t> out;
+    BufferImpl* ai = (BufferImpl*)arena.handle;
+    if (arena.chunks && !arena.chunks->empty()) {
+        size_t acc = 0;
+        for (void* cp : *arena.chunks) {
+            acc += (size_t)((BufferImpl*)cp)->size;
+            out.push_back(acc);
+        }
+    } else if (ai) {
+        out.push_back((size_t)ai->size);
+    }
+    return out;
+}
+
 Buffer Context::alloc_staging(size_t bytes) {
     Impl& i = *impl_;
     BufferImpl* b = new BufferImpl;
@@ -2862,7 +2910,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
         auto resolve = [](const Buffer* b, size_t off,
                           const BufferImpl*& impl, VkDeviceSize& local) {
             impl = (const BufferImpl*)b->handle;
-            local = off;
+            local = off + impl->base_off;
             if (b->chunks && !b->chunks->empty()) {
                 size_t idx = b->stride ? off / b->stride : 0;
                 if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
