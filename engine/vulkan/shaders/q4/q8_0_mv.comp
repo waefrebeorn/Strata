@@ -1,0 +1,55 @@
+// q8_0_mv.comp - Q8_0 matvec (M=1) for Qwen4 small dense weights (ty8:
+// hc down_inject [8192,260], router gate_inp [2048,256], eq 232 tensors).
+// One thread per output row. Block = 34 bytes / 32 elems: d(fp16) + qs[32]
+// int8; value = d * qs[j]. Packed word loads (8 bytes per get64-ish pair).
+// Buffers: W, X f32, Y f32 * out_scale (push float; HC folds 1/hc here).
+// Push {n_in, rows, out_scale}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint n_in; uint rows; float out_scale; } pc;
+
+uint byte_at(uint idx) {
+    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+float half_at(uint byte_idx) {
+    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
+    return unpackHalf2x16(word).x;
+}
+uint get32(uint byteoff) {
+    const uint wi = byteoff >> 2u;
+    const uint sh = (byteoff & 3u) * 8u;
+    if (sh == 0u) return w[wi];
+    return (w[wi] >> sh) | (w[wi + 1u] << (32u - sh));
+}
+float s8(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
+
+void main() {
+    const uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.rows) return;
+    const uint nb = pc.n_in / 32u;
+    const uint base = row * nb * 34u;
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; ++b) {
+        const uint blk = base + b * 34u;
+        const float d = half_at(blk);
+        const uint xbase = b * 32u;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint pair[2];
+            pair[0] = get32(blk + 2u + g * 8u);
+            pair[1] = get32(blk + 6u + g * 8u);
+            for (uint h = 0u; h < 2u; ++h) {
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint qb = (pair[h] >> (k * 8u)) & 0xFFu;
+                    acc += d * s8(qb) * x[xbase + g * 8u + h * 4u + k];
+                }
+            }
+        }
+    }
+    y[row] = acc * pc.out_scale;
+}
