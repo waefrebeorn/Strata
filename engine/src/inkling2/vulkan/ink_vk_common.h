@@ -1222,13 +1222,26 @@ struct InkVulkanModel {
 
         // 4. Stream native lossless GGUF_RAW (or transcode exotic quants) in parallel directly into base + sec4_off
         const int n_threads = ink2::transcode::default_transcode_threads();
+        std::atomic<long long> dbg_read_ns{0}, dbg_memcpy_ns{0};
+        const double _loop_t0 = vk::now_s();
         bool ok = ink2::transcode::parallel_run(n_total, n_threads, [&](size_t gid, std::string& lerr) -> bool {
             const size_t di = dir_idx_by_gid[gid];
             if (di == (size_t)-1) return true;
             std::vector<uint8_t> body;
             uint32_t dn_off = experts[gid].dn_off;
             uint8_t gu_code = experts[gid].gu_code, dn_code = experts[gid].dn_code;
+            const double _rt0 = vk::now_s();
             if (keep_native[gid]) {
+                // Span path (wakeup #68): fill the arena slot directly --
+                // one faulting pass instead of vector zero-fill + 2 copies.
+                size_t written = 0;
+                uint8_t* slot = base + sec4_off + experts[gid].body_off;
+                if (mf.read_expert_body_into(di, slot, plan_body_bytes[gid], written, lerr)) {
+                    dbg_read_ns += (long long)((vk::now_s() - _rt0) * 1e9);
+                    plan_body_bytes[gid] = written;
+                    return true;
+                }
+                body.clear();
                 if (!mf.read_expert_body(di, body, lerr)) return false;
             } else {
                 if (!ink2::transcode::read_or_transcode_expert(mf, di, body, dn_off, gu_code, dn_code, lerr)) {
@@ -1239,7 +1252,10 @@ struct InkVulkanModel {
                 lerr = "expert body exceeded planned arena slot";
                 return false;
             }
+            dbg_read_ns += (long long)((vk::now_s() - _rt0) * 1e9);
+            { const double _mt0 = vk::now_s();
             std::memcpy(base + sec4_off + experts[gid].body_off, body.data(), body.size());
+            dbg_memcpy_ns += (long long)((vk::now_s() - _mt0) * 1e9); }
             experts[gid].dn_off = dn_off;
             experts[gid].gu_code = gu_code;
             experts[gid].dn_code = dn_code;
@@ -1268,7 +1284,7 @@ struct InkVulkanModel {
                 if (FILE* f = std::fopen(dp, "wb")) { std::fwrite(bp, 1, plan_body_bytes[gid], f); std::fclose(f); }
         }
         if (!ok) return false;
-        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert memcpy %.2fs\n", vk::now_s() - t0);
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert memcpy %.2fs (wall %.2fs, read %.2fs, memcpy %.2fs, threads=%d)\n", vk::now_s() - t0, vk::now_s() - _loop_t0, dbg_read_ns.load() / 1e9 / n_threads, dbg_memcpy_ns.load() / 1e9 / n_threads, n_threads);
         // 5. Wrap zero-copy in Vulkan buffer(s) + upload descriptors & pre-oriented tables
         if (sec1_early_thr.joinable()) sec1_early_thr.join();
         if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;

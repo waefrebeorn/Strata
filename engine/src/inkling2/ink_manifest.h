@@ -536,6 +536,18 @@ struct InkModelFile {
         return rd.read_expert_body(dir_index, out, err);
     }
 
+    // Zero-copy variant (wakeup #68): write the expert body straight into a
+    // caller span (the load arena slot). Returns false for non-GGUF sources
+    // (caller falls back to the vector path). Span must be >= body size;
+    // bytes not covered by the body layout are NOT zeroed by the fill --
+    // arena slots are fresh ANON pages (kernel-zeroed), which matches the
+    // old assign(...,0) semantics for this caller.
+    bool read_expert_body_into(size_t dir_index, uint8_t* dst, size_t dst_cap, size_t& written, std::string& err) const {
+        if (kind == ModelSourceKind::Gguf && gguf_adapter)
+            return gguf_adapter->read_expert_body_span(dir_index, m.c.n_experts, dst, dst_cap, written, err);
+        return false;
+    }
+
     bool verify_sections(std::string& err, bool verify_section4 = true) const {
         if (kind != ModelSourceKind::Strata) return true;  // safetensors/GGUF verified via header/bounds at open
         std::vector<uint8_t> chunk(8 * 1024 * 1024);
