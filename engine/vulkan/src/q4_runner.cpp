@@ -155,13 +155,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -705,6 +705,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_edn2 = A((size_t)(M * KUSE + 4096) * NE * 4);  // expert-major dn rows before scatter
         pf_Ae = A((size_t)(M * KUSE + 4096) * NE); pf_SXe = A((size_t)(M * KUSE + 4096) * (NE / 32) * 4);
         pf_gtab = A(4096 * 16);
+        pf_cnt = A(1024); pf_cur = A(1024); pf_pst = A(1024); pf_nmeta = A(16);
         pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
         std::memset(pf_A.ptr, 0, pf_A.bytes);
         std::memset(pf_SX.ptr, 0, pf_SX.bytes);
@@ -938,10 +939,10 @@ int Runner::prefill(const int32_t* toks, int M_) {
         {   vk::Dispatch d; d.p = &pipe["moe_route"];
             d.args = {vk::Arg::B(pf_logits), vk::Arg::B(pf_idx), vk::Arg::B(pf_wsel), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
             d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256; run1(d); }
-        flushsync();  // host reads all idx/wsel; pf_block zeroed below on idle GPU
+        {   vk::Dispatch d; d.p = &pipe["fill_zero"];  // pf_block wacc accumulator zero (leg59: GPU, no sync)
+            d.args = {vk::Arg::B(pf_block), vk::Arg::V(M * NE / 4)};
+            d.grid[0] = (M * NE / 4 + 255) / 256; d.tg[0] = 256; run1(d); }
         if (std::getenv("PF_PHASE")) pf_mark2(2);
-        std::memset(pf_block.ptr, 0, (size_t)M * NE * 4);
-        const uint32_t* eidx = pf_idx.as<uint32_t>();
         {
             const q4gguf::Tensor* tg_all = T(blk(il, "ffn_gate_exps.weight"));
             const q4gguf::Tensor* tu_all = T(blk(il, "ffn_up_exps.weight"));
@@ -957,37 +958,26 @@ int Runner::prefill(const int32_t* toks, int M_) {
             // expert (groups padded to 16 rows), ONE batched MMV per matmul
             // over expert-major rows -> same-expert weights stay L2-hot.
             const uint32_t NP = M * KUSE;
-            uint32_t NPpad = 0;
-            uint32_t cnt[NEXP] = {};
-            uint32_t start[NEXP] = {};
-            {
-                const uint32_t* eidx = pf_idx.as<uint32_t>();
-                for (uint32_t pp = 0; pp < NP; ++pp) ++cnt[eidx[pp] % NEXP];
-                for (uint32_t e = 0; e < NEXP; ++e) { start[e] = NPpad; NPpad += cnt[e] ? ((cnt[e] + 15) & ~15u) : 0; }
-                uint32_t* eo = pf_eorder.as<uint32_t>();
-                uint32_t* osc = pf_osc.as<uint32_t>();
-                uint32_t* tokof = pf_tokof.as<uint32_t>();
-                uint32_t cur[NEXP]; for (uint32_t e = 0; e < NEXP; ++e) cur[e] = start[e];
-                for (uint32_t t = 0; t < M; ++t)
-                    for (uint32_t k = 0; k < KUSE; ++k) {
-                        const uint32_t pp = t * KUSE + k;
-                        const uint32_t e = eidx[pp] % NEXP;
-                        const uint32_t pos = cur[e]++;
-                        eo[pos] = e; osc[pos] = pp; tokof[pos] = t;
-                    }
-                for (uint32_t e = 0; e < NEXP; ++e)
-                    for (uint32_t pos = start[e] + cnt[e]; pos < start[e] + ((cnt[e] + 15) & ~15u); ++pos) {
-                        eo[pos] = e; osc[pos] = 0xFFFFFFFFu; tokof[pos] = cnt[e] ? tokof[start[e]] : 0;
-                    }
-            }
-            uint32_t nent = 0;
-            {   uint32_t* gt = pf_gtab.as<uint32_t>();
-                for (uint32_t e = 0; e < NEXP; ++e)
-                    for (uint32_t off = 0; off < cnt[e]; off += 16) {
-                        gt[nent * 4 + 0] = e; gt[nent * 4 + 1] = start[e] + off;
-                        gt[nent * 4 + 2] = cnt[e] - off < 16 ? cnt[e] - off : 16; gt[nent * 4 + 3] = 0; ++nent;
-                    }
-            }
+            const uint32_t NPpad = NP + 3840;  // row bound: real padded total <= NP + 15*256
+            const uint32_t nent_b = NP / 16 + 256;  // slice-entry bound
+            {   vk::Dispatch d; d.p = &pipe["fill_zero"];
+                d.args = {vk::Arg::B(pf_cnt), vk::Arg::V(64u)};
+                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["fill_zero"];
+                d.args = {vk::Arg::B(pf_gtab), vk::Arg::V(nent_b)};
+                d.grid[0] = (nent_b + 255) / 256; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["sort_hist"];
+                d.args = {vk::Arg::B(pf_idx), vk::Arg::B(pf_cnt), vk::Arg::V(NP)};
+                d.grid[0] = (NP + 255) / 256; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["sort_scan"];
+                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_cur), vk::Arg::B(pf_pst), vk::Arg::B(pf_gtab), vk::Arg::B(pf_nmeta)};
+                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["sort_scatter"];
+                d.args = {vk::Arg::B(pf_idx), vk::Arg::B(pf_cur), vk::Arg::B(pf_eorder), vk::Arg::B(pf_osc), vk::Arg::B(pf_tokof), vk::Arg::V(NP), vk::Arg::V(KUSE)};
+                d.grid[0] = (NP + 255) / 256; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["sort_pad"];
+                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_tokof), vk::Arg::B(pf_osc), vk::Arg::B(pf_eorder), vk::Arg::B(pf_nmeta), vk::Arg::V(NPpad)};
+                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
             {   vk::Dispatch d; d.p = &pipe["gather_idx_rows"];
                 d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gx), vk::Arg::V(NE)};
                 d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NPpad; d.tg[0] = 256; run1(d); }
@@ -1005,12 +995,12 @@ int Runner::prefill(const int32_t* toks, int M_) {
             auto gemm_all = [&](const char* kern, vk::Buffer& Ws, vk::Buffer& Yb,
                                 uint32_t N, uint32_t K, uint32_t bscr_per) {
                 const uint32_t gx = (N + 127) / 128;
-                const size_t need = (size_t)nent * gx * bscr_per;
+                const size_t need = (size_t)nent_b * gx * bscr_per;
                 if (need > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need); pf_bscr_cap = pf_BSCR.bytes; }
                 vk::Dispatch d; d.p = &pipe[kern];
                 d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(Yb), vk::Arg::B(pf_BSCR), vk::Arg::B(pf_gtab),
                           vk::Arg::V(N), vk::Arg::V(K)};
-                d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent; d.tg[0] = 256; run1(d);
+                d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent_b; d.tg[0] = 256; run1(d);
             };
             if (pf_exact) {
             gemv_x(pf_expg[il % 2], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);

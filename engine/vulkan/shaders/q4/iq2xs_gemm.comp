@@ -295,12 +295,17 @@ shared int32_t tmps[2048];
 uint rdbyte(uint byteidx) {
     return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
 }
+uint word_at(uint byteidx) {  // byteidx multiple of 4
+    return w4[byteidx >> 4u][(byteidx >> 2u) & 3u];
+}
 uint get32(uint byteoff) {
-    return rdbyte(byteoff) | (rdbyte(byteoff + 1u) << 8u) | (rdbyte(byteoff + 2u) << 16u) | (rdbyte(byteoff + 3u) << 24u);
+    const uint base = byteoff & ~3u;
+    const uint sh = (byteoff & 3u) * 8u;
+    const uint w0 = word_at(base);
+    return sh == 0u ? w0 : ((w0 >> sh) | (word_at(base + 4u) << (32u - sh)));
 }
 float half_at(uint byteidx) {
-    uint word = rdbyte(byteidx) | (rdbyte(byteidx + 1u) << 8u);
-    return unpackHalf2x16(word).x;
+    return unpackHalf2x16(get32(byteidx) & 0xFFFFu).x;
 }
 
 void main() {
@@ -310,6 +315,7 @@ void main() {
     const uint grp_e = gtab[gl_WorkGroupID.z].x;
     const uint arow = gtab[gl_WorkGroupID.z].y;
     const uint rows16 = gtab[gl_WorkGroupID.z].z;
+    if (rows16 == 0u) return;
     const uint nb = pc.K >> 8u;
     const uint ng = pc.K >> 5u;
     const uint gxmax = (pc.N + 127u) >> 7u;

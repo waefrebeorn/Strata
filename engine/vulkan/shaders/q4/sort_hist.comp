@@ -1,0 +1,11 @@
+// sort_hist.comp - CNT[idx[p]]++ for p<np (expert ids < 256 by construction).
+#version 450
+#extension GL_EXT_shader_atomic_int : enable
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer IDX { uint idx[]; };
+layout(set = 0, binding = 1) buffer CNT { uint cnt[]; };
+layout(push_constant) uniform PC { uint np; } pc;
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p < pc.np) atomicAdd(cnt[idx[p]], 1u);
+}

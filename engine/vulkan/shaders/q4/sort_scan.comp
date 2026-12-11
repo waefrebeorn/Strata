@@ -1,0 +1,23 @@
+// sort_scan.comp - single WG: thread 0 computes padded starts (CUR/PST),
+// GTAB slice entries {expert,start,rows16<=16}, NMETA {np_pad, nent}.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer CNT { uint cnt[]; };
+layout(set = 0, binding = 1) buffer CUR { uint cur[]; };
+layout(set = 0, binding = 2) buffer PST { uint pst[]; };
+layout(set = 0, binding = 3) buffer GTAB { uvec4 gtab[]; };
+layout(set = 0, binding = 4) buffer NMETA { uint nmeta[]; };
+void main() {
+    if (gl_LocalInvocationID.x != 0u) return;
+    uint pos = 0u, nent = 0u;
+    for (uint e = 0u; e < 256u; ++e) {
+        pst[e] = pos; cur[e] = pos;
+        const uint c = cnt[e];
+        for (uint off = 0u; off < c; off += 16u) {
+            uint rows = c - off; if (rows > 16u) rows = 16u;
+            gtab[nent] = uvec4(e, pos + off, rows, 0u); ++nent;
+        }
+        pos += c != 0u ? ((c + 15u) & ~15u) : 0u;
+    }
+    nmeta[0] = pos; nmeta[1] = nent;
+}

@@ -1,0 +1,26 @@
+// sort_pad.comp - single WG: per-expert pad gaps + tail [nmeta0, bound).
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer CNT { uint cnt[]; };
+layout(set = 0, binding = 1) readonly buffer PST { uint pst[]; };
+layout(set = 0, binding = 2) buffer TOK { uint tok[]; };
+layout(set = 0, binding = 3) buffer OSC { uint osc[]; };
+layout(set = 0, binding = 4) buffer EORD { uint eord[]; };
+layout(set = 0, binding = 5) readonly buffer NMETA { uint nmeta[]; };
+layout(push_constant) uniform PC { uint bound; } pc;
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    if (t < 256u) {
+        const uint c = cnt[t];
+        const uint s = pst[t];
+        const uint tk = c != 0u ? tok[s] : 0u;
+        for (uint p = s + c; p < s + ((c + 15u) & ~15u); ++p) {
+            eord[p] = t; osc[p] = 0xFFFFFFFFu; tok[p] = tk;
+        }
+    }
+    barrier();
+    const uint n0 = nmeta[0];
+    for (uint p = t; p < pc.bound; p += 256u) {
+        if (p >= n0) { eord[p] = 0u; osc[p] = 0xFFFFFFFFu; tok[p] = 0u; }
+    }
+}

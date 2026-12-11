@@ -1,0 +1,17 @@
+// sort_scatter.comp - pos = atomicAdd(CUR+expert); EORD/OSC/TOK[pos] = ...
+#version 450
+#extension GL_EXT_shader_atomic_int : enable
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer IDX { uint idx[]; };
+layout(set = 0, binding = 1) buffer CUR { uint cur[]; };
+layout(set = 0, binding = 2) buffer EORD { uint eord[]; };
+layout(set = 0, binding = 3) buffer OSC { uint osc[]; };
+layout(set = 0, binding = 4) buffer TOK { uint tok[]; };
+layout(push_constant) uniform PC { uint np; uint kuse; } pc;
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.np) return;
+    const uint e = idx[p];
+    const uint pos = atomicAdd(cur[e], 1u);
+    eord[pos] = e; osc[pos] = p; tok[pos] = p / pc.kuse;
+}

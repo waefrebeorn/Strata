@@ -1,0 +1,9 @@
+// fill_zero.comp - buf[0..4n) = 0 (uvec4 stores). Push {n4}.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer B { uvec4 buf[]; };
+layout(push_constant) uniform PC { uint n4; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n4) buf[i] = uvec4(0u);
+}
