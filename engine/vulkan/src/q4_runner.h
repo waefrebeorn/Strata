@@ -1,0 +1,66 @@
+// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
+// per-token expert staging from mmap, sequential tape of the gated q4
+// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
+// order mirror wubu_qwen4_layer.c exactly; PLE mirrors the CPU tool
+// (empty predecessor history). Positional limit: the CPU reference itself
+// refuses pos>=16 (indexer unwired), so parity is only claimed there.
+#pragma once
+
+#include "q4_gguf.h"
+#include "vk_rt.h"
+
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace q4run {
+
+struct Runner {
+    vk::Context ctx;
+    q4gguf::Model model;
+    std::vector<void*> shard_base;  // mmap bases (page-aligned file starts)
+    std::unordered_map<std::string, vk::Buffer> dev;
+    std::unordered_map<std::string, vk::Pipeline> pipe;
+    int nlay = 40;
+    uint32_t pos = 0;
+    uint32_t cap = 4096;  // KV cache capacity (attn layers)
+
+    // scratch / activations (device, host-visible)
+    vk::Buffer streams, xn, loinj, gatebuf, mixed, inject, block;
+    vk::Buffer qkvz, qkv, zbuf, ba, ybuf, yout;
+    vk::Buffer qg, qq, gtbuf, kbuf, vbuf, attnout;
+    vk::Buffer logits, idxbuf, wselbuf, eg, eu, edn, sgbuf, idbuf, emb1;
+    vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
+    vk::Buffer exp_gu, exp_dn;  // expert staging
+    vk::Buffer pval, pidx, outidx, outval;
+    std::vector<vk::Buffer> conv_state, delta_state, kcache, vcache;
+
+    bool init(const std::vector<std::string>& shards, int nlay_, std::string* err);
+    void reset_state();  // zero conv/delta/KV/PLE histories, pos=0 (ladder tests)
+    // One decode token. Returns next-token id when nlay==40, else -1.
+    int step(int32_t tok);
+    const float* streams_ptr() const { return streams.as<float>(); }
+
+private:
+    const q4gguf::Tensor* T(const std::string& name) const;
+    const uint8_t* bytes(const std::string& name) const;
+    vk::Buffer& DW(const std::string& name);  // dense-uploaded tensor
+    void gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
+              uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0);
+    void hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head);
+    void run1(vk::Dispatch& d) {
+        if (std::getenv("Q4RUN_PROFILE")) {
+            auto t0 = std::chrono::steady_clock::now();
+            ctx.run({d});
+            prof_run_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            ++prof_nd;
+        } else ctx.run({d});
+    }
+    double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
+};
+
+}  // namespace q4run

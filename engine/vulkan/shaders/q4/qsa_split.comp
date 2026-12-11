@@ -1,0 +1,22 @@
+// qsa_split.comp - deinterleave attn_q output: per head, first hd = q,
+// second hd = gate. QG f32 [n_head][2*hd] -> Q f32 [n_head][hd], GT same.
+// Thread per element of Q. Buffers: QG in, Q out, GT out. Push {n_head, hd}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer QG { float qg[]; };
+layout(set = 0, binding = 1) writeonly buffer Q { float q[]; };
+layout(set = 0, binding = 2) writeonly buffer GT { float gt[]; };
+
+layout(push_constant) uniform PC { uint n_head; uint hd; } pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n_head * pc.hd) return;
+    const uint h = idx / pc.hd;
+    const uint i = idx - h * pc.hd;
+    const uint base = h * 2u * pc.hd;
+    q[idx] = qg[base + i];
+    gt[idx] = qg[base + pc.hd + i];
+}

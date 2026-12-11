@@ -149,6 +149,11 @@ bool Model::load(const std::vector<std::string>& paths, std::string* err) {
             tensors.push_back(t);
         }
         if (!c.ok) { if (err) *err = "tensor-info parse overrun in " + paths[shard]; return false; }
+        // GGUF: tensor offsets are relative to the data section, which begins
+        // after the tensor infos, aligned. (data_start above was provisional.)
+        const uint64_t real_start = ((uint64_t)(c.p - buf.data()) + align - 1) / align * align;
+        for (auto& t : tensors)
+            if (t.shard == shard) t.file_off += (real_start - data_start);
     }
     return true;
 }

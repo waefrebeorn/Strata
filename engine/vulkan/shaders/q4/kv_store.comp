@@ -1,0 +1,22 @@
+// kv_store.comp - scatter current K/V vectors into the KV cache at pos.
+// Cache layout [cap][n_kv][hd]. Thread per (kv, i). Buffers: KCUR f32
+// [n_kv][hd], VCUR f32, KCACHE f32 in/out, VCACHE f32 in/out.
+// Push {n_kv, hd, pos}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer KCUR { float kc_[]; };
+layout(set = 0, binding = 1) readonly buffer VCUR { float vc_[]; };
+layout(set = 0, binding = 2) buffer KCACHE { float kcache[]; };
+layout(set = 0, binding = 3) buffer VCACHE { float vcache[]; };
+
+layout(push_constant) uniform PC { uint n_kv; uint hd; uint pos; } pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n_kv * pc.hd) return;
+    const uint dst = pc.pos * pc.n_kv * pc.hd + idx;
+    kcache[dst] = kc_[idx];
+    vcache[dst] = vc_[idx];
+}

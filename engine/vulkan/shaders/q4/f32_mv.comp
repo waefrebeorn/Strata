@@ -1,0 +1,21 @@
+// f32_mv.comp - F32 weight x F32 activation matvec (router gate_inp).
+// Thread per row. Buffers: W f32 [rows][n_in], X f32 [n_in], OUT f32.
+// Push {n_in, rows}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
+
+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+
+void main() {
+    const uint r = gl_GlobalInvocationID.x;
+    if (r >= pc.rows) return;
+    const uint base = r * pc.n_in;
+    float acc = 0.0;
+    for (uint j = 0u; j < pc.n_in; ++j) acc += w[base + j] * x[j];
+    o[r] = acc;
+}
