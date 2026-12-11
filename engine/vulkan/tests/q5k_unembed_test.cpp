@@ -74,7 +74,7 @@ int main() {
 
     const uint32_t D = 2048, rows = 1000;
     const uint32_t row_bytes = (D / 256) * 176;
-    const uint32_t tiles = (rows + 255) / 256;
+    const uint32_t tiles = (rows + 7) / 8;
     std::vector<uint8_t> W((size_t)rows * row_bytes);
     for (auto& b : W) b = rng_byte();
     for (size_t blk = 0; blk < (size_t)rows * (D / 256); ++blk) {

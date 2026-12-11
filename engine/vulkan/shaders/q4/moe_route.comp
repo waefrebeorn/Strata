@@ -47,20 +47,18 @@ void main() {
         // probs[] holds exp(logit-max); selection on prob == on exp (monotone).
         float wsel[8];
         uint sel[8];
+        float ws = 0.0;
         for (uint s = 0u; s < pc.k; ++s) {
             float best = -1.0;
             uint bi = 0u;
             for (uint i = 0u; i < pc.n_exp; ++i) {
-                bool used = false;
-                for (uint u = 0u; u < s; ++u) if (sel[u] == i) used = true;
-                if (used) continue;
                 if (probs[i] > best) { best = probs[i]; bi = i; }
             }
             sel[s] = bi;
             wsel[s] = best * inv;
+            probs[bi] = -1.0;  // exclude from later rounds (was: inner used-scan, serializes)
+            ws += wsel[s];
         }
-        float ws = 0.0;
-        for (uint s = 0u; s < pc.k; ++s) ws += wsel[s];
         float winv = 1.0 / ws;
         for (uint s = 0u; s < pc.k; ++s) {
             idx[s] = sel[s];

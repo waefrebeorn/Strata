@@ -1,10 +1,8 @@
-// q5k_logits.comp - Q5_K unembed tile partials for Qwen4 argmax.
-// One workgroup (256 threads) per 256-row tile; thread = one vocab row.
-// Q5_K block = 176 bytes: d, dmin, scales[12] (get_scale_min_k4), qh[32],
-// qs[128] (+48). Value = d*s*q5 - dmin*m where q5 = nibble + 16*qh_bit;
-// qh bit for chunk c, element l: (qh[l] >> (2c)) & 1 (low half), (2c+1) (high).
+// q5k_logits.comp - Q5_K unembed tile partials for Qwen4 argmax (v2 warp-per-row).
+// 8 rows per workgroup (warp/row); lane owns 1 byte-column per chunk.
+// Q5_K block = 176 bytes: d, dmin, scales[12], qh[32], qs[128] (+48).
 // Writes per-tile partial (best value, best index; ties -> lowest index) to
-// OUT (float vals[tiles], uint idxs[tiles]). Push {D, rows}.
+// PVAL/PIDX. Push {D, rows}.
 #version 450
 
 layout(local_size_x = 256) in;
@@ -23,24 +21,21 @@ float half_at(uint byte_idx) {
     uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
     return unpackHalf2x16(word).x;
 }
-void scale_min(uint j, uint sc0, uint sc1, uint sc2, uint sc3, uint sc4, uint sc5, uint sc6, uint sc7, uint sc8, uint sc9, uint sc10, uint sc11, out uint d, out uint m) {
-    uint qq[12] = uint[12](sc0, sc1, sc2, sc3, sc4, sc5, sc6, sc7, sc8, sc9, sc10, sc11);
-    if (j < 4u) { d = qq[j] & 63u; m = qq[j + 4u] & 63u; }
-    else { d = (qq[j + 4u] & 0xFu) | ((qq[j - 4u] >> 6u) << 4u); m = (qq[j + 4u] >> 4u) | ((qq[j] >> 6u) << 4u); }
-}
 
-shared float sval[256];
-shared uint sidx[256];
+shared float red[256];
+shared float sval[8];
+shared uint sidx[8];
 
 void main() {
-    const uint tid = gl_LocalInvocationIndex;
-    const uint row = gl_WorkGroupID.x * 256u + tid;
-    float best = -1e30;
-    uint besti = row;
-    if (row < pc.rows) {
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const bool live = row < pc.rows;
+    float acc = 0.0;
+    if (live) {
         const uint nb = pc.D / 256u;
         const uint base = row * nb * 176u;
-        float acc = 0.0;
         for (uint b = 0u; b < nb; ++b) {
             const uint blk = base + b * 176u;
             const float d = half_at(blk);
@@ -50,45 +45,62 @@ void main() {
                 uint word = w[(blk >> 2u) + 1u + i];
                 for (uint k = 0u; k < 4u; ++k) sarr[i * 4u + k] = (word >> (k * 8u)) & 0xFFu;
             }
-            uint is = 0u;
             for (uint c = 0u; c < 4u; ++c) {
+                const uint is = 2u * c;
+                // scale_min(is) -> (s1,m1); scale_min(is+1) -> (s2,m2)
                 uint s1, m1, s2, m2;
-                scale_min(is, sarr[0], sarr[1], sarr[2], sarr[3], sarr[4], sarr[5], sarr[6], sarr[7], sarr[8], sarr[9], sarr[10], sarr[11], s1, m1);
-                scale_min(is + 1u, sarr[0], sarr[1], sarr[2], sarr[3], sarr[4], sarr[5], sarr[6], sarr[7], sarr[8], sarr[9], sarr[10], sarr[11], s2, m2);
+                {   const uint j = is;
+                    if (j < 4u) { s1 = sarr[j] & 63u; m1 = sarr[j + 4u] & 63u; }
+                    else { s1 = (sarr[j + 4u] & 0xFu) | ((sarr[j - 4u] >> 6u) << 4u);
+                           m1 = (sarr[j + 4u] >> 4u) | ((sarr[j] >> 6u) << 4u); }
+                }
+                {   const uint j = is + 1u;
+                    if (j < 4u) { s2 = sarr[j] & 63u; m2 = sarr[j + 4u] & 63u; }
+                    else { s2 = (sarr[j + 4u] & 0xFu) | ((sarr[j - 4u] >> 6u) << 4u);
+                           m2 = (sarr[j + 4u] >> 4u) | ((sarr[j] >> 6u) << 4u); }
+                }
                 const float d1 = d * float(s1), m1v = dmin * float(m1);
                 const float d2 = d * float(s2), m2v = dmin * float(m2);
-                const uint bq = blk + 48u + c * 32u;
-                const uint xbase = b * 256u + c * 64u;
-                float a0 = 0.0, a1 = 0.0;
-                for (uint l = 0u; l < 32u; ++l) {
-                    const uint byte = byte_at(bq + l);
-                    const uint qhb = byte_at(blk + 16u + l);
-                    const float qlo = float(byte & 0xFu) + (((qhb >> (2u * c)) & 1u) != 0u ? 16.0 : 0.0);
-                    const float qhi = float(byte >> 4u) + (((qhb >> (2u * c + 1u)) & 1u) != 0u ? 16.0 : 0.0);
-                    a0 += (d1 * qlo - m1v) * x[xbase + l];
-                    a1 += (d2 * qhi - m2v) * x[xbase + 32u + l];
-                }
-                acc += a0 + a1;
-                is += 2u;
+                const uint byte = byte_at(blk + 48u + c * 32u + lane);
+                const uint qhb = byte_at(blk + 16u + lane);
+                const float qlo = float(byte & 0xFu) + (((qhb >> (2u * c)) & 1u) != 0u ? 16.0 : 0.0);
+                const float qhi = float(byte >> 4u) + (((qhb >> (2u * c + 1u)) & 1u) != 0u ? 16.0 : 0.0);
+                acc += (d1 * qlo - m1v) * x[b * 256u + c * 64u + lane];
+                acc += (d2 * qhi - m2v) * x[b * 256u + c * 64u + 32u + lane];
             }
         }
-        best = acc;
     }
-    sval[tid] = best;
-    sidx[tid] = row;
+    red[t] = acc;
     barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            float rv = sval[tid + stride];
-            uint ri = sidx[tid + stride];
-            if (rv > sval[tid] || (rv == sval[tid] && ri < sidx[tid])) {
-                sval[tid] = rv;
-                sidx[tid] = ri;
-            }
-        }
-        barrier();
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u) {
+        sval[warp] = live ? red[t] + red[t + 1u] : -1e30;
+        sidx[warp] = row;
     }
-    if (tid == 0u) {
+    barrier();
+    if (t < 4u) {
+        if (sval[t + 4u] > sval[t] || (sval[t + 4u] == sval[t] && sidx[t + 4u] < sidx[t])) {
+            sval[t] = sval[t + 4u]; sidx[t] = sidx[t + 4u];
+        }
+    }
+    barrier();
+    if (t < 2u) {
+        if (sval[t + 2u] > sval[t] || (sval[t + 2u] == sval[t] && sidx[t + 2u] < sidx[t])) {
+            sval[t] = sval[t + 2u]; sidx[t] = sidx[t + 2u];
+        }
+    }
+    barrier();
+    if (t == 0u) {
+        if (sval[1] > sval[0] || (sval[1] == sval[0] && sidx[1] < sidx[0])) {
+            sval[0] = sval[1]; sidx[0] = sidx[1];
+        }
         pval[gl_WorkGroupID.x] = sval[0];
         pidx[gl_WorkGroupID.x] = sidx[0];
     }

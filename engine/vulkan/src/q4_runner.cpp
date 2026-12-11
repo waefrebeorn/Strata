@@ -562,7 +562,7 @@ int Runner::step(int32_t tok) {
     // head
     hc_mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true);
     const uint32_t ROWS = 248320;
-    const uint32_t tiles = (ROWS + 255) / 256;
+    const uint32_t tiles = (ROWS + 7) / 8;
     {   vk::Dispatch d; d.p = &pipe["q5k_logits"];
         d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(mixed), vk::Arg::B(pval), vk::Arg::B(pidx),
                   vk::Arg::V(NE), vk::Arg::V(ROWS)};
