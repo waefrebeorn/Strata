@@ -3018,8 +3018,8 @@ struct InkVulkanRunner {
                             d.p = &p_moe_gu_cm; d.indirect = nullptr;
                             d.grid[0] = 9; d.grid[1] = (uint32_t)(c.n_experts * 32); d.grid[2] = 1;
                         }
-                        if (M >= kMoePfMinM && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21 || layer_homog_gu[ip] == 22 || layer_homog_gu[ip] == 23) && M <= 2048 &&
-                            moe_reg_default_on()) {
+                        if (M >= 32 && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21 || layer_homog_gu[ip] == 22 || layer_homog_gu[ip] == 23) && M <= 2048 &&
+                            moe_reg_default_on()) {  // wakeup #41: M>=32 measured (p32 60.7->67.7, p64 62.7->74.6; M=16 wash, M<=8 decode slower)
                             // slice3m: Q8-stage activations, then register-reuse gu (IQ1_S layers)
                             vk::Dispatch qa;
                             qa.barrier = true;
@@ -3095,8 +3095,8 @@ struct InkVulkanRunner {
                             ds.push_back(std::move(qa));
                             d.p = &p_moe_dn_reg;  // indirect via b_moe_meta, same as situ dn
                         }
-                        if (M >= kMoePfMinM && layer_homog_dn[ip] == 20 &&
-                            moe_dnsh_default_on()) {
+                        if (M >= 32 && layer_homog_dn[ip] == 20 &&
+                            moe_dnsh_default_on()) {  // wakeup #41: M>=32 (p64 +3.4 ppts over REG alone)
                             // slice3m: exact situ dn math, h staged in shared (Q2_0 layers)
                             d.p = &p_moe_dn_sh;  // indirect via b_moe_meta, same as situ dn
                         }
