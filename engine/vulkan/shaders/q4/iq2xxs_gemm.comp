@@ -219,14 +219,16 @@ void main() {
                 const uint spb = (aux1 >> (14u * h + 7u)) & 0x7Fu;
                 const uint sga = (kstab[spa >> 2u] >> ((spa & 3u) * 8u)) & 0xFFu;
                 const uint sgb = (kstab[spb >> 2u] >> ((spb & 3u) * 8u)) & 0xFFu;
+                const uint gloa = gridLO[ea], ghia = gridHI[ea];
+                const uint glob = gridLO[eb], ghib = gridHI[eb];
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint gw = jj < 4u ? gridLO[ea] : gridHI[ea];
+                    const uint gw = jj < 4u ? gloa : ghia;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint gw = jj < 4u ? gridLO[eb] : gridHI[eb];
+                    const uint gw = jj < 4u ? glob : ghib;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);

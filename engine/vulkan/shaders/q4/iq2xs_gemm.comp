@@ -347,15 +347,17 @@ void main() {
                 const uint sa2 = qa >> 9u, sbx = qb >> 9u;
                 const uint sga = (kstab[sa2 >> 2u] >> ((sa2 & 3u) * 8u)) & 0xFFu;
                 const uint sgb = (kstab[sbx >> 2u] >> ((sbx & 3u) * 8u)) & 0xFFu;
+                const uint gloa = gridLO[qa & 511u], ghia = gridHI[qa & 511u];
+                const uint glob = gridLO[qb & 511u], ghib = gridHI[qb & 511u];
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint gw = jj < 4u ? gridLO[qa & 511u] : gridHI[qa & 511u];
+                    const uint gw = jj < 4u ? gloa : ghia;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[h * 4096u + (h * 16u + jj) * 128u + n] = int8_t(v);
                     bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint gw = jj < 4u ? gridLO[qb & 511u] : gridHI[qb & 511u];
+                    const uint gw = jj < 4u ? glob : ghib;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[h * 4096u + (h * 16u + 8u + jj) * 128u + n] = int8_t(v);

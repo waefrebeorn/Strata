@@ -186,14 +186,16 @@ deq = '''                const uint aux0 = get32(bb + 2u + ib * 8u);
                 const uint spb = (aux1 >> (14u * h + 7u)) & 0x7Fu;
                 const uint sga = (kstab[spa >> 2u] >> ((spa & 3u) * 8u)) & 0xFFu;
                 const uint sgb = (kstab[spb >> 2u] >> ((spb & 3u) * 8u)) & 0xFFu;
+                const uint gloa = gridLO[ea], ghia = gridHI[ea];
+                const uint glob = gridLO[eb], ghib = gridHI[eb];
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint gw = jj < 4u ? gridLO[ea] : gridHI[ea];
+                    const uint gw = jj < 4u ? gloa : ghia;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint gw = jj < 4u ? gridLO[eb] : gridHI[eb];
+                    const uint gw = jj < 4u ? glob : ghib;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);
@@ -213,15 +215,17 @@ deq = '''                const uint sb = rdbyte(bb + 66u + ib);
                 const uint sa2 = qa >> 9u, sbx = qb >> 9u;
                 const uint sga = (kstab[sa2 >> 2u] >> ((sa2 & 3u) * 8u)) & 0xFFu;
                 const uint sgb = (kstab[sbx >> 2u] >> ((sbx & 3u) * 8u)) & 0xFFu;
+                const uint gloa = gridLO[qa & 511u], ghia = gridHI[qa & 511u];
+                const uint glob = gridLO[qb & 511u], ghib = gridHI[qb & 511u];
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint gw = jj < 4u ? gridLO[qa & 511u] : gridHI[qa & 511u];
+                    const uint gw = jj < 4u ? gloa : ghia;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[h * 4096u + (h * 16u + jj) * 128u + n] = int8_t(v);
                     bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint gw = jj < 4u ? gridLO[qb & 511u] : gridHI[qb & 511u];
+                    const uint gw = jj < 4u ? glob : ghib;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[h * 4096u + (h * 16u + 8u + jj) * 128u + n] = int8_t(v);
@@ -243,9 +247,11 @@ deq = '''                const uint sb = rdbyte(bb + 74u + ib);
                 const uint gb = ((qs4 >> ((s0 + 1u) * 8u)) & 0xFFu) | ((qh << (6u - 2u * s0)) & 0x300u);
                 const uint sga = (signs4 >> (s0 * 8u)) & 0xFFu;
                 const uint sgb = (signs4 >> ((s0 + 1u) * 8u)) & 0xFFu;
+                const uint gloa = gridLO[ga], ghia = gridHI[ga];
+                const uint glob = gridLO[gb], ghib = gridHI[gb];
                 for (uint jj = 0u; jj < 8u; ++jj) {
                     const uint j = h * 16u + jj;
-                    const uint gw = jj < 4u ? gridLO[ga] : gridHI[ga];
+                    const uint gw = jj < 4u ? gloa : ghia;
                     const uint byte = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[h * 4096u + j * 128u + n] = int8_t(v);
@@ -253,7 +259,7 @@ deq = '''                const uint sb = rdbyte(bb + 74u + ib);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
                     const uint j = h * 16u + 8u + jj;
-                    const uint gw = jj < 4u ? gridLO[gb] : gridHI[gb];
+                    const uint gw = jj < 4u ? glob : ghib;
                     const uint byte = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[h * 4096u + j * 128u + n] = int8_t(v);
@@ -278,14 +284,15 @@ deq = '''                const uint aux = get32(bb + 66u + ib * 4u);
                 const uint a2 = (s0 < 2u) ? ((qs2 >> (s0 * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 2u) * 16u + 8u)) & 0xFFu);
                 const uint b1 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u)) & 0xFFu);
                 const uint b2 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u + 8u)) & 0xFFu);
+                const uint wa1 = grid3[a1], wa2 = grid3[a2], wb1 = grid3[b1], wb2 = grid3[b2];
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint w = jj < 4u ? grid3[a1] : grid3[a2];
+                    const uint w = jj < 4u ? wa1 : wa2;
                     const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint w = jj < 4u ? grid3[b1] : grid3[b2];
+                    const uint w = jj < 4u ? wb1 : wb2;
                     const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);

@@ -157,14 +157,15 @@ void main() {
                 const uint a2 = (s0 < 2u) ? ((qs2 >> (s0 * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 2u) * 16u + 8u)) & 0xFFu);
                 const uint b1 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u)) & 0xFFu);
                 const uint b2 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u + 8u)) & 0xFFu);
+                const uint wa1 = grid3[a1], wa2 = grid3[a2], wb1 = grid3[b1], wb2 = grid3[b2];
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint w = jj < 4u ? grid3[a1] : grid3[a2];
+                    const uint w = jj < 4u ? wa1 : wa2;
                     const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
-                    const uint w = jj < 4u ? grid3[b1] : grid3[b2];
+                    const uint w = jj < 4u ? wb1 : wb2;
                     const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);
