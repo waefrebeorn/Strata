@@ -1233,7 +1233,23 @@ struct InkVulkanModel {
         const int n_threads = ink2::transcode::default_transcode_threads();
         std::atomic<long long> dbg_read_ns{0}, dbg_memcpy_ns{0};
         const double _loop_t0 = vk::now_s();
-        bool ok = ink2::transcode::parallel_run(n_total, n_threads, [&](size_t gid, std::string& lerr) -> bool {
+        // File-order work queue (wakeup #75): gid is popularity order, which
+        // reads the GGUF expert tensors randomly (cold SSD: 0.64 GB/s). di
+        // enumerates (layer, expert) = file stacking order, so dispatching
+        // in di order makes all three tensor streams sequential + arena
+        // writes monotonic. Escape: STRATA_VK_EXPERT_GID_ORDER=1.
+        std::vector<size_t> exp_order(n_total);
+        for (size_t i = 0; i < n_total; ++i) exp_order[i] = i;
+        if (!std::getenv("STRATA_VK_EXPERT_GID_ORDER")) {
+            std::sort(exp_order.begin(), exp_order.end(), [&](size_t a, size_t b) {
+                size_t da = dir_idx_by_gid[a], db = dir_idx_by_gid[b];
+                if (da == (size_t)-1) da = (size_t)-2;
+                if (db == (size_t)-1) db = (size_t)-2;
+                return da < db;
+            });
+        }
+        bool ok = ink2::transcode::parallel_run(n_total, n_threads, [&](size_t work_idx, std::string& lerr) -> bool {
+            const size_t gid = exp_order[work_idx];
             const size_t di = dir_idx_by_gid[gid];
             if (di == (size_t)-1) return true;
             std::vector<uint8_t> body;
