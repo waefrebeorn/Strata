@@ -54,11 +54,16 @@ void main() {
     const uint base = live ? row * nb * 144u : 0u;
     float acc = 0.0;
     const uint ntiles = (nb + 7u) / 8u;
+    // Small rows (nb<=2, e.g. hc_up n_in=256): staging+barriers cost more
+    // than the x traffic saves - read x directly from global.
+    const bool direct = nb <= 2u;
     for (uint tile = 0u; tile < ntiles; ++tile) {
         const uint xb0 = tile * 2048u;
-        const uint te = min(2048u, pc.n_in - xb0);
-        for (uint i = t; i < te; i += 256u) xs[i] = x[xb0 + i];
-        barrier();
+        if (!direct) {
+            const uint te = min(2048u, pc.n_in - xb0);
+            for (uint i = t; i < te; i += 256u) xs[i] = x[xb0 + i];
+            barrier();
+        }
         if (live) {
             const uint b1 = min(nb, tile * 8u + 8u);
             for (uint b = tile * 8u; b < b1; ++b) {
@@ -83,13 +88,13 @@ void main() {
                     const uint bq = blk + 16u + g * 32u + lane;
                     const uint byte = (w4[bq >> 4u][(bq >> 2u) & 3u] >> ((bq & 3u) * 8u)) & 0xFFu;
                     const uint xb = (b - tile * 8u) * 256u + g * 64u + lane;
-                    acc += (d1 * float(byte & 0xFu) - m1v) * xs[xb];
-                    acc += (d2 * float(byte >> 4u) - m2v) * xs[xb + 32u];
+                    acc += (d1 * float(byte & 0xFu) - m1v) * (direct ? x[b * 256u + g * 64u + lane] : xs[xb]);
+                    acc += (d2 * float(byte >> 4u) - m2v) * (direct ? x[b * 256u + g * 64u + lane + 32u] : xs[xb + 32u]);
                     is += 2u;
                 }
             }
         }
-        barrier();
+        if (!direct) barrier();
     }
     red[t] = acc;
     barrier();

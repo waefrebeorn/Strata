@@ -1,6 +1,7 @@
 // f32_mv.comp - F32 weight x F32 activation matvec (router gate_inp).
-// Thread per row. Buffers: W f32 [rows][n_in], X f32 [n_in], OUT f32.
-// Push {n_in, rows}.
+// Warp (32 lanes) per row, workgroup 256 = 8 rows. Lane owns elems
+// lane, lane+32, ... (coalesced W and X). Warp reduction via shared.
+// Buffers: W f32 [rows][n_in], X f32 [n_in], OUT f32. Push {n_in, rows}.
 #version 450
 
 layout(local_size_x = 256) in;
@@ -11,11 +12,28 @@ layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 
 layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
 
+shared float red[256];
+
 void main() {
-    const uint r = gl_GlobalInvocationID.x;
-    if (r >= pc.rows) return;
-    const uint base = r * pc.n_in;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const bool live = row < pc.rows;
     float acc = 0.0;
-    for (uint j = 0u; j < pc.n_in; ++j) acc += w[base + j] * x[j];
-    o[r] = acc;
+    if (live) {
+        const uint base = row * pc.n_in;
+        for (uint j = lane; j < pc.n_in; j += 32u) acc += w[base + j] * x[j];
+    }
+    red[t] = acc;
+    barrier();
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u && live) o[row] = red[t] + red[t + 1u];
 }

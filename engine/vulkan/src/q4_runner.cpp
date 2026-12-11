@@ -85,7 +85,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     vk::Dispatch d; d.p = &pipe[nm];
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows)};
     if (type == 8) d.args.push_back(vk::Arg::V(scale));
-    d.grid[0] = (type == 12 || type == 16 || type == 17 || type == 22 || type == 18 || type == 14 || type == 8)
+    d.grid[0] = (type == 12 || type == 16 || type == 17 || type == 22 || type == 18 || type == 14 || type == 8 || type == 0)
                     ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
     run1(d);
 }
@@ -465,7 +465,7 @@ int Runner::step(int32_t tok) {
         for (auto& kv : prof_seg)
             std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
                          (unsigned long long)kv.second.second);
-        std::fprintf(stderr, "  stage=%.2fs\n", prof_stage_s);
+        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs wait=%.2fs\n", prof_stage_s, prof_rec_s, prof_wait_s);
     }
     if (nlay != 40) return -1;
     // head
