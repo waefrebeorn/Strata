@@ -9,7 +9,7 @@ layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0) readonly buffer EMBD { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer IDS { uint ids[]; };
-layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { vec4 y4[]; };  // leg101 vec4 groups
 
 layout(push_constant) uniform PC { uint D; uint row_bytes; } pc;
 
@@ -28,12 +28,20 @@ void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint base = ids[tok] * pc.row_bytes;
     const uint ybase = tok * pc.D;
-    for (uint e = tid; e < pc.D; e += 256u) {
+    for (uint e4 = tid; e4 < (pc.D >> 2u); e4 += 256u) {
+        const uint e = e4 * 4u;
         const uint blk = base + (e >> 5u) * 18u;
         const float d = half_at(blk);
         const uint j = e & 31u;
-        const uint qb = byte_at(blk + 2u + (j & 15u));
-        const uint code = (j < 16u) ? (qb & 0xFu) : (qb >> 4u);
-        y[ybase + e] = d * float(KV[code]);
+        const uint aw = blk + 2u + (j & 15u);
+        uint qw = w[aw >> 2] >> ((aw & 3u) * 8u);
+        if ((aw & 3u) != 0u) qw |= w[(aw >> 2) + 1u] << (32u - (aw & 3u) * 8u);
+        vec4 outv;
+        for (uint e2 = 0u; e2 < 4u; ++e2) {
+            const uint qb = (qw >> (e2 * 8u)) & 0xFFu;
+            const uint code = (j < 16u) ? (qb & 0xFu) : (qb >> 4u);
+            outv[e2] = d * float(KV[code]);
+        }
+        y4[(ybase >> 2u) + e4] = outv;
     }
 }
