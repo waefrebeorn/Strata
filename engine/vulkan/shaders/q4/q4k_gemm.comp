@@ -17,7 +17,7 @@ layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };  // per-WG dequant tile [wgid][32][32]
 layout(set = 0, binding = 5) readonly buffer SUMA { int suma[]; };
-layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; } pc;
+layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 
 shared float dg[32];            // per-col d*scale for current chunk
 shared float dm[32];            // per-col dmin*minscale for current chunk
@@ -142,7 +142,7 @@ void main() {
     // 5) store guarded (register accumulator)
     for (uint e = 0u; e < 4u; ++e) {
         const uint cn = ec0 + e;
-        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.N + n0 + cn] = accr[e];
-        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.N + n0 + cn] = accr[4u + e];
+        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e];
+        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e];
     }
 }

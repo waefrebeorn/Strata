@@ -15,7 +15,7 @@ layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
-layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; } pc;
+layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; float oscale; uint ys; } pc;
 
 shared float dg[32];
 shared int32_t tmps[2048];
@@ -86,7 +86,7 @@ void main() {
     }
     for (uint e = 0u; e < 4u; ++e) {
         const uint cn = ec0 + e;
-        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.N + n0 + cn] = accr[e];
-        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.N + n0 + cn] = accr[4u + e];
+        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e] * pc.oscale;
+        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e] * pc.oscale;
     }
 }

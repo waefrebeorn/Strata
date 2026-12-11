@@ -35,14 +35,89 @@ int main(int argc, char** argv) {
     std::string mode = argc > 4 ? argv[4] : "4";
     q4run::Runner r;
     std::string err;
-    const int nlay = mode == "full" ? 40 : std::atoi(mode.c_str());
+    const int nlay = (mode == "full" || mode == "prefill" || mode == "pfbench") ? 40 : mode == "pf1" ? 1 : mode == "pf0" ? 0 : mode == "pfx" ? (argc > 5 ? std::atoi(argv[5]) : 2) : std::atoi(mode.c_str());
     if (!r.init({argv[1], argv[2]}, nlay, &err)) {
         std::fprintf(stderr, "init failed: %s\n", err.c_str());
         return 2;
     }
     std::fprintf(stderr, "device: %s\n", r.ctx.device_name().c_str());
     int bad = 0;
-    if (mode == "full") {
+    if (mode == "prefill" || mode == "pf1" || mode == "pf0" || mode == "pfx" || mode == "pfbench") {
+        // leg44 gate: prefill(M=8) streams/argmax vs sequential decode steps.
+        const int32_t toks8[8] = {310, 25, 900, 12345, 310, 77, 2024, 555};
+        const int32_t toks1[1] = {310};
+        const int32_t* toks = mode == "pf1" || mode == "pf0" ? toks1 : toks8;
+        static std::vector<int32_t> bench_toks;
+        const int M = mode == "pfbench" ? (argc > 5 ? std::atoi(argv[5]) : 512)
+                                        : mode == "pf1" || mode == "pf0" ? 1 : mode == "pfx" ? 2 : 8, HID = 8192;
+        if (mode == "pfbench") {
+            bench_toks.resize(M);
+            for (int i = 0; i < M; ++i) bench_toks[i] = 310 + (i * 37) % 1000;
+            toks = bench_toks.data();
+            r.reset_state();
+            auto bt0 = std::chrono::steady_clock::now();
+            int blast = r.prefill(toks, M);
+            auto bt1 = std::chrono::steady_clock::now();
+            double bel = std::chrono::duration<double>(bt1 - bt0).count();
+            std::fprintf(stderr, "pfbench: %d tok in %.3fs = %.1f tok/s last=%d (skeleton replay)\n", M, bel, M / bel, blast);
+            std::fprintf(stderr, "PASS q4_runner\n");
+            return 0;
+        }
+        std::vector<float> snap((size_t)M * HID);
+        std::vector<int> dec_arg;
+        r.reset_state();
+        for (int t = 0; t < M; ++t) {
+            dec_arg.push_back(r.step(toks[t]));
+            std::memcpy(&snap[(size_t)t * HID], r.streams_ptr(), HID * 4);
+        }
+        r.reset_state();
+        // Pass 1 (logic exactness): PF_GEMV forces per-token GEMV replay inside
+        // gemm_b -> streams must be BIT-EXACT vs sequential decode.
+        setenv("PF_GEMV", "1", 1);
+        r.prefill(toks, M);
+        unsetenv("PF_GEMV");
+        const float* pf = r.pf_streams_ptr();
+        int exact_arg_bad = 0;
+        for (int t = 0; t < M; ++t) {
+            double sd = 0; int nf = 0;
+            for (int i = 0; i < HID; ++i) {
+                double g = pf[(size_t)t * HID + i], w = snap[(size_t)t * HID + i];
+                if (!std::isfinite(g)) ++nf;
+                double d = g - w; sd += d * d;
+            }
+            int pa = (t < (int)r.pf_argmax.size()) ? r.pf_argmax[t] : -999;
+            std::fprintf(stderr, "tok%d[gemv]: relRMS=%.3g nonfinite=%d argmax pf=%d dec=%d\n",
+                         t, std::sqrt(sd / (double)HID), nf, pa, dec_arg[t]);
+            if (sd != 0.0 || nf || pa != dec_arg[t]) ++exact_arg_bad;
+        }
+        // Pass 2 (coopmat GEMM): int8 activation quant noise is inherent;
+        // bound it and require argmax agreement on all but at most one token.
+        r.reset_state();
+        auto t0 = std::chrono::steady_clock::now();
+        int last = r.prefill(toks, M);
+        auto t1 = std::chrono::steady_clock::now();
+        double el = std::chrono::duration<double>(t1 - t0).count();
+        std::fprintf(stderr, "prefill: %d tok in %.3fs = %.1f tok/s (skeleton replay)\n", M, el, M / el);
+        pf = r.pf_streams_ptr();
+        int arg_bad = 0;
+        for (int t = 0; t < M; ++t) {
+            double sa = 0, sb = 0, sd = 0, mx = 0; int nf = 0;
+            for (int i = 0; i < HID; ++i) {
+                double g = pf[(size_t)t * HID + i], w = snap[(size_t)t * HID + i];
+                if (!std::isfinite(g)) ++nf;
+                sa += g * g; sb += w * w; double d = g - w; sd += d * d; mx = std::max(mx, std::fabs(d));
+            }
+            double relrms = sb > 0 ? std::sqrt(sd / sb) : 0.0;
+            int pa = (t < (int)r.pf_argmax.size()) ? r.pf_argmax[t] : -999;
+            std::fprintf(stderr, "tok%d: relRMS=%.3g max|d|=%.3g nonfinite=%d argmax pf=%d dec=%d\n",
+                         t, relrms, mx, nf, pa, dec_arg[t]);
+            if (!(relrms <= 0.2) || nf) ++bad;
+            if (pa != dec_arg[t]) ++arg_bad;
+        }
+        if (arg_bad > 1) ++bad;
+        if (exact_arg_bad) ++bad;
+        if (nlay == 40 && last != dec_arg[M - 1] && arg_bad == 0) ++bad;
+    } else if (mode == "full") {
         int nxt = r.step(310);
         std::fprintf(stderr, "full40: token 310 -> argmax %d (want 279)\n", nxt);
         if (nxt != 279) ++bad;

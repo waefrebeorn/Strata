@@ -51,7 +51,15 @@ struct Runner {
     void reset_state();  // zero conv/delta/KV/PLE histories, pos=0 (ladder tests)
     // One decode token. Returns next-token id when nlay==40, else -1.
     int step(int32_t tok);
+    // Prefill M tokens (leg44): dense projections via int8 coopmat GEMMs over
+    // [M] token-major buffers; recurrent/expert parts replayed per token in
+    // tape order (chunked scans land in later legs). Advances pos by M.
+    // Returns argmax of last token when nlay==40, else -1. Per-token argmaxes
+    // in pf_argmax; final streams in pf_streams ([M][HID]).
+    int prefill(const int32_t* toks, int M);
     const float* streams_ptr() const { return streams.as<float>(); }
+    const float* pf_streams_ptr() const { return pf_streams.as<float>(); }
+    std::vector<int> pf_argmax;
 
 private:
     const q4gguf::Tensor* T(const std::string& name) const;
@@ -61,6 +69,20 @@ private:
               uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0,
               size_t xoff = 0, size_t yoff = 0);
     void hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head);
+    // [M]-batched GEMM Y[M][N] = X[M][K] @ dequant(W)^T. Types 12/8/14 use the
+    // coopmat GEMM kernels; other types fall back to per-token GEMV replay.
+    // xoff/yoff/woff are byte offsets into X/Y/W token slices.
+    void gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, const vk::Buffer& Y,
+                uint32_t K, uint32_t N, float scale = 1.0f, size_t xoff = 0, size_t yoff = 0,
+                size_t woff = 0, uint32_t M = 0, uint32_t xstride = 0, uint32_t ystride = 0);
+    void hc_mix_b(const std::string& norm, const std::string& down, const std::string& up, bool head, uint32_t M);
+    // Prefill [M] token-major buffers (allocated lazily, grown to fit).
+    vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
+    vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba;
+    vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
+    vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
+    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR, pf_scratch_g, pf_scratch_u, pf_scratch_dn;
+    uint32_t pf_M = 0; size_t pf_bscr_cap = 0;
     void run1(vk::Dispatch& d) { tape.push_back(d); }
     void flush() {
         if (tape.empty()) return;

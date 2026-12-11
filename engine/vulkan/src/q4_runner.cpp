@@ -150,12 +150,14 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
-                           "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp"});
+                           "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
-                           "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv"};
+                           "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -376,6 +378,12 @@ int Runner::step(int32_t tok) {
                 d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
             const q4gguf::Tensor* to = T(blk(il, "ssm_out.weight"));
             gemv(DW(blk(il, "ssm_out.weight")), ybuf, block, to->type, VD, NE);
+            if (il == 0 && std::getenv("Q4RUN_TRACE")) {
+                flushsync();
+                const float* bl = block.as<float>(); const float* yy = ybuf.as<float>();
+                std::fprintf(stderr, "trace L0 gdn qkvz0=%g y0=%g block0=%g %g %g %g\n",
+                             qkvz.as<float>()[0], yy[0], bl[0], bl[1], bl[2], bl[3]);
+            }
         } else {
             const q4gguf::Tensor* tq = T(blk(il, "attn_q.weight"));
             gemv(DW(blk(il, "attn_q.weight")), mixed, qg, tq->type, NE, NH * 2 * HD);
@@ -558,6 +566,389 @@ int Runner::step(int32_t tok) {
         d.grid[0] = 1; d.tg[0] = 256; run1(d); }
     flushsync();  // argmax result read below
     return (int)outidx.as<uint32_t>()[0];
+}
+
+void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, const vk::Buffer& Y,
+                    uint32_t K, uint32_t N, float scale, size_t xoff, size_t yoff, size_t woff, uint32_t M,
+                    uint32_t xstride, uint32_t ystride) {
+    if (M == 0) M = pf_M;
+    if (xstride == 0) xstride = K;
+    if (ystride == 0) ystride = N;
+    const bool use_gemm = !std::getenv("PF_GEMV") &&
+                          (type == 12 || type == 8 || type == 14) && (scale == 1.0f || type == 8);
+    if (!use_gemm) {
+        for (uint32_t t = 0; t < M; ++t)
+            gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
+        return;
+    }
+    const uint32_t Mp = (M + 63) / 64 * 64;
+    const uint32_t gx = (N + 31) / 32, gy = (Mp + 63) / 64;
+    const size_t need_bscr = (size_t)gx * gy * 2048;
+    if (need_bscr > pf_bscr_cap) {
+        flushsync();  // recorded dispatches may reference the old BSCR
+        pf_BSCR = ctx.alloc(need_bscr);
+        pf_bscr_cap = need_bscr;
+    }
+    {   // q8_act: X[M][K] f32 -> A int8 + SX scales + SUM sums (per 32-group)
+        vk::Dispatch d; d.p = &pipe["q8_act"];
+        d.args = {vk::Arg::B(X, xoff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(K), vk::Arg::V(xstride)};
+        d.grid[0] = M; d.tg[0] = 64; run1(d);
+    }
+    vk::Dispatch d;
+    if (type == 12) {
+        d.p = &pipe["q4k_gemm"];
+        d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
+                  vk::Arg::B(pf_BSCR), vk::Arg::B(pf_SUM),
+                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(ystride)};
+    } else if (type == 8) {
+        d.p = &pipe["q8_gemm"];
+        d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
+                  vk::Arg::B(pf_BSCR),
+                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(scale), vk::Arg::V(ystride)};
+    } else {
+        d.p = &pipe["q6_gemm"];
+        d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
+                  vk::Arg::B(pf_BSCR),
+                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(ystride)};
+    }
+    d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d);
+}
+
+void Runner::hc_mix_b(const std::string& norm, const std::string& down, const std::string& up, bool head, uint32_t M) {
+    {   vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
+        d.args = {vk::Arg::B(pf_streams), vk::Arg::B(DW(norm)), vk::Arg::B(pf_xn),
+                  vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
+        d.grid[0] = HC; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+    const uint32_t drows = head ? LR : LR + HC;
+    const q4gguf::Tensor* td = T(down);
+    gemm_b(DW(down), td->type, pf_xn, pf_loinj, HID, drows, 1.0f / (float)HC, 0, 0, 0, M, 0, LR + HC);
+    {   vk::Dispatch d; d.p = &pipe["hc_silu_split"];
+        d.args = {vk::Arg::B(pf_loinj), vk::Arg::B(pf_inject), vk::Arg::V(LR),
+                  vk::Arg::V(head ? 0u : HC), vk::Arg::V(LR + HC)};
+        d.grid[0] = (drows + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+    const q4gguf::Tensor* tu = T(up);
+    gemm_b(DW(up), tu->type, pf_loinj, pf_gate, LR, HID, 1.0f, 0, 0, 0, M, LR + HC);
+    {   vk::Dispatch d; d.p = &pipe["hc_mix_collapse"];
+        d.args = {vk::Arg::B(pf_xn), vk::Arg::B(pf_gate), vk::Arg::B(pf_mixed),
+                  vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
+        d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+}
+
+int Runner::prefill(const int32_t* toks, int M_) {
+    flushsync();
+    const uint32_t M = (uint32_t)M_;
+    const uint32_t pos0 = pos;
+    auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
+    if (M > pf_M) {
+        const uint32_t Mp = (M + 63) / 64 * 64;
+        pf_streams = A((size_t)M * HID); pf_xn = A((size_t)M * HID); pf_gate = A((size_t)M * HID);
+        pf_loinj = A((size_t)M * (LR + HC)); pf_inject = A((size_t)M * HC);
+        pf_mixed = A((size_t)M * NE); pf_block = A((size_t)M * NE);
+        pf_qkvz = A((size_t)M * (CONVD + VD)); pf_qkv = A((size_t)M * CONVD);
+        pf_z = A((size_t)M * VD); pf_y = A((size_t)M * VD); pf_ba = A((size_t)M * 2 * NVH);
+        pf_qg = A((size_t)M * NH * 2 * HD); pf_qq = A((size_t)M * NH * HD); pf_gt = A((size_t)M * NH * HD);
+        pf_k = A((size_t)M * NKV * HD); pf_v = A((size_t)M * NKV * HD); pf_attnout = A((size_t)M * NH * HD);
+        pf_logits = A((size_t)M * NEXP); pf_idx = A((size_t)M * KUSE); pf_wsel = A((size_t)M * KUSE);
+        pf_ednall = A((size_t)M * KUSE * NE); pf_egu = A((size_t)M * KUSE * FF); pf_euu = A((size_t)M * KUSE * FF);
+        pf_edns = A((size_t)M * NE); pf_sg = A(M); pf_ids = A(M); pf_emb = A((size_t)M * NE); pf_egs = A((size_t)M * FF);
+        pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
+        std::memset(pf_A.ptr, 0, pf_A.bytes);
+        std::memset(pf_SX.ptr, 0, pf_SX.bytes);
+        std::memset(pf_SUM.ptr, 0, pf_SUM.bytes);
+        pf_scratch_g = ctx.alloc(2 << 20);
+        pf_scratch_u = ctx.alloc(2 << 20);
+        pf_scratch_dn = ctx.alloc(2 << 20);
+        pf_BSCR = ctx.alloc((size_t)384 * ((Mp + 63) / 64) * 2048);  // max gx (12288-wide qkvz) pre-sized
+        pf_bscr_cap = pf_BSCR.bytes;
+        pf_M = M;
+    }
+    pf_argmax.clear();
+
+    // ---- embed all tokens, broadcast to streams ----
+    {
+        uint32_t* ids = pf_ids.as<uint32_t>();
+        for (uint32_t t = 0; t < M; ++t) ids[t] = (uint32_t)toks[t];
+        const q4gguf::Tensor* te = T("token_embd.weight");
+        for (uint32_t t = 0; t < M; ++t) {
+            vk::Dispatch d; d.p = &pipe["iq4nl_embed"];
+            d.args = {vk::Arg::B(DW("token_embd.weight")), vk::Arg::B(pf_ids, t * 4),
+                      vk::Arg::B(pf_emb, (size_t)t * NE * 4),
+                      vk::Arg::V(NE), vk::Arg::V((uint32_t)(te->nbytes / te->dims[1]))};
+            d.grid[0] = 1; d.tg[0] = 256; run1(d);
+        }
+        flushsync();
+        float* st = pf_streams.as<float>(); const float* e = pf_emb.as<float>();
+        for (uint32_t t = 0; t < M; ++t)
+            for (uint32_t s = 0; s < HC; ++s)
+                std::memcpy(st + ((size_t)t * HC + s) * NE, e + (size_t)t * NE, NE * 4);
+        if (std::getenv("PF_TRACE")) {
+            std::fprintf(stderr, "pftrace embed st0=%g %g %g %g st2048=%g\n", st[0], st[1], st[2], st[3], st[NE]);
+            if (M > 1) std::fprintf(stderr, "pftrace embed tok1 st=%g %g %g %g\n", st[HID], st[HID + 1], st[HID + 2], st[HID + 3]);
+        }
+    }
+
+    for (int il = 0; il < nlay; ++il) {
+        const bool is_attn = (il % 4 == 3);
+        if (il == 1 && !std::getenv("Q4RUN_NOPLE")) {
+            static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
+            static const int64_t VOC[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141,
+                                            10000169, 10000189, 10000223, 10000229, 10000247, 10000253,
+                                            10000261, 10000271, 10000303, 10000339};
+            static const int64_t OFF[16] = {0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602,
+                                            70000771, 80000960, 90001183, 100001412, 110001659, 120001912,
+                                            130002173, 140002444, 150002747};
+            const int32_t EOS = 248044;
+            const q4gguf::Tensor* tt = T("per_layer_token_embd.weight");
+            const uint8_t* tbl = (const uint8_t*)shard_base[tt->shard] + tt->file_off;
+            const size_t rowb = (size_t)(tt->dims[0] / 32) * 18;
+            auto gn = [&](const vk::Buffer& X, size_t xoff, const char* wname, const vk::Buffer& Y, size_t yoff) {
+                vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
+                d.args = {vk::Arg::B(X, xoff), vk::Arg::B(DW(wname)), vk::Arg::B(Y, yoff),
+                          vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
+                d.grid[0] = HC; d.tg[0] = 256; run1(d);
+            };
+            for (uint32_t t = 0; t < M; ++t) {
+                const int32_t tok = toks[t];
+                // CPU-tool semantics: predecessor history empty beyond this
+                // token (ctx = {tok, EOS, EOS}); ple_hist state still carries
+                // across tokens within this prefill exactly like decode steps.
+                int32_t ctxv[3] = {tok, EOS, EOS};
+                int64_t rows16[16];
+                for (int n = 2; n <= 3; ++n) {
+                    uint64_t mixedh = (uint64_t)(int64_t)ctxv[0] * MULT[0];
+                    for (int j = 1; j < n; ++j) mixedh ^= (uint64_t)(int64_t)ctxv[j] * MULT[j];
+                    for (int g = 0; g < 8; ++g) {
+                        const int h = (n - 2) * 8 + g;
+                        rows16[h] = (int64_t)(mixedh % (uint64_t)VOC[h]) + OFF[h];
+                    }
+                }
+                float* pe = ple_emb.as<float>();
+                for (int h = 0; h < 16; ++h) iq4nl_row(tbl + (size_t)rows16[h] * rowb, pe + h * 128, 128);
+                gemv(DW("blk.1.ple_key.weight"), ple_emb, ple_key, 30, 2048, HID);
+                gemv(DW("blk.1.ple_value.weight"), ple_emb, ple_val, 30, 2048, NE);
+                gn(ple_key, 0, "blk.1.ple_norm_key.weight", ple_kn, 0);
+                gn(pf_streams, (size_t)t * HID * 4, "blk.1.ple_norm_query.weight", ple_qn, 0);
+                {   vk::Dispatch d; d.p = &pipe["ple_gate"];
+                    d.args = {vk::Arg::B(ple_kn), vk::Arg::B(ple_qn), vk::Arg::B(ple_gate4), vk::Arg::V(NE), vk::Arg::V(HC)};
+                    d.grid[0] = HC; d.tg[0] = 256; run1(d); }
+                {   vk::Dispatch d; d.p = &pipe["ple_bcast"];
+                    d.args = {vk::Arg::B(ple_val), vk::Arg::B(ple_gate4), vk::Arg::B(ple_gated), vk::Arg::V(NE), vk::Arg::V(HC)};
+                    d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
+                gn(ple_gated, 0, "blk.1.ple_norm_conv.weight", ple_nrm, 0);
+                {   vk::Dispatch d; d.p = &pipe["ple_conv"];
+                    d.args = {vk::Arg::B(ple_nrm), vk::Arg::B(ple_hist), vk::Arg::B(DW("blk.1.ple_conv1d.weight")),
+                              vk::Arg::B(ple_gated), vk::Arg::B(pf_streams, (size_t)t * HID * 4),
+                              vk::Arg::V(HID), vk::Arg::V(4u), vk::Arg::V(3u), vk::Arg::V(9u)};
+                    d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
+                flushsync();
+                float* hist = ple_hist.as<float>();
+                std::memmove(hist, hist + HID, 8 * HID * 4);
+                std::memcpy(hist + 8 * HID, ple_nrm.as<float>(), HID * 4);
+            }
+        }
+
+        // ---- attn half ----
+        hc_mix_b(blk(il, "hc_attn_norm.weight"), blk(il, "hc_attn_down_inject.weight"),
+                 blk(il, "hc_attn_up.weight"), false, M);
+        if (il == 0 && std::getenv("PF_TRACE")) {
+            flushsync();
+            const float* mx = pf_mixed.as<float>(); const float* li = pf_loinj.as<float>();
+            const float* xn = pf_xn.as<float>(); const float* gt = pf_gate.as<float>();
+            std::fprintf(stderr, "pftrace L0 attn-mix xn0=%g li0=%g li256=%g gate0=%g mixed0=%g mixed1=%g\n",
+                         xn[0], li[0], li[256], gt[0], mx[0], mx[1]);
+            if (M > 1) {
+                double em = 0.0;
+                for (uint32_t s = 0; s < HC; ++s) {
+                    double gv = 1.0 / (1.0 + std::exp(-(double)gt[(size_t)HC * NE + s * NE]));
+                    em += xn[HID + s * NE] * gv / HC;
+                }
+                std::fprintf(stderr, "pftrace L0 attn-mix tok1 xn=%g mixed=%g %g li=%g li260=%g gate=%g hostmix0=%g\n",
+                             xn[HID], mx[NE], mx[NE + 1], li[260], li[520], gt[HID], em);
+            }
+        }
+        if (!is_attn) {
+            const q4gguf::Tensor* tq = T(blk(il, "attn_qkv_gate.weight"));
+            gemm_b(DW(blk(il, "attn_qkv_gate.weight")), tq->type, pf_mixed, pf_qkvz, NE, CONVD + VD, 1.0f, 0, 0, 0, M);
+            const q4gguf::Tensor* tb = T(blk(il, "ssm_beta_alpha.weight"));
+            gemm_b(DW(blk(il, "ssm_beta_alpha.weight")), tb->type, pf_mixed, pf_ba, NE, 2 * NVH, 1.0f, 0, 0, 0, M);
+            for (uint32_t t = 0; t < M; ++t) {
+                const size_t qz = (size_t)t * (CONVD + VD) * 4, qk = (size_t)t * CONVD * 4, zb = (size_t)t * VD * 4;
+                {   vk::Dispatch d; d.p = &pipe["gdn_prep_conv"];
+                    d.args = {vk::Arg::B(pf_qkvz, qz), vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
+                              vk::Arg::B(pf_qkv, qk), vk::Arg::B(pf_z, zb), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
+                    d.grid[0] = (CONVD + VD + 255) / 256; d.tg[0] = 256; run1(d); }
+                {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
+                    d.args = {vk::Arg::B(pf_qkvz, qz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u)};
+                    d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
+                {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
+                    d.args = {vk::Arg::B(pf_qkv, qk), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS)};
+                    d.grid[0] = NKH; d.grid[1] = 2; d.tg[0] = DK; run1(d); }
+                {   vk::Dispatch d; d.p = &pipe["gdn_step"];
+                    const size_t bao = (size_t)t * 2 * NVH * 4;
+                    d.args = {vk::Arg::B(pf_qkv, qk), vk::Arg::B(pf_qkv, qk + KEYD * 4), vk::Arg::B(pf_qkv, qk + 2 * KEYD * 4),
+                              vk::Arg::B(pf_z, zb), vk::Arg::B(pf_ba, bao), vk::Arg::B(pf_ba, bao + NVH * 4),
+                              vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
+                              vk::Arg::B(delta_state[il]), vk::Arg::B(pf_y, zb), vk::Arg::B(yout),
+                              vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE)};
+                    d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
+                {   vk::Dispatch d; d.p = &pipe["gdn_norm_gate"];
+                    d.args = {vk::Arg::B(pf_y, zb), vk::Arg::B(pf_z, zb), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
+                              vk::Arg::V(NVH), vk::Arg::V(DV), vk::Arg::V(EPS)};
+                    d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
+            }
+            const q4gguf::Tensor* to = T(blk(il, "ssm_out.weight"));
+            gemm_b(DW(blk(il, "ssm_out.weight")), to->type, pf_y, pf_block, VD, NE, 1.0f, 0, 0, 0, M);
+            if (il == 0 && std::getenv("PF_TRACE")) {
+                flushsync();
+                const float* bl = pf_block.as<float>(); const float* yy = pf_y.as<float>();
+                const float* qz = pf_qkvz.as<float>();
+                std::fprintf(stderr, "pftrace L0 gdn qkvz0=%g y0=%g block0=%g %g %g %g\n", qz[0], yy[0], bl[0], bl[1], bl[2], bl[3]);
+            }
+        } else {
+            const q4gguf::Tensor* tq = T(blk(il, "attn_q.weight"));
+            gemm_b(DW(blk(il, "attn_q.weight")), tq->type, pf_mixed, pf_qg, NE, NH * 2 * HD, 1.0f, 0, 0, 0, M);
+            const q4gguf::Tensor* tk = T(blk(il, "attn_k.weight"));
+            gemm_b(DW(blk(il, "attn_k.weight")), tk->type, pf_mixed, pf_k, NE, NKV * HD, 1.0f, 0, 0, 0, M);
+            const q4gguf::Tensor* tv = T(blk(il, "attn_v.weight"));
+            gemm_b(DW(blk(il, "attn_v.weight")), tv->type, pf_mixed, pf_v, NE, NKV * HD, 1.0f, 0, 0, 0, M);
+            auto rope = [&](const char* wname, const vk::Buffer& V, size_t voff, uint32_t heads, uint32_t p) {
+                vk::Dispatch d; d.p = &pipe["qsa_rope_norm"];
+                d.args = {vk::Arg::B(V, voff), vk::Arg::B(DW(blk(il, wname))), vk::Arg::V(heads), vk::Arg::V(HD),
+                          vk::Arg::V(ROPE_DIM), vk::Arg::V(p), vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS)};
+                d.grid[0] = heads; d.tg[0] = 256; run1(d);
+            };
+            for (uint32_t t = 0; t < M; ++t) {
+                const uint32_t p = pos0 + t;
+                const size_t qgo = (size_t)t * NH * 2 * HD * 4, qqo = (size_t)t * NH * HD * 4, gto = qqo;
+                const size_t ko = (size_t)t * NKV * HD * 4;
+                {   vk::Dispatch d; d.p = &pipe["qsa_split"];
+                    d.args = {vk::Arg::B(pf_qg, qgo), vk::Arg::B(pf_qq, qqo), vk::Arg::B(pf_gt, gto),
+                              vk::Arg::V(NH), vk::Arg::V(HD)};
+                    d.grid[0] = (NH * HD + 255) / 256; d.tg[0] = 256; run1(d); }
+                rope("attn_q_norm.weight", pf_qq, qqo, NH, p);
+                rope("attn_k_norm.weight", pf_k, ko, NKV, p);
+                {   vk::Dispatch d; d.p = &pipe["kv_store"];
+                    d.args = {vk::Arg::B(pf_k, ko), vk::Arg::B(pf_v, ko), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
+                              vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(p)};
+                    d.grid[0] = (NKV * HD + 255) / 256; d.tg[0] = 256; run1(d); }
+                {   vk::Dispatch d; d.p = &pipe["qsa_attn"];
+                    d.args = {vk::Arg::B(pf_qq, qqo), vk::Arg::B(pf_gt, gto), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
+                              vk::Arg::B(pf_attnout, qqo), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(p),
+                              vk::Arg::V(1.0f / 16.0f)};
+                    d.grid[0] = NH; d.tg[0] = 256; run1(d); }
+            }
+            const q4gguf::Tensor* to = T(blk(il, "attn_output.weight"));
+            gemm_b(DW(blk(il, "attn_output.weight")), to->type, pf_attnout, pf_block, NH * HD, NE, 1.0f, 0, 0, 0, M);
+        }
+        {   vk::Dispatch d; d.p = &pipe["hc_combine"];
+            d.args = {vk::Arg::B(pf_streams), vk::Arg::B(pf_block), vk::Arg::B(pf_inject),
+                      vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
+            d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+        flush();
+
+        // ---- ffn half ----
+        hc_mix_b(blk(il, "hc_ffn_norm.weight"), blk(il, "hc_ffn_down_inject.weight"),
+                 blk(il, "hc_ffn_up.weight"), false, M);
+        const q4gguf::Tensor* tr = T(blk(il, "ffn_gate_inp.weight"));
+        gemm_b(DW(blk(il, "ffn_gate_inp.weight")), tr->type, pf_mixed, pf_logits, NE, NEXP, 1.0f, 0, 0, 0, M);
+        {   vk::Dispatch d; d.p = &pipe["moe_route"];
+            d.args = {vk::Arg::B(pf_logits), vk::Arg::B(pf_idx), vk::Arg::B(pf_wsel), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
+            d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+        flushsync();  // host reads all idx/wsel; pf_block zeroed below on idle GPU
+        std::memset(pf_block.ptr, 0, (size_t)M * NE * 4);
+        const uint32_t* eidx = pf_idx.as<uint32_t>();
+        {
+            const q4gguf::Tensor* tg_all = T(blk(il, "ffn_gate_exps.weight"));
+            const q4gguf::Tensor* tu_all = T(blk(il, "ffn_up_exps.weight"));
+            const q4gguf::Tensor* td_all = T(blk(il, "ffn_down_exps.weight"));
+            const size_t ebg = (size_t)tg_all->nbytes / NEXP, ebu = (size_t)tu_all->nbytes / NEXP,
+                         ebd = (size_t)td_all->nbytes / NEXP;
+            auto stage = [&](vk::Buffer& dst, const q4gguf::Tensor* t, size_t rowb, uint32_t e) {
+                if (dst.bytes < rowb) { /* grow once */ }
+                std::memcpy(dst.ptr, (const uint8_t*)shard_base[t->shard] + t->file_off + (size_t)e * rowb, rowb);
+            };
+            for (uint32_t t = 0; t < M; ++t) {
+                // gate/up for all 8 picks (sync per stage: scratch reuse — skeleton)
+                for (uint32_t s = 0; s < KUSE; ++s) {
+                    const uint32_t e = eidx[(size_t)t * KUSE + s] % NEXP;
+                    flushsync();
+                    stage(pf_scratch_g, tg_all, ebg, e);
+                    gemv(pf_scratch_g, pf_mixed, pf_egu, tg_all->type, NE, FF, 1.0f, 0,
+                         (size_t)t * NE * 4, ((size_t)t * KUSE + s) * FF * 4);
+                    flushsync();
+                    stage(pf_scratch_u, tu_all, ebu, e);
+                    gemv(pf_scratch_u, pf_mixed, pf_euu, tu_all->type, NE, FF, 1.0f, 0,
+                         (size_t)t * NE * 4, ((size_t)t * KUSE + s) * FF * 4);
+                }
+                {   vk::Dispatch d; d.p = &pipe["silu_mul"];
+                    d.args = {vk::Arg::B(pf_egu, (size_t)t * KUSE * FF * 4), vk::Arg::B(pf_euu, (size_t)t * KUSE * FF * 4),
+                              vk::Arg::V(FF * KUSE)};
+                    d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
+                for (uint32_t s = 0; s < KUSE; ++s) {
+                    const uint32_t e = eidx[(size_t)t * KUSE + s] % NEXP;
+                    flushsync();
+                    stage(pf_scratch_dn, td_all, ebd, e);
+                    gemv(pf_scratch_dn, pf_egu, pf_ednall, td_all->type, FF, NE, 1.0f, 0,
+                         ((size_t)t * KUSE + s) * FF * 4, ((size_t)t * KUSE + s) * NE * 4);
+                }
+            }
+            flush();
+            {   vk::Dispatch d; d.p = &pipe["wacc"];
+                d.args = {vk::Arg::B(pf_block), vk::Arg::B(pf_ednall), vk::Arg::B(pf_wsel), vk::Arg::V(NE), vk::Arg::V(KUSE)};
+                d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+        }
+        {   // shared expert
+            for (uint32_t t = 0; t < M; ++t) {
+                vk::Dispatch d; d.p = &pipe["dot1_sig"];
+                d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
+                          vk::Arg::B(pf_sg, t * 4), vk::Arg::V(NE)};
+                d.grid[0] = 1; d.tg[0] = 256; run1(d);
+            }
+            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_shexp.weight"));
+            gemm_b(DW(blk(il, "ffn_gate_shexp.weight")), tg->type, pf_mixed, pf_egs, NE, FF, 1.0f, 0, 0, 0, M);
+            const q4gguf::Tensor* tu = T(blk(il, "ffn_up_shexp.weight"));
+            gemm_b(DW(blk(il, "ffn_up_shexp.weight")), tu->type, pf_mixed, pf_euu, NE, FF, 1.0f, 0, 0, 0, M);
+            // NOTE: pf_euu reused as shexp-up scratch [M][FF] slice 0 (experts done)
+            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
+                d.args = {vk::Arg::B(pf_egs), vk::Arg::B(pf_euu), vk::Arg::V(FF)};
+                d.grid[0] = (FF + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+            const q4gguf::Tensor* td = T(blk(il, "ffn_down_shexp.weight"));
+            gemm_b(DW(blk(il, "ffn_down_shexp.weight")), td->type, pf_egs, pf_edns, FF, NE, 1.0f, 0, 0, 0, M);
+            {   vk::Dispatch d; d.p = &pipe["wacc"];
+                d.args = {vk::Arg::B(pf_block), vk::Arg::B(pf_edns), vk::Arg::B(pf_sg), vk::Arg::V(NE), vk::Arg::V(1u)};
+                d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+        }
+        {   vk::Dispatch d; d.p = &pipe["hc_combine"];
+            d.args = {vk::Arg::B(pf_streams), vk::Arg::B(pf_block), vk::Arg::B(pf_inject),
+                      vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
+            d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+        flush();
+    }
+
+    pos += M;
+    if (nlay != 40) { flushsync(); return -1; }
+    // head: hc_mix(head) batched -> pf_mixed; logits+argmax per token
+    hc_mix_b("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true, M);
+    if (std::getenv("PF_TRACE")) {
+        flushsync();
+        const float* mx = pf_mixed.as<float>();
+        for (uint32_t t = 0; t < M; ++t)
+            std::fprintf(stderr, "pftrace head tok%u mixed0=%g mixed1=%g\n", t, mx[(size_t)t * NE], mx[(size_t)t * NE + 1]);
+    }
+    const uint32_t ROWS = 248320;
+    const uint32_t tiles = (ROWS + 7) / 8;
+    for (uint32_t t = 0; t < M; ++t) {
+        {   vk::Dispatch d; d.p = &pipe["q5k_logits"];
+            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
+                      vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
+            d.grid[0] = tiles; d.tg[0] = 256; run1(d); }
+        {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
+            d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
+            d.grid[0] = 1; d.tg[0] = 256; run1(d); }
+        flushsync();
+        pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
+    }
+    return pf_argmax.empty() ? -1 : pf_argmax.back();
 }
 
 }  // namespace q4run

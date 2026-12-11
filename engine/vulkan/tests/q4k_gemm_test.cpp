@@ -92,7 +92,7 @@ int main() {
     {   vk::Dispatch d; d.p = &pq;
         d.args.push_back(vk::Arg::B(bx)); d.args.push_back(vk::Arg::B(ba)); d.args.push_back(vk::Arg::B(bsx));
         d.args.push_back(vk::Arg::B(bsum));
-        d.args.push_back(vk::Arg::V(K));
+        d.args.push_back(vk::Arg::V(K)); d.args.push_back(vk::Arg::V(K));  // q8_act {K, xstride=K}
         d.grid[0] = M; d.tg[0] = 64; ctx.run({d}); }
     vk::Dispatch dg;
     dg.p = &pg;
@@ -100,7 +100,7 @@ int main() {
     dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr));
     dg.args.push_back(vk::Arg::B(bsum));
     dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
-    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx));
+    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(N));
     dg.grid[0] = gx; dg.grid[1] = gy; dg.tg[0] = 256;
     ctx.run({dg});
     if (std::getenv("CMDBG")) {
@@ -156,7 +156,7 @@ int main() {
     {   vk::Dispatch d; d.p = &pq;
         d.args.push_back(vk::Arg::B(bx2)); d.args.push_back(vk::Arg::B(ba2)); d.args.push_back(vk::Arg::B(bsx2));
         d.args.push_back(vk::Arg::B(bsum2));
-        d.args.push_back(vk::Arg::V(K));
+        d.args.push_back(vk::Arg::V(K)); d.args.push_back(vk::Arg::V(K));  // q8_act {K, xstride=K}
         d.grid[0] = M2; d.tg[0] = 64; ctx.run({d}); }
     vk::Dispatch d2;
     d2.p = &pg;
@@ -164,7 +164,7 @@ int main() {
     d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2));
     d2.args.push_back(vk::Arg::B(bsum2));
     d2.args.push_back(vk::Arg::V(M2)); d2.args.push_back(vk::Arg::V(Mp2));
-    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2));
+    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2)); d2.args.push_back(vk::Arg::V(N2));
     d2.grid[0] = gx2; d2.grid[1] = gy2; d2.tg[0] = 256;
     std::vector<vk::Dispatch> tape(100, d2);
     double sec = ctx.run_graph(tape) / 100.0;
