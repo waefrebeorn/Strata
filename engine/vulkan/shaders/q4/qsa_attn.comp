@@ -1,0 +1,92 @@
+// qsa_attn.comp - QSA decode attention for one query token (online softmax).
+// One workgroup (256 threads = hd) per query head. KV cache layout:
+// K/V [cap][n_kv][hd] (position-major, matches wubu_q4_attn_cache_t).
+// Grouped-query: kv head = h / (n_head/n_kv) (blocked broadcast).
+// 256-position blocks: scores -> block max -> rescale acc/sum -> p_j ->
+// acc[dim] += sum_j p_j * V[j][dim]. Output gated by sigmoid(gt).
+// Buffers: Q f32 [n_head][hd], GT f32 [n_head][hd], KCACHE f32,
+// VCACHE f32, OUT f32 [n_head][hd]. Push {n_head, n_kv, hd, pos, scale}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer GT { float gt[]; };
+layout(set = 0, binding = 2) readonly buffer KC { float kc[]; };
+layout(set = 0, binding = 3) readonly buffer VC { float vc[]; };
+layout(set = 0, binding = 4) writeonly buffer OUT { float o[]; };
+
+layout(push_constant) uniform PC { uint n_head; uint n_kv; uint hd; uint pos; float scale; } pc;
+
+shared float pval[256];
+shared float red[256];
+shared float sblk[3];  // {m_running, sum, m_new}
+
+float tree_max(float v) {
+    red[gl_LocalInvocationIndex] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationIndex < stride)
+            red[gl_LocalInvocationIndex] = max(red[gl_LocalInvocationIndex], red[gl_LocalInvocationIndex + stride]);
+        barrier();
+    }
+    return red[0];
+}
+float tree_sum(float v) {
+    red[gl_LocalInvocationIndex] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationIndex < stride)
+            red[gl_LocalInvocationIndex] += red[gl_LocalInvocationIndex + stride];
+        barrier();
+    }
+    return red[0];
+}
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint group = pc.n_head / pc.n_kv;
+    const uint kvi = h / group;
+    const uint qoff = h * pc.hd;
+    const uint kvstride = pc.n_kv * pc.hd;
+
+    float acc = 0.0;
+    if (tid == 0u) { sblk[0] = -1e30; sblk[1] = 0.0; }
+    barrier();
+
+    for (uint base = 0u; base <= pc.pos; base += 256u) {
+        const uint j = base + tid;
+        float s = -1e30;
+        if (j <= pc.pos) {
+            float d = 0.0;
+            const uint koff = j * kvstride + kvi * pc.hd;
+            for (uint i = 0u; i < pc.hd; ++i) d += q[qoff + i] * kc[koff + i];
+            s = d * pc.scale;
+        }
+        const float bmax = tree_max(s);
+        if (tid == 0u) sblk[2] = max(sblk[0], bmax);
+        barrier();
+        const float m_new = sblk[2];
+        const float f = exp(sblk[0] - m_new);
+        acc *= f;
+        float p = (j <= pc.pos) ? exp(s - m_new) : 0.0;
+        pval[tid] = p;
+        barrier();
+        const float bsum = tree_sum(p);
+        if (tid == 0u) {
+            sblk[1] = sblk[1] * f + bsum;
+            sblk[0] = m_new;
+        }
+        barrier();
+        const uint nblk = min(256u, pc.pos + 1u - base);
+        for (uint jj = 0u; jj < nblk; ++jj) {
+            acc += pval[jj] * vc[(base + jj) * kvstride + kvi * pc.hd + tid];
+        }
+        barrier();
+    }
+    const float denom = (sblk[1] > 0.0) ? sblk[1] : 1.0;
+    float res = acc / denom;
+    res *= 1.0 / (1.0 + exp(-gt[qoff + tid]));
+    o[qoff + tid] = res;
+}

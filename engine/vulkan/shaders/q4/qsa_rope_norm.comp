@@ -1,0 +1,49 @@
+// qsa_rope_norm.comp - QSA per-head RMSNorm + NeoX-halves RoPE (decode).
+// One workgroup (256 threads = hd) per head. Applies rms_head(gamma) then
+// rope_head(pos, rope_dim, base) in place on the q (or k) slice. RoPE pairs
+// (i, i+np) for i<np=rope_dim/2 with theta = base^(-i/np) (IMRoPE halves).
+// Buffers: QKVEC f32 in/out [heads][hd] at offset binding base 0 (bind the
+// tensor slice pointer via a separate buffer or offset array - caller binds
+// a sub-buffer view by allocating the slice). GAMMA f32 [hd].
+// Push {heads, hd, rope_dim, pos, base, eps}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer VEC { float v[]; };
+layout(set = 0, binding = 1) readonly buffer GAMMA { float g[]; };
+
+layout(push_constant) uniform PC { uint heads; uint hd; uint rope_dim; uint pos; float base; float eps; } pc;
+
+shared float red[256];
+shared float buf[256];
+
+void main() {
+    const uint h = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = h * pc.hd;
+    float val = v[off + tid];
+    float ss = val * val;
+    red[tid] = ss;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        barrier();
+    }
+    const float inv = inversesqrt(red[0] / float(pc.hd) + pc.eps);
+    float nv = val * inv * g[tid];
+    buf[tid] = nv;
+    barrier();
+    const uint np = pc.rope_dim / 2u;
+    if (tid < np) {
+        float theta = pow(pc.base, -float(tid) / float(np));
+        float ang = float(pc.pos) * theta;
+        float c = cos(ang), s = sin(ang);
+        float a = buf[tid];
+        float b = buf[tid + np];
+        v[off + tid] = a * c - b * s;
+        v[off + tid + np] = a * s + b * c;
+    } else {
+        v[off + tid] = nv;
+    }
+}
