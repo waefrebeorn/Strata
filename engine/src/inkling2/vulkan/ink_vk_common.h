@@ -364,6 +364,7 @@ struct InkVulkanModel {
     vk::Buffer pool_buf_;
     std::vector<uint64_t> pool_off_of_, exp_body_bytes_, orig_off_;
     bool pool_h2d_ = false;  // wakeup #57: INK_VK_POOL_H2D escape
+    bool pool_xfer_pending_ = false;  // wakeup #65: async D2D fill in flight (slot 7)
     std::vector<uint16_t> orig_chunk_;
     uint64_t pool_bytes_total_ = 0;
     uint16_t pool_piece_idx_ = 0;
@@ -487,6 +488,8 @@ struct InkVulkanModel {
 
         prepare_preoriented_tables(cx);
 
+        wait_pool_xfer(cx, t0);
+
         const size_t max_buf = cx.max_buffer_length();
         t_load = vk::now_s() - t0;
         fprintf(stderr,
@@ -503,6 +506,16 @@ struct InkVulkanModel {
     // Sec1 wrap on a side thread (wakeup #63): identical math to do_wraps
     // step 1. Runs while the main thread does the expert-plan CPU phase
     // (no Vulkan calls there), so Impl has a single writer at all times.
+    // Poll the async pool D2D fill (slot 7) to completion. Called at the
+    // end of BOTH load paths (wakeup #65 fix: first cut landed in load()
+    // only -- the GGUF path never polled).
+    void wait_pool_xfer(vk::Context& cx, double t0) {
+        if (!pool_xfer_pending_) return;
+        while (!cx.xfer_event_set(7)) std::this_thread::yield();
+        pool_xfer_pending_ = false;
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: pool D2D complete %.2fs\n", vk::now_s() - t0);
+    }
+
     void early_sec1_wrap(vk::Context& cx) {
         const uint64_t pg = 16384ull;
         const uint64_t hw_max_buf = (cx.max_buffer_length() / pg) * pg;
@@ -889,7 +902,17 @@ struct InkVulkanModel {
                     sec4_piece_bufs[pc], (size_t)so, (size_t)eb));
             }
             if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: pool D2D ops=%zu\n", ws.size());
-            if (!ws.empty()) cx.transfer(ws);
+            if (!ws.empty()) {
+                // Async on the DMA queue (wakeup #65): overlaps the expert
+                // table uploads below; polled complete before load returns.
+                // INK_VK_POOL_SYNC=1 restores the synchronous transfer.
+                if (std::getenv("INK_VK_POOL_SYNC")) {
+                    cx.transfer(ws);
+                } else {
+                    void* ev7 = cx.transfer_async_slot(ws, 7);
+                    pool_xfer_pending_ = ev7 != nullptr;
+                }
+            }
             if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert pool D2D %.2fs\n", vk::now_s() - tw0);
         }
         if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
@@ -1187,7 +1210,12 @@ struct InkVulkanModel {
         sec1.shrink_to_fit();
         if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: mmap+sec1 memcpy %.2fs\n", vk::now_s() - t0);
         std::thread sec1_early_thr;
-        if (!std::getenv("INK_VK_NO_EARLY_SEC1"))
+        // DEFAULT OFF (wakeup #65): early sec1 wrap allocates sec1 BEFORE the
+        // pool claim, reversing the historical alloc order; the changed heap
+        // placement cost gu_reg +12% / relpos +29% pool time (prefill
+        // 84.2->81.3) for a 0.17s load saving -- bad trade. Opt-in via
+        // INK_VK_EARLY_SEC1=1; reopen properly by claiming the pool first.
+        if (std::getenv("INK_VK_EARLY_SEC1") && std::getenv("INK_VK_EARLY_SEC1")[0] == '1')
             sec1_early_thr = std::thread([&] { early_sec1_wrap(cx); });
 
         // 4. Stream native lossless GGUF_RAW (or transcode exotic quants) in parallel directly into base + sec4_off
@@ -1247,6 +1275,7 @@ struct InkVulkanModel {
         expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
         cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});
         prepare_preoriented_tables(cx);
+        wait_pool_xfer(cx, t0);
 
         const size_t max_buf = cx.max_buffer_length();
         t_load = vk::now_s() - t0;
