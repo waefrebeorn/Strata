@@ -9,13 +9,14 @@ layout(set = 0, binding = 0) buffer STREAMS { float st[]; };
 layout(set = 0, binding = 1) readonly buffer BLOCK { float blk[]; };
 layout(set = 0, binding = 2) readonly buffer INJECT { float inj[]; };
 
-layout(push_constant) uniform PC { uint D; uint hc; } pc;
+layout(push_constant) uniform PC { uint D; uint hc; uint tstride; } pc;
 
 void main() {
     const uint idx = gl_GlobalInvocationID.x;
     if (idx >= pc.D * pc.hc) return;
     const uint s = idx / pc.D;
     const uint i = idx - s * pc.D;
-    float w = 2.0 / (1.0 + exp(-inj[s]));
-    st[idx] += blk[i] * w;
+    const uint tok = gl_WorkGroupID.z;
+    float w = 2.0 / (1.0 + exp(-inj[tok * pc.hc + s]));
+    st[tok * pc.tstride + idx] += blk[tok * pc.D + i] * w;
 }

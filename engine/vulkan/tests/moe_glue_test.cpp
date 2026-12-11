@@ -132,6 +132,83 @@ int main() {
         std::fprintf(stderr, "wacc worst=%.3g\n", w);
         if (w > 1e-4) ++bad;  // batched 8-term f32 sum; was 1e-5 for single-term
     }
+    // --- batched M=3 (leg43): grid.z = token ---
+    {
+        const uint32_t M = 3, NEXP = 256, K = 8, N = 2048;
+        // moe_route x3
+        {
+            std::vector<float> lg((size_t)M * NEXP);
+            for (auto& v : lg) v = rng_f() * 3.0f;
+            vk::Buffer bl = ctx.alloc(lg.size() * 4), bi = ctx.alloc((size_t)M * K * 4), bw = ctx.alloc((size_t)M * K * 4);
+            std::memcpy(bl.ptr, lg.data(), lg.size() * 4);
+            vk::Dispatch d; d.p = &proute;
+            d.args = {vk::Arg::B(bl), vk::Arg::B(bi), vk::Arg::B(bw), vk::Arg::V(NEXP), vk::Arg::V(K)};
+            d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256;
+            ctx.run({d});
+            const uint32_t* gi = bi.as<uint32_t>();
+            const float* gw = bw.as<float>();
+            for (uint32_t t = 0; t < M; ++t) {
+                std::vector<float> one(lg.begin() + (size_t)t * NEXP, lg.begin() + (size_t)(t + 1) * NEXP);
+                std::vector<uint32_t> oi; std::vector<double> ow;
+                oracle_route(one, K, oi, ow);
+                for (uint32_t s = 0; s < K; ++s) {
+                    if (gi[(size_t)t * K + s] != oi[s]) ++bad;
+                    if (std::fabs((double)gw[(size_t)t * K + s] - ow[s]) > 1e-5) ++bad;
+                }
+            }
+            std::fprintf(stderr, "moe_route[M3] done bad=%d\n", bad);
+        }
+        // silu_mul x3
+        {
+            std::vector<float> g((size_t)M * N), u((size_t)M * N);
+            for (auto& v : g) v = rng_f() * 2.0f;
+            for (auto& v : u) v = rng_f();
+            vk::Buffer bg = ctx.alloc(g.size() * 4), bu = ctx.alloc(u.size() * 4);
+            std::memcpy(bg.ptr, g.data(), g.size() * 4);
+            std::memcpy(bu.ptr, u.data(), u.size() * 4);
+            vk::Dispatch d; d.p = &psilu;
+            d.args = {vk::Arg::B(bg), vk::Arg::B(bu), vk::Arg::V(N)};
+            d.grid[0] = (N + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
+            ctx.run({d});
+            const float* gg = bg.as<float>();
+            double w = 0.0;
+            for (size_t i = 0; i < g.size(); ++i) {
+                double want = (g[i] / (1.0 + std::exp(-(double)g[i]))) * u[i];
+                w = std::max(w, std::fabs(gg[i] - want) / (std::fabs(want) + 1e-6));
+                if (!std::isfinite(gg[i])) ++bad;
+            }
+            std::fprintf(stderr, "silu_mul[M3] worst=%.3g\n", w);
+            if (w > 1e-4) ++bad;
+        }
+        // wacc x3
+        {
+            std::vector<float> blk((size_t)M * N), dn((size_t)M * K * N), ws((size_t)M * K);
+            for (auto& v : blk) v = rng_f();
+            for (auto& v : dn) v = rng_f();
+            for (auto& v : ws) v = rng_f() * 0.5f;
+            vk::Buffer bb = ctx.alloc(blk.size() * 4), bd = ctx.alloc(dn.size() * 4), bw = ctx.alloc(ws.size() * 4);
+            std::memcpy(bb.ptr, blk.data(), blk.size() * 4);
+            std::memcpy(bd.ptr, dn.data(), dn.size() * 4);
+            std::memcpy(bw.ptr, ws.data(), ws.size() * 4);
+            vk::Dispatch d; d.p = &pwacc;
+            d.args = {vk::Arg::B(bb), vk::Arg::B(bd), vk::Arg::B(bw), vk::Arg::V(N), vk::Arg::V(K)};
+            d.grid[0] = (N + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
+            ctx.run({d});
+            const float* gb = bb.as<float>();
+            double w = 0.0, ma = 0.0;
+            for (uint32_t t = 0; t < M; ++t)
+                for (uint32_t i = 0; i < N; ++i) {
+                    double want = blk[(size_t)t * N + i];
+                    for (uint32_t s = 0; s < K; ++s) want += (double)ws[(size_t)t * K + s] * dn[((size_t)t * K + s) * N + i];
+                    double ae = std::fabs(gb[(size_t)t * N + i] - want);
+                    ma = std::max(ma, ae);
+                    if (ae > 1e-5 && ae > 1e-4 * std::fabs(want)) ++bad;
+                    w = std::max(w, ae / (std::fabs(want) + 1e-6));
+                }
+            std::fprintf(stderr, "wacc[M3] worst=%.3g maxabs=%.3g\n", w, ma);
+            if (ma > 1e-4) ++bad;
+        }
+    }
     if (bad) return 1;
     std::fprintf(stderr, "PASS moe_glue\n");
     return 0;

@@ -14,7 +14,8 @@ layout(push_constant) uniform PC { uint n; uint kuse; } pc;
 void main() {
     const uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) return;
+    const uint tok = gl_WorkGroupID.z;
     float acc = 0.0;
-    for (uint s = 0u; s < pc.kuse; ++s) acc += w[s] * dn[s * pc.n + i];
-    b[i] += acc;
+    for (uint s = 0u; s < pc.kuse; ++s) acc += w[tok * pc.kuse + s] * dn[(tok * pc.kuse + s) * pc.n + i];
+    b[tok * pc.n + i] += acc;
 }

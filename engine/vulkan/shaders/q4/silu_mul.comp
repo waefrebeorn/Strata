@@ -12,6 +12,7 @@ layout(push_constant) uniform PC { uint n; } pc;
 void main() {
     const uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) return;
-    float gv = g[i];
-    g[i] = (gv / (1.0 + exp(-gv))) * u[i];
+    const uint off = gl_WorkGroupID.z * pc.n;
+    float gv = g[off + i];
+    g[off + i] = (gv / (1.0 + exp(-gv))) * u[off + i];
 }

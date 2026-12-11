@@ -39,7 +39,8 @@ float tree_max_sum(float v, out float sum) {
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
-    float lv = (tid < pc.n_exp) ? lg[tid] : -1e30;
+    const uint tok = gl_WorkGroupID.z;
+    float lv = (tid < pc.n_exp) ? lg[tok * pc.n_exp + tid] : -1e30;
     float sum;
     tree_max_sum(lv, sum);
     if (tid == 0u) {
@@ -61,8 +62,8 @@ void main() {
         }
         float winv = 1.0 / ws;
         for (uint s = 0u; s < pc.k; ++s) {
-            idx[s] = sel[s];
-            w[s] = wsel[s] * winv;
+            idx[tok * pc.k + s] = sel[s];
+            w[tok * pc.k + s] = wsel[s] * winv;
         }
     }
 }

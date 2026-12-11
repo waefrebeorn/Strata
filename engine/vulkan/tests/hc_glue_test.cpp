@@ -49,7 +49,7 @@ int main() {
         std::memcpy(bx.ptr, x.data(), x.size() * 4);
         std::memcpy(bg.ptr, g.data(), g.size() * 4);
         vk::Dispatch d; d.p = &pnorm;
-        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bo), vk::Arg::V(D), vk::Arg::V(eps)};
+        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bo), vk::Arg::V(D), vk::Arg::V(eps), vk::Arg::V(HC * D)};
         d.grid[0] = HC; d.tg[0] = 256;
         ctx.run({d});
         std::vector<double> want(x.size());
@@ -70,7 +70,7 @@ int main() {
         vk::Buffer blo = ctx.alloc(lo.size() * 4), binj = ctx.alloc(HC * 4);
         std::memcpy(blo.ptr, lo.data(), lo.size() * 4);
         vk::Dispatch d; d.p = &psilu;
-        d.args = {vk::Arg::B(blo), vk::Arg::B(binj), vk::Arg::V(LR), vk::Arg::V(HC)};
+        d.args = {vk::Arg::B(blo), vk::Arg::B(binj), vk::Arg::V(LR), vk::Arg::V(HC), vk::Arg::V(LR + HC)};
         d.grid[0] = (LR + HC + 255) / 256; d.tg[0] = 256;
         ctx.run({d});
         std::vector<double> want(LR + HC);
@@ -91,7 +91,7 @@ int main() {
         std::memcpy(bx.ptr, xn.data(), xn.size() * 4);
         std::memcpy(bg.ptr, gate.data(), gate.size() * 4);
         vk::Dispatch d; d.p = &pcoll;
-        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bm), vk::Arg::V(D), vk::Arg::V(HC)};
+        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bm), vk::Arg::V(D), vk::Arg::V(HC), vk::Arg::V(HC * D)};
         d.grid[0] = (D + 255) / 256; d.tg[0] = 256;
         ctx.run({d});
         std::vector<double> want(D, 0.0);
@@ -114,7 +114,7 @@ int main() {
         std::memcpy(bb.ptr, blk.data(), blk.size() * 4);
         std::memcpy(bi.ptr, inj.data(), inj.size() * 4);
         vk::Dispatch d; d.p = &pcomb;
-        d.args = {vk::Arg::B(bs), vk::Arg::B(bb), vk::Arg::B(bi), vk::Arg::V(D), vk::Arg::V(HC)};
+        d.args = {vk::Arg::B(bs), vk::Arg::B(bb), vk::Arg::B(bi), vk::Arg::V(D), vk::Arg::V(HC), vk::Arg::V(HC * D)};
         d.grid[0] = (HC * D + 255) / 256; d.tg[0] = 256;
         ctx.run({d});
         std::vector<double> want(st.size());
@@ -125,6 +125,107 @@ int main() {
         double w = worst_rel(bs.as<float>(), want.data(), want.size(), &bad);
         std::fprintf(stderr, "hc_combine mode=%d worst=%.3g\n", mode, w);
         if (w > 1e-4) ++bad;
+    }
+    // --- batched M=3 (leg43): grid.z = token, tstride push ---
+    {
+        const uint32_t M = 3;
+        // norm_gamma
+        {
+            std::vector<float> x((size_t)M * HC * D), g((size_t)HC * D);
+            for (auto& v : x) v = rng_f() * 3.0f;
+            for (auto& v : g) v = 1.0f + rng_f() * 0.5f;
+            vk::Buffer bx = ctx.alloc(x.size() * 4), bg = ctx.alloc(g.size() * 4), bo = ctx.alloc(x.size() * 4);
+            std::memcpy(bx.ptr, x.data(), x.size() * 4);
+            std::memcpy(bg.ptr, g.data(), g.size() * 4);
+            vk::Dispatch d; d.p = &pnorm;
+            d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bo), vk::Arg::V(D), vk::Arg::V(eps), vk::Arg::V(HC * D)};
+            d.grid[0] = HC; d.grid[2] = M; d.tg[0] = 256;
+            ctx.run({d});
+            std::vector<double> want(x.size());
+            for (uint32_t t = 0; t < M; ++t)
+                for (uint32_t s = 0; s < HC; ++s) {
+                    double ss = 0.0;
+                    for (uint32_t i = 0; i < D; ++i) { double v = x[((size_t)t * HC + s) * D + i]; ss += v * v; }
+                    double inv = 1.0 / std::sqrt(ss / D + eps);
+                    for (uint32_t i = 0; i < D; ++i) want[((size_t)t * HC + s) * D + i] = x[((size_t)t * HC + s) * D + i] * inv * g[s * D + i];
+                }
+            double w = worst_rel(bo.as<float>(), want.data(), want.size(), &bad);
+            std::fprintf(stderr, "hc_norm_gamma[M3] worst=%.3g\n", w);
+            if (w > 1e-4) ++bad;
+        }
+        // silu_split
+        {
+            std::vector<float> lo((size_t)M * (LR + HC));
+            for (auto& v : lo) v = rng_f() * 2.0f;
+            vk::Buffer blo = ctx.alloc(lo.size() * 4), binj = ctx.alloc((size_t)M * HC * 4);
+            std::memcpy(blo.ptr, lo.data(), lo.size() * 4);
+            vk::Dispatch d; d.p = &psilu;
+            d.args = {vk::Arg::B(blo), vk::Arg::B(binj), vk::Arg::V(LR), vk::Arg::V(HC), vk::Arg::V(LR + HC)};
+            d.grid[0] = (LR + HC + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
+            ctx.run({d});
+            const float* gi = binj.as<float>();
+            double w = 0.0;
+            for (uint32_t t = 0; t < M; ++t) {
+                for (uint32_t i = 0; i < LR; ++i) {
+                    double v = lo[((size_t)t * (LR + HC)) + i];
+                    double wantv = v / (1.0 + std::exp(-v));
+                    double r = std::fabs(blo.as<float>()[((size_t)t * (LR + HC)) + i] - wantv) / (std::fabs(wantv) + 1e-9);
+                    if (r > w) w = r;
+                }
+                for (uint32_t s = 0; s < HC; ++s)
+                    if (std::fabs(gi[(size_t)t * HC + s] - lo[((size_t)t * (LR + HC)) + LR + s]) > 1e-6) ++bad;
+            }
+            std::fprintf(stderr, "hc_silu_split[M3] worst=%.3g\n", w);
+            if (w > 1e-4) ++bad;
+        }
+        // mix_collapse
+        {
+            std::vector<float> xn((size_t)M * HC * D), gate((size_t)M * HC * D);
+            for (auto& v : xn) v = rng_f();
+            for (auto& v : gate) v = rng_f() * 4.0f;
+            vk::Buffer bx = ctx.alloc(xn.size() * 4), bg = ctx.alloc(gate.size() * 4), bm = ctx.alloc((size_t)M * D * 4);
+            std::memcpy(bx.ptr, xn.data(), xn.size() * 4);
+            std::memcpy(bg.ptr, gate.data(), gate.size() * 4);
+            vk::Dispatch d; d.p = &pcoll;
+            d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bm), vk::Arg::V(D), vk::Arg::V(HC), vk::Arg::V(HC * D)};
+            d.grid[0] = (D + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
+            ctx.run({d});
+            std::vector<double> want((size_t)M * D, 0.0);
+            for (uint32_t t = 0; t < M; ++t)
+                for (uint32_t s = 0; s < HC; ++s)
+                    for (uint32_t i = 0; i < D; ++i) {
+                        double gv = 1.0 / (1.0 + std::exp(-(double)gate[((size_t)t * HC + s) * D + i]));
+                        want[(size_t)t * D + i] += xn[((size_t)t * HC + s) * D + i] * gv / HC;
+                    }
+            double w = worst_rel(bm.as<float>(), want.data(), want.size(), &bad);
+            std::fprintf(stderr, "hc_mix_collapse[M3] worst=%.3g\n", w);
+            if (w > 1e-4) ++bad;
+        }
+        // combine
+        {
+            std::vector<float> st((size_t)M * HC * D), blk((size_t)M * D), inj((size_t)M * HC);
+            for (auto& v : st) v = rng_f();
+            for (auto& v : blk) v = rng_f();
+            for (auto& v : inj) v = rng_f() * 2.0f;
+            vk::Buffer bs = ctx.alloc(st.size() * 4), bb = ctx.alloc(blk.size() * 4), bi = ctx.alloc(inj.size() * 4);
+            std::memcpy(bs.ptr, st.data(), st.size() * 4);
+            std::memcpy(bb.ptr, blk.data(), blk.size() * 4);
+            std::memcpy(bi.ptr, inj.data(), inj.size() * 4);
+            vk::Dispatch d; d.p = &pcomb;
+            d.args = {vk::Arg::B(bs), vk::Arg::B(bb), vk::Arg::B(bi), vk::Arg::V(D), vk::Arg::V(HC), vk::Arg::V(HC * D)};
+            d.grid[0] = (HC * D + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
+            ctx.run({d});
+            std::vector<double> want(st.size());
+            for (uint32_t t = 0; t < M; ++t)
+                for (uint32_t s = 0; s < HC; ++s) {
+                    double wgt = 2.0 / (1.0 + std::exp(-(double)inj[(size_t)t * HC + s]));
+                    for (uint32_t i = 0; i < D; ++i)
+                        want[((size_t)t * HC + s) * D + i] = st[((size_t)t * HC + s) * D + i] + blk[(size_t)t * D + i] * wgt;
+                }
+            double w = worst_rel(bs.as<float>(), want.data(), want.size(), &bad);
+            std::fprintf(stderr, "hc_combine[M3] worst=%.3g\n", w);
+            if (w > 1e-4) ++bad;
+        }
     }
     if (bad) return 1;
     std::fprintf(stderr, "PASS hc_glue\n");

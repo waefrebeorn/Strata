@@ -106,7 +106,7 @@ void Runner::hc_mix(const std::string& norm, const std::string& down, const std:
                          norm.c_str(), gm[0], gm[1], st[0], st[NE], DW(norm).bytes);
         }
         vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
-        d.args = {vk::Arg::B(streams), vk::Arg::B(DW(norm)), vk::Arg::B(xn), vk::Arg::V(NE), vk::Arg::V(EPS)};
+        d.args = {vk::Arg::B(streams), vk::Arg::B(DW(norm)), vk::Arg::B(xn), vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
         d.grid[0] = HC; d.tg[0] = 256; run1(d);
     }
     const uint32_t drows = head ? LR : LR + HC;
@@ -114,14 +114,14 @@ void Runner::hc_mix(const std::string& norm, const std::string& down, const std:
     gemv(DW(down), xn, loinj, td->type, HID, drows, 1.0f / (float)HC);
     {   // silu lo in place; inject = tail rows (skipped for head: hc=0)
         vk::Dispatch d; d.p = &pipe["hc_silu_split"];
-        d.args = {vk::Arg::B(loinj), vk::Arg::B(inject), vk::Arg::V(LR), vk::Arg::V(head ? 0u : HC)};
+        d.args = {vk::Arg::B(loinj), vk::Arg::B(inject), vk::Arg::V(LR), vk::Arg::V(head ? 0u : HC), vk::Arg::V(LR + HC)};
         d.grid[0] = (drows + 255) / 256; d.tg[0] = 256; run1(d);
     }
     const q4gguf::Tensor* tu = T(up);
     gemv(DW(up), loinj, gatebuf, tu->type, LR, HID);
     {   // mixed = mean_s xn[s] * sigmoid(gate[s])
         vk::Dispatch d; d.p = &pipe["hc_mix_collapse"];
-        d.args = {vk::Arg::B(xn), vk::Arg::B(gatebuf), vk::Arg::B(mixed), vk::Arg::V(NE), vk::Arg::V(HC)};
+        d.args = {vk::Arg::B(xn), vk::Arg::B(gatebuf), vk::Arg::B(mixed), vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
         d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d);
     }
     if (std::getenv("Q4RUN_TRACE")) {
@@ -303,7 +303,7 @@ int Runner::step(int32_t tok) {
             gemv(DW("blk.1.ple_value.weight"), ple_emb, ple_val, 30, 2048, NE);
             auto gn = [&](const vk::Buffer& X, const std::string& wname, const vk::Buffer& Y) {
                 vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
-                d.args = {vk::Arg::B(X), vk::Arg::B(DW(wname)), vk::Arg::B(Y), vk::Arg::V(NE), vk::Arg::V(EPS)};
+                d.args = {vk::Arg::B(X), vk::Arg::B(DW(wname)), vk::Arg::B(Y), vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
                 d.grid[0] = HC; d.tg[0] = 256; run1(d);
             };
             gn(ple_key, "blk.1.ple_norm_key.weight", ple_kn);
@@ -407,7 +407,7 @@ int Runner::step(int32_t tok) {
             gemv(DW(blk(il, "attn_output.weight")), attnout, block, to->type, NH * HD, NE);
         }
         {   vk::Dispatch d; d.p = &pipe["hc_combine"];
-            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC)};
+            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
             d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
 
         // ---- ffn half ----
@@ -527,7 +527,7 @@ int Runner::step(int32_t tok) {
             d3.grid[0] = (NE + 255) / 256; d3.tg[0] = 256; run1(d3);
         }
         {   vk::Dispatch d; d.p = &pipe["hc_combine"];
-            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC)};
+            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
             d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
         flush();  // segment boundary: experts of this layer done (profile splits dense/expert)
     }

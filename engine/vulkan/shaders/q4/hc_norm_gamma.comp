@@ -11,14 +11,14 @@ layout(set = 0, binding = 0) readonly buffer X { float x[]; };
 layout(set = 0, binding = 1) readonly buffer GAMMA { float g[]; };
 layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 
-layout(push_constant) uniform PC { uint D; float eps; } pc;
+layout(push_constant) uniform PC { uint D; float eps; uint tstride; } pc;
 
 shared float red[256];
 
 void main() {
     const uint s = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
-    const uint off = s * pc.D;
+    const uint off = gl_WorkGroupID.z * pc.tstride + s * pc.D;
     float ss = 0.0;
     for (uint d = tid; d < pc.D; d += 256u) {
         float v = x[off + d];
@@ -32,6 +32,6 @@ void main() {
     }
     const float inv = inversesqrt(red[0] / float(pc.D) + pc.eps);
     for (uint d = tid; d < pc.D; d += 256u) {
-        o[off + d] = x[off + d] * inv * g[off + d];
+        o[off + d] = x[off + d] * inv * g[s * pc.D + d];
     }
 }
