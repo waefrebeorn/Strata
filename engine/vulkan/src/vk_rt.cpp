@@ -249,6 +249,14 @@ void save_vcache(VkDevice dev, VkPipelineCache c, const VkPhysicalDeviceProperti
 }  // namespace
 
 Context::Context() : impl_(new Impl) {
+    const double _ct0 = vk::now_s();
+    // Loader ICD scan tax (wakeup #56): with many ICDs installed (this box
+    // has 9), vkCreateInstance probes every one (~1.3s). STRATA_VK_ICD=<file>
+    // restricts the loader to that ICD json (setenv only if unset; must run
+    // before the first Vulkan call -- the ctor is that place). Equivalent
+    // shell knobs: VK_ICD_FILENAMES=..., VK_LOADER_DRIVERS_SELECT=*nvidia*.
+    if (const char* e = std::getenv("STRATA_VK_ICD"); e && *e)
+        ::setenv("VK_ICD_FILENAMES", e, 0);
     Impl& i = *impl_;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "strata";
@@ -257,9 +265,11 @@ Context::Context() : impl_(new Impl) {
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
     vk_check(vkCreateInstance(&ici, nullptr, &i.inst), "vkCreateInstance");
+    if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] ctx: instance %.2f\n", vk::now_s() - _ct0);
 
     uint32_t n_phys = 0;
     vkEnumeratePhysicalDevices(i.inst, &n_phys, nullptr);
+    if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] ctx: enum-phys %.2f\n", vk::now_s() - _ct0);
     if (!n_phys) fatal("vkEnumeratePhysicalDevices", "no Vulkan devices");
     std::vector<VkPhysicalDevice> phys(n_phys);
     vkEnumeratePhysicalDevices(i.inst, &n_phys, phys.data());
@@ -458,6 +468,7 @@ Context::Context() : impl_(new Impl) {
                 (unsigned)i.sg_size_control, (unsigned)i.full_subgroups);
     }
     i.vcache = create_vcache(i.dev, i.props, i.vcache_path);
+    if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] ctx: ctor-total %.2f\n", vk::now_s() - _ct0);
     if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] context ready mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
     i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
     i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
