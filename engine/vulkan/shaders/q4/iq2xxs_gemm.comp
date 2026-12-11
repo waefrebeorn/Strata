@@ -190,6 +190,8 @@ void main() {
     if (t < 256u) grid2[t] = uvec2(IQ2XXS_GRID_LO[t], IQ2XXS_GRID_HI[t]);
     if (t < 32u) kstab[t] = KSIGNS[t];
     barrier();
+    float accr[8];
+    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
 
     for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
         const uint blk256 = k0 >> 8u;
@@ -236,13 +238,14 @@ void main() {
         for (uint e = 0u; e < 8u; ++e) {
             const uint idx = t + e * 256u;
             const uint m = idx >> 7u, n = idx & 127u;
-            const uint gn = n0 + n;
-            if (m < rows16 && gn < pc.N) {
-                const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
-                const uint yo = (arow + m) * pc.N + gn;
-                if (k0 == 0u) y[yo] = val; else y[yo] += val;
-            }
+            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
         }
         barrier();
+    }
+    for (uint e = 0u; e < 8u; ++e) {
+        const uint idx = t + e * 256u;
+        const uint m = idx >> 7u, n = idx & 127u;
+        const uint gn = n0 + n;
+        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
     }
 }

@@ -563,6 +563,8 @@ void main() {
     const uint wbase = grp_e * pc.N * nb * 82u;
     for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);
     barrier();
+    float accr[8];
+    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
 
     for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
         const uint blk256 = k0 >> 8u;
@@ -613,12 +615,7 @@ void main() {
             for (uint e = 0u; e < 8u; ++e) {
                 const uint idx = t + e * 256u;
                 const uint m = idx >> 7u, n = idx & 127u;
-                const uint gn = n0 + n;
-                if (m < rows16 && gn < pc.N) {
-                    const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
-                    const uint yo = (arow + m) * pc.N + gn;
-                    if (k0 == 0u && 0 == 0) y[yo] = val; else y[yo] += val;
-                }
+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
             }
             barrier();
         }
@@ -635,15 +632,16 @@ void main() {
             for (uint e = 0u; e < 8u; ++e) {
                 const uint idx = t + e * 256u;
                 const uint m = idx >> 7u, n = idx & 127u;
-                const uint gn = n0 + n;
-                if (m < rows16 && gn < pc.N) {
-                    const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
-                    const uint yo = (arow + m) * pc.N + gn;
-                    if (k0 == 0u && 1 == 0) y[yo] = val; else y[yo] += val;
-                }
+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
             }
             barrier();
         }
         barrier();
+    }
+    for (uint e = 0u; e < 8u; ++e) {
+        const uint idx = t + e * 256u;
+        const uint m = idx >> 7u, n = idx & 127u;
+        const uint gn = n0 + n;
+        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
     }
 }
