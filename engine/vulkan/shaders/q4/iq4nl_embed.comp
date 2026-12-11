@@ -1,0 +1,39 @@
+// iq4nl_embed.comp - token embedding row lookup (IQ4_NL) for Qwen4.
+// One workgroup (256 threads) per token; thread strides elements of the row.
+// IQ4_NL block = 18 bytes / 32 elems: d(fp16) + qs[16]; y[j]=d*KV[qs[j]&15],
+// y[j+16]=d*KV[qs[j]>>4]. KV = ggml kvalues_iq4nl. Buffers: EMBD(uint IQ4_NL
+// rows), IDS(uint token ids), Y(f32 [ntok][D]). Push {D, stride_bytes}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EMBD { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer IDS { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint D; uint row_bytes; } pc;
+
+const int KV[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+uint byte_at(uint idx) {
+    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+float half_at(uint byte_idx) {
+    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
+    return unpackHalf2x16(word).x;
+}
+
+void main() {
+    const uint tok = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint base = ids[tok] * pc.row_bytes;
+    const uint ybase = tok * pc.D;
+    for (uint e = tid; e < pc.D; e += 256u) {
+        const uint blk = base + (e >> 5u) * 18u;
+        const float d = half_at(blk);
+        const uint j = e & 31u;
+        const uint qb = byte_at(blk + 2u + (j & 15u));
+        const uint code = (j < 16u) ? (qb & 0xFu) : (qb >> 4u);
+        y[ybase + e] = d * float(KV[code]);
+    }
+}
