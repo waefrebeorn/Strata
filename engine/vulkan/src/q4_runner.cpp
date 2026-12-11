@@ -162,13 +162,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -738,14 +738,13 @@ int Runner::prefill(const int32_t* toks, int M_) {
                       vk::Arg::V(NE), vk::Arg::V((uint32_t)(te->nbytes / te->dims[1]))};
             d.grid[0] = 1; d.tg[0] = 256; run1(d);
         }
-        flushsync();
-        float* st = pf_streams.as<float>(); const float* e = pf_emb.as<float>();
-        for (uint32_t t = 0; t < M; ++t)
-            for (uint32_t s = 0; s < HC; ++s)
-                std::memcpy(st + ((size_t)t * HC + s) * NE, e + (size_t)t * NE, NE * 4);
-        if (std::getenv("PF_TRACE")) {
-            std::fprintf(stderr, "pftrace embed st0=%g %g %g %g st2048=%g\n", st[0], st[1], st[2], st[3], st[NE]);
-            if (M > 1) std::fprintf(stderr, "pftrace embed tok1 st=%g %g %g %g\n", st[HID], st[HID + 1], st[HID + 2], st[HID + 3]);
+        {   // GPU broadcast embed rows to all 4 HC streams (host BAR readback measured ~200ms@512 - never read pf_emb on host)
+            vk::Dispatch d; d.p = &pipe["stream_bcast"];
+            d.args = {vk::Arg::B(pf_emb), vk::Arg::B(pf_streams), vk::Arg::V(NE)};
+            d.grid[0] = M; d.grid[1] = HC; d.tg[0] = 256; run1(d);
+        }
+        if (std::getenv("PF_TRACE")) {   // (PF_TRACE host readback removed with leg70; streams now GPU-only)
+            std::fprintf(stderr, "pftrace embed (gpu)\n");
         }
     }
 

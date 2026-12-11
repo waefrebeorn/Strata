@@ -1,0 +1,20 @@
+// stream_bcast.comp - copy each token embedding row to the 4 HC streams.
+// One WG (256 threads) per (token, stream): grid.x=token, grid.y=stream.
+// Buffers: EMB f32 [M][NE], OUT f32 [M][HC*NE]. Push {NE}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EMB { float emb[]; };
+layout(set = 0, binding = 1) writeonly buffer OUT { float o[]; };
+
+layout(push_constant) uniform PC { uint NE; } pc;
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint s = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint dst = t * 4u * pc.NE + s * pc.NE;
+    const uint src = t * pc.NE;
+    for (uint i = tid; i < pc.NE; i += 256u) o[dst + i] = emb[src + i];
+}
