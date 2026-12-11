@@ -19,8 +19,8 @@ shared int8_t bscr[1024];  // per-WG dequant tile [32k][32n] in shared (leg72: w
 layout(set = 0, binding = 4) readonly buffer SUMA { int suma[]; };
 layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 
-shared float dg[32];            // per-col d*scale for current chunk
-shared float dm[32];            // per-col dmin*minscale for current chunk
+shared float dg[2][32];  // double-buffered (leg86 probe)            // per-col d*scale for current chunk
+shared float dm[2][32];            // per-col dmin*minscale for current chunk
 shared int32_t tmps[2048];      // per-subgroup int32 tiles [sg][16][16] flat
 
 void scale_min_of(uint j, uint s0, uint s1, uint s2, uint s3, uint s4, uint s5,
@@ -81,11 +81,11 @@ void main() {
                            s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
                 uint dq, mq;
                 scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
-                dg[t] = d * float(dq);
-                dm[t] = dmin * float(mq);
+                dg[(k0 >> 5u) & 1u][t] = d * float(dq);
+                dm[(k0 >> 5u) & 1u][t] = dmin * float(mq);
             } else {
-                dg[t] = 0.0;
-                dm[t] = 0.0;
+                dg[(k0 >> 5u) & 1u][t] = 0.0;
+                dm[(k0 >> 5u) & 1u][t] = 0.0;
             }
         }
         // 2) dequant B tile: 1024 elems, 4 per thread. idx -> j=idx>>5 (k), n=idx&31
@@ -121,9 +121,8 @@ void main() {
             const uint col = (t & 15u) | ((a & 1u) << 4u);
             const uint s2 = (row >> 4u) * 2u + (col >> 4u);
             const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
-            accr[a] += sx[(m0 + row) * ng + chunk] * (dg[col] * tv - dm[col] * float(suma[(m0 + row) * ng + chunk]));
+            accr[a] += sx[(m0 + row) * ng + chunk] * (dg[chunk & 1u][col] * tv - dm[chunk & 1u][col] * float(suma[(m0 + row) * ng + chunk]));
         }
-        barrier();
     }
     // 5) store guarded (register accumulator, conflict-free ownership)
     {

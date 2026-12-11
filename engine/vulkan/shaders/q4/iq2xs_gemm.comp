@@ -12,7 +12,6 @@ layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 layout(set = 0, binding = 3) buffer Y { float y[]; };
-shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
 layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 layout(push_constant) uniform PC { uint N; uint K; } pc;
 
@@ -289,7 +288,8 @@ const uint KSIGNS[32] = uint[32](
 
 shared uint gridLO[512]; shared uint gridHI[512];
 shared uint kstab[32];
-shared float dg[2][128];
+shared float dg[2][2][128];
+shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
 shared int32_t tmps[2048];
 
 uint rdbyte(uint byteidx) {
@@ -339,7 +339,7 @@ void main() {
                 const float d = half_at(bb);
                 const uint sb = rdbyte(bb + 66u + ib);
                 const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-                dg[h][n] = db;
+                dg[(k0 >> 5u) & 1u][h][n] = db;
                 const uint q01 = get32(bb + 2u + ib * 8u);
                 const uint q23 = get32(bb + 6u + ib * 8u);
                 for (uint jj = 0u; jj < 16u; ++jj) {
@@ -352,14 +352,14 @@ void main() {
                     const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
                     const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[ + h * 4096u + j * 128u + n] = int8_t(v);
-                    bscr[ + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
+                    bscr[h * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
                 }
             } else {
-                dg[h][n] = 0.0;
-                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
-                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
-                dg[1u - h][n] = 0.0;
+                dg[(k0 >> 5u) & 1u][h][n] = 0.0;
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[(h * 16u + jj) * 128u + n] = int8_t(0);
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
+                dg[(k0 >> 5u) & 1u][1u - h][n] = 0.0;
             }
         }
         barrier();
@@ -376,7 +376,7 @@ void main() {
             for (uint e = 0u; e < 8u; ++e) {
                 const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
                 const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][0][n];
             }
             barrier();
         }
@@ -393,11 +393,11 @@ void main() {
             for (uint e = 0u; e < 8u; ++e) {
                 const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
                 const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][1][n];
             }
             barrier();
         }
-        barrier();
+        // (leg86: trailing barrier removed, dg double-buffered)
     }
     for (uint e = 0u; e < 8u; ++e) {
         const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);

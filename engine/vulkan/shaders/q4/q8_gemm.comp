@@ -17,7 +17,7 @@ layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
 shared int8_t bscr[1024];  // per-WG dequant tile in shared (leg72)
 layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; float oscale; uint ys; } pc;
 
-shared float dg[32];
+shared float dg[2][32];  // double-buffered (leg86)
 shared int32_t tmps[2048];
 
 uint rdbyte(uint byteidx) {
@@ -45,8 +45,8 @@ void main() {
             if (gn < pc.N) {
                 const uint bb = gn * nb * 34u + blk * 34u;
                 const uint hw = rdbyte(bb) | (rdbyte(bb + 1u) << 8u);
-                dg[t] = unpackHalf2x16(hw).x;
-            } else dg[t] = 0.0;
+                dg[(k0 >> 5u) & 1u][t] = unpackHalf2x16(hw).x;
+            } else dg[(k0 >> 5u) & 1u][t] = 0.0;
         }
         for (uint e = 0u; e < 4u; ++e) {
             const uint idx = t * 4u + e;
@@ -75,9 +75,9 @@ void main() {
             const uint col = (t & 15u) | ((a & 1u) << 4u);
             const uint s2 = (row >> 4u) * 2u + (col >> 4u);
             const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
-            accr[a] += sx[(m0 + row) * ng + chunk] * dg[col] * tv;
+            accr[a] += sx[(m0 + row) * ng + chunk] * dg[chunk & 1u][col] * tv;
         }
-        barrier();
+        // (leg86: trailing barrier removed, dg double-buffered)
     }
     for (uint a = 0u; a < 8u; ++a) {
             const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);

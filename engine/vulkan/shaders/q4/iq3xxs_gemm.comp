@@ -12,7 +12,6 @@ layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 layout(set = 0, binding = 3) buffer Y { float y[]; };
-shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
 layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 layout(push_constant) uniform PC { uint N; uint K; } pc;
 
@@ -95,7 +94,8 @@ const uint KSIGNS[32] = uint[32](
 
 shared uint grid3[256];
 shared uint kstab[32];
-shared float dg[128];
+shared float dg[2][128];
+shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
 shared int32_t tmps[2048];
 
 uint rdbyte(uint byteidx) {
@@ -145,7 +145,7 @@ void main() {
                 const float d = half_at(bb);
                 const uint aux = get32(bb + 66u + ib * 4u);
                 const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
-                dg[n] = db;
+                dg[(k0 >> 5u) & 1u][n] = db;
                 const uint qs2 = get32(bb + 2u + ib * 8u);
                 const uint qs2b = get32(bb + 6u + ib * 8u);
                 for (uint jj = 0u; jj < 16u; ++jj) {
@@ -158,11 +158,11 @@ void main() {
                     const uint w = (l < 4u) ? grid3[i1] : grid3[i2];
                     const uint byte = (w >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[ + j * 128u + n] = int8_t(v);
+                    bscr[j * 128u + n] = int8_t(v);
                 }
             } else {
-                dg[n] = 0.0;
-                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
+                dg[(k0 >> 5u) & 1u][n] = 0.0;
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[(h * 16u + jj) * 128u + n] = int8_t(0);
                 
             }
         }
@@ -179,9 +179,9 @@ void main() {
         for (uint e = 0u; e < 8u; ++e) {
             const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
             const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
+            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][n];
         }
-        barrier();
+        // (leg86: trailing barrier removed, dg double-buffered)
     }
     for (uint e = 0u; e < 8u; ++e) {
         const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);

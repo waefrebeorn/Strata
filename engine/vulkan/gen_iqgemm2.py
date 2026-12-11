@@ -22,8 +22,7 @@ layout(set = 0, binding = 0) readonly buffer W {{ uvec4 w4[]; }};
 layout(set = 0, binding = 1) readonly buffer A {{ int8_t a[]; }};
 layout(set = 0, binding = 2) readonly buffer SX {{ float sx[]; }};
 layout(set = 0, binding = 3) buffer Y {{ float y[]; }};
-layout(set = 0, binding = 4) buffer BSCR {{ int8_t bscr[]; }};
-layout(set = 0, binding = 5) readonly buffer GTAB {{ uvec4 gtab[]; }};
+layout(set = 0, binding = 4) readonly buffer GTAB {{ uvec4 gtab[]; }};
 layout(push_constant) uniform PC {{ uint N; uint K; }} pc;
 
 {tables}
@@ -31,6 +30,7 @@ layout(push_constant) uniform PC {{ uint N; uint K; }} pc;
 shared {griddecl}
 {ksdecl}
 shared float dg[{dgdecl}];
+shared int8_t bscr[{bscrn}];  // per-WG dequant tile in shared (leg72)
 shared int32_t tmps[4096];
 
 uint rdbyte(uint byteidx) {{
@@ -80,14 +80,13 @@ void main() {{
 {dequant}
             }} else {{
                 {zerodg}
-                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * {bscrn}u + (h * 16u + jj) * 128u + n] = int8_t(0);
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[(h * 16u + jj) * 128u + n] = int8_t(0);
                 {zerodg2}
             }}
         }}
-        memoryBarrierBuffer();
         barrier();
 {steps}
-        barrier();
+        // (leg86: trailing barrier removed, dg double-buffered)
     }}
     for (uint e = 0u; e < 8u; ++e) {{
         const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
@@ -103,7 +102,7 @@ def steps_single():
         coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
         coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
         coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(fb, bscr, wgid * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
         acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
         coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
         barrier();
@@ -111,7 +110,7 @@ def steps_single():
         for (uint e = 0u; e < 8u; ++e) {
             const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
             const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
+            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][n];
         }'''
 
 def steps_double():
@@ -121,7 +120,7 @@ def steps_double():
             coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
             coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
             coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(fb, bscr, wgid * 8192u + {s}u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, bscr, {s}u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
             coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
             acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
             coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
@@ -130,7 +129,7 @@ def steps_double():
             for (uint e = 0u; e < 8u; ++e) {{
                 const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
                 const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
-                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[{s}][n];
+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[chunk & 1u][{s}][n];
             }}
             barrier();
         }}""")
@@ -142,10 +141,10 @@ def steps_double_fused():
             coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
             coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
             coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
-            coopMatLoad(fb, bscr, wgid * 8192u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
             coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(fb, bscr, wgid * 8192u + 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, bscr, 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
             coopMatStore(acc, tmps, sg * 256u + 2048u, 16u, gl_CooperativeMatrixLayoutRowMajor);
             barrier();
@@ -154,16 +153,16 @@ def steps_double_fused():
                 const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
                 const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
                 const float sxm = sx[(arow + m) * ng + chunk];
-                accr[e] += sxm * (dg[0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
-                                + dg[1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
+                accr[e] += sxm * (dg[chunk & 1u][0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
+                                + dg[chunk & 1u][1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
             }
-            barrier();
+            // (leg86: fused trailing barrier removed)
         }"""
 
 def gen(name, disp, bs, tables, griddecl, ksdecl, gridload, dequant, two):
-    dgdecl = '2][128' if two else '128'
-    zerodg = 'dg[h][n] = 0.0;' if two else 'dg[n] = 0.0;'
-    zerodg2 = 'for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);\n                dg[1u - h][n] = 0.0;' if two else ''
+    dgdecl = '2][2][128' if two else '2][128'
+    zerodg = 'dg[(k0 >> 5u) & 1u][h][n] = 0.0;' if two else 'dg[(k0 >> 5u) & 1u][n] = 0.0;'
+    zerodg2 = 'for (uint jj = 0u; jj < 16u; ++jj) bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);\n                dg[(k0 >> 5u) & 1u][1u - h][n] = 0.0;' if two else ''
     s = SKEL.format(name=name, disp=disp, extra=' x2 half-tiles (two db scales per chunk)' if two else '',
                     tables=tables, griddecl=griddecl, ksdecl=ksdecl, dgdecl=dgdecl,
                     gridload=gridload, bs=bs, bscrn=('8192' if two else '4096'),
@@ -179,7 +178,7 @@ tab = grab_tables('shaders/q4/iq2xxs_mv.comp', ['IQ2XXS_GRID_LO', 'IQ2XXS_GRID_H
 deq = '''                const uint aux0 = get32(bb + 2u + ib * 8u);
                 const uint aux1 = get32(bb + 6u + ib * 8u);
                 const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
-                dg[n] = db;
+                dg[(k0 >> 5u) & 1u][n] = db;
                 for (uint jj = 0u; jj < 16u; ++jj) {
                     const uint j = h * 16u + jj;
                     const uint sub = j >> 3u, l = j & 7u;
@@ -189,7 +188,7 @@ deq = '''                const uint aux0 = get32(bb + 2u + ib * 8u);
                     const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
                     const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[j * 128u + n] = int8_t(v);
                 }'''
 gen('iq2xxs', 'IQ2_XXS', 66, tab, 'uint gridLO[256]; shared uint gridHI[256];', 'shared uint kstab[32];',
     'if (t < 256u) { gridLO[t] = IQ2XXS_GRID_LO[t]; gridHI[t] = IQ2XXS_GRID_HI[t]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
@@ -198,7 +197,7 @@ gen('iq2xxs', 'IQ2_XXS', 66, tab, 'uint gridLO[256]; shared uint gridHI[256];', 
 tab = grab_tables('shaders/q4/iq2xs_mv.comp', ['IQ2XS_GRID_LO', 'IQ2XS_GRID_HI', 'KSIGNS'])
 deq = '''                const uint sb = rdbyte(bb + 66u + ib);
                 const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-                dg[h][n] = db;
+                dg[(k0 >> 5u) & 1u][h][n] = db;
                 const uint q01 = get32(bb + 2u + ib * 8u);
                 const uint q23 = get32(bb + 6u + ib * 8u);
                 for (uint jj = 0u; jj < 16u; ++jj) {
@@ -211,8 +210,8 @@ deq = '''                const uint sb = rdbyte(bb + 66u + ib);
                     const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
                     const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
-                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
+                    bscr[h * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
                 }'''
 gen('iq2xs', 'IQ2_XS', 74, tab, 'uint gridLO[512]; shared uint gridHI[512];', 'shared uint kstab[32];',
     'for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True)
@@ -221,7 +220,7 @@ gen('iq2xs', 'IQ2_XS', 74, tab, 'uint gridLO[512]; shared uint gridHI[512];', 's
 tab = grab_tables('shaders/q4/iq2s_mv.comp', ['IQ2S_GRID_LO', 'IQ2S_GRID_HI'])
 deq = '''                const uint sb = rdbyte(bb + 74u + ib);
                 const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-                dg[h][n] = db;
+                dg[(k0 >> 5u) & 1u][h][n] = db;
                 const uint qh = rdbyte(bb + 66u + ib);
                 const uint qs4 = get32(bb + 2u + ib * 4u);
                 const uint signs4 = get32(bb + 34u + ib * 4u);
@@ -233,8 +232,8 @@ deq = '''                const uint sb = rdbyte(bb + 74u + ib);
                     const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
                     const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
-                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
+                    bscr[h * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
                 }'''
 gen('iq2s', 'IQ2_S', 82, tab, 'uint gridLO[1024]; shared uint gridHI[1024];', '',
     'for (uint i = t; i < 1024u; i += 256u) { gridLO[i] = IQ2S_GRID_LO[i]; gridHI[i] = IQ2S_GRID_HI[i]; }', deq, 'fused')
@@ -243,7 +242,7 @@ gen('iq2s', 'IQ2_S', 82, tab, 'uint gridLO[1024]; shared uint gridHI[1024];', ''
 tab = grab_tables('shaders/q4/iq3xxs_mv.comp', ['IQ3XXS_GRID', 'KSIGNS'])
 deq = '''                const uint aux = get32(bb + 66u + ib * 4u);
                 const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
-                dg[n] = db;
+                dg[(k0 >> 5u) & 1u][n] = db;
                 const uint qs2 = get32(bb + 2u + ib * 8u);
                 const uint qs2b = get32(bb + 6u + ib * 8u);
                 for (uint jj = 0u; jj < 16u; ++jj) {
@@ -256,7 +255,7 @@ deq = '''                const uint aux = get32(bb + 66u + ib * 4u);
                     const uint w = (l < 4u) ? grid3[i1] : grid3[i2];
                     const uint byte = (w >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[j * 128u + n] = int8_t(v);
                 }'''
 gen('iq3xxs', 'IQ3_XXS', 98, tab, 'uint grid3[256];', 'shared uint kstab[32];',
     'if (t < 256u) grid3[t] = IQ3XXS_GRID[t];\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)

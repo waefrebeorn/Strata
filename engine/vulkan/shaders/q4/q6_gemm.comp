@@ -16,7 +16,7 @@ layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
 shared int8_t bscr[2048];  // per-WG dequant tile in shared (leg72)
 layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
 
-shared float dg[2][32];
+shared float dg[2][2][32];  // [chunkpar][hf][col] (leg86)
 shared int32_t tmps[2048];
 
 uint rdbyte(uint byteidx) {
@@ -55,9 +55,9 @@ void main() {
             if (gn < pc.N) {
                 const uint bb = gn * nb * 210u + blk * 210u;
                 const float d = unpackHalf2x16(rdbyte(bb + 208u) | (rdbyte(bb + 209u) << 8u)).x;
-                dg[0][t] = d * float(s8of(rdbyte(bb + 192u + sc0)));
-                dg[1][t] = d * float(s8of(rdbyte(bb + 192u + sc1)));
-            } else { dg[0][t] = 0.0; dg[1][t] = 0.0; }
+                dg[(k0 >> 5u) & 1u][0][t] = d * float(s8of(rdbyte(bb + 192u + sc0)));
+                dg[(k0 >> 5u) & 1u][1][t] = d * float(s8of(rdbyte(bb + 192u + sc1)));
+            } else { dg[(k0 >> 5u) & 1u][0][t] = 0.0; dg[(k0 >> 5u) & 1u][1][t] = 0.0; }
         }
         // dequant full 32x32 tile into two half-tiles (zero-padded opposite halves)
         for (uint e = 0u; e < 4u; ++e) {
@@ -97,11 +97,11 @@ void main() {
             const uint col = (t & 15u) | ((a & 1u) << 4u);
                 const uint s2 = (row >> 4u) * 2u + (col >> 4u);
                 const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
-                accr[a] += sx[(m0 + row) * ng + chunk] * dg[hf][col] * tv;
+                accr[a] += sx[(m0 + row) * ng + chunk] * dg[chunk & 1u][hf][col] * tv;
             }
             barrier();
         }
-        barrier();
+        // (leg86: trailing barrier removed, dg double-buffered)
     }
     for (uint a = 0u; a < 8u; ++a) {
             const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
