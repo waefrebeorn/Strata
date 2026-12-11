@@ -338,6 +338,13 @@ struct InkVulkanModel {
     bool page16k = false;                  // the 16 KiB-aligned .strata layout (SQ-20 v2 and later): the only pack DFlash 2 is validated on (strata_layout.hpp)
     static constexpr size_t kMaxSec4Chunks = 4;
     vk::Buffer sec1_buf;                  // zero-copy wrap over Section 1 (trunk + DSpark)
+    // wakeup #63: sec1 wrap hoisted onto a thread during the expert-plan
+    // CPU phase; consumed by do_wraps step 1 when sec1_early_done_ is set.
+    vk::Buffer sec1_buf_early_;
+    uint64_t sec1_map_len_early_ = 0;
+    bool sec1_early_done_ = false;
+    bool sec1_early_used_ = false;
+    std::string sec1_early_err_;
     uint64_t sec1_map_off = 0;
     vk::Buffer sec4_bufs[kMaxSec4Chunks]; // 1..4 page-aligned zero-copy Vulkan buffers over Section 4
     size_t n_sec4_chunks = 0;
@@ -493,6 +500,33 @@ struct InkVulkanModel {
 
     // Wrap Section 1 and Section 4 as separate page-aligned zero-copy Vulkan buffers, splitting Section 4
     // into up to kMaxSec4Chunks buffers when Section 4 > maxBufferLength (fixes #6630 out-of-bounds sec4 read!).
+    // Sec1 wrap on a side thread (wakeup #63): identical math to do_wraps
+    // step 1. Runs while the main thread does the expert-plan CPU phase
+    // (no Vulkan calls there), so Impl has a single writer at all times.
+    void early_sec1_wrap(vk::Context& cx) {
+        const uint64_t pg = 16384ull;
+        const uint64_t hw_max_buf = (cx.max_buffer_length() / pg) * pg;
+        sec1_map_off = (sec1_off / pg) * pg;
+        const uint64_t sec1_end_pg = std::min<uint64_t>(map_len, ((sec1_off + sec1_bytes + pg - 1) / pg) * pg);
+        sec1_map_len_early_ = std::max<uint64_t>(pg, sec1_end_pg > sec1_map_off ? (sec1_end_pg - sec1_map_off) : pg);
+        if (sec1_map_len_early_ <= hw_max_buf) {
+            sec1_buf_early_ = cx.wrap(base + sec1_map_off, sec1_map_len_early_);
+        } else {
+            sec1_buf_early_ = cx.wrap(base + sec1_map_off, sec1_map_len_early_, 1ull << 30);
+        }
+        for (const auto* tab : {&man.T, &man.D}) {
+            for (const auto& kv : *tab) {
+                const uint64_t at = (sec1_off - sec1_map_off) + kv.second.off;
+                if (sec1_buf_early_.span_at(at) < kv.second.bytes) {
+                    sec1_early_err_ = "Section 1 tensor " + kv.first + " (" + std::to_string(kv.second.bytes) +
+                                      " bytes) crosses a device buffer chunk; its tail would read as zeros";
+                    return;
+                }
+            }
+        }
+        sec1_early_done_ = true;
+    }
+
     bool wrap_model_buffers(vk::Context& cx, const std::vector<uint64_t>& exp_body_bytes, std::string& err) {
         exp_body_bytes_ = exp_body_bytes;
         const double tw0 = vk::now_s();
@@ -524,7 +558,14 @@ struct InkVulkanModel {
         uint64_t chunk_start[kMaxSec4Chunks]{};
         uint64_t chunk_end[kMaxSec4Chunks]{};
         auto do_wraps = [&]() -> bool {
-            // 1. Wrap Section 1 (trunk + DSpark)
+            // 1. Wrap Section 1 (trunk + DSpark) -- or take the early thread's
+            // result (wakeup #63) when it ran.
+            if (sec1_early_done_ || !sec1_early_err_.empty()) {
+                sec1_buf = sec1_buf_early_;
+                sec1_map_len = sec1_map_len_early_;
+                sec1_early_used_ = true;
+                if (!sec1_early_err_.empty()) { err = sec1_early_err_; return false; }
+            } else {
             sec1_map_off = (sec1_off / pg) * pg;
             const uint64_t sec1_end_pg = std::min<uint64_t>(map_len, ((sec1_off + sec1_bytes + pg - 1) / pg) * pg);
             sec1_map_len = std::max<uint64_t>(pg, sec1_end_pg > sec1_map_off ? (sec1_end_pg - sec1_map_off) : pg);
@@ -544,6 +585,8 @@ struct InkVulkanModel {
                     }
                 }
             }
+
+            }  // end inline sec1 wrap (or early-thread result above)
 
             // 2. Partition Section 4 into 1..kMaxSec4Chunks page-aligned Vulkan buffers with minimal expert-aligned overlap
             uint64_t max_eb = 0;
@@ -601,9 +644,11 @@ struct InkVulkanModel {
             // preset below accounted pool->sec1->runner shares). Measured
             // @512/128 on RTX 5050: 1664->744 experts 9.1tps, 1024->905 9.8,
             // 512->1025(capped <4GiB) 10.5-11.1. Env INK_VK_POOL_RESERVE_MB overrides.
-            uint64_t reserve = sec1_bytes + (512ull << 20);
+            // Early sec1 wrap already placed its bytes: don't reserve twice.
+            const uint64_t sec1_reserve = sec1_early_done_ ? 0 : sec1_bytes;  // joined before wrap_model_buffers: done_ is final here
+            uint64_t reserve = sec1_reserve + (512ull << 20);
             if (const char* ev = std::getenv("INK_VK_POOL_RESERVE_MB"))
-                reserve = sec1_bytes + (std::strtoull(ev, nullptr, 10) << 20);
+                reserve = sec1_reserve + (std::strtoull(ev, nullptr, 10) << 20);
             uint64_t budget = 0;
             if (!disabled && free0 > reserve) budget = free0 - reserve;
             if (budget > (cap_mb << 20)) budget = cap_mb << 20;
@@ -1141,6 +1186,9 @@ struct InkVulkanModel {
         sec1.clear();
         sec1.shrink_to_fit();
         if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: mmap+sec1 memcpy %.2fs\n", vk::now_s() - t0);
+        std::thread sec1_early_thr;
+        if (!std::getenv("INK_VK_NO_EARLY_SEC1"))
+            sec1_early_thr = std::thread([&] { early_sec1_wrap(cx); });
 
         // 4. Stream native lossless GGUF_RAW (or transcode exotic quants) in parallel directly into base + sec4_off
         const int n_threads = ink2::transcode::default_transcode_threads();
@@ -1192,6 +1240,7 @@ struct InkVulkanModel {
         if (!ok) return false;
         if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert memcpy %.2fs\n", vk::now_s() - t0);
         // 5. Wrap zero-copy in Vulkan buffer(s) + upload descriptors & pre-oriented tables
+        if (sec1_early_thr.joinable()) sec1_early_thr.join();
         if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
         if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: wrap buffers %.2fs\n", vk::now_s() - t0);
 
