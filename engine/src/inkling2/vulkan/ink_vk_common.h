@@ -1185,8 +1185,8 @@ struct InkVulkanModel {
             experts[gid] = InkExpertDev{
                 cur_exp_off,
                 ent.dn_offset,
-                native_ok ? native_gu_code : ent.gu_code_id,
-                native_ok ? native_dn_code : ent.dn_code_id,
+                static_cast<uint8_t>(native_ok ? native_gu_code : ent.gu_code_id),
+                static_cast<uint8_t>(native_ok ? native_dn_code : ent.dn_code_id),
                 0,
             };
             cur_exp_off += ((uint64_t)ent.body_bytes + 63ull) & ~63ull;
@@ -1329,9 +1329,9 @@ struct InkVulkanModel {
                 size_t nb = std::min(ref.size(), plan_body_bytes[gid]);
                 for (size_t i = 0; i < nb; ++i) if (bp[i] != ref[i]) { if (!nd) first = i; ++nd; }
             }
-            std::fprintf(stderr, "[dbg-gid] gid=%zu body_off=%u dn_off=%u gu=%u dn=%u gut=%u dnt=%u flags=%u gs=%g us=%g ds=%g keep=%u refok=%d refsz=%zu plansz=%zu ndiff=%zu firstdiff=%zu\n",
-                gid, ex.body_off, ex.dn_off, ex.gu_code, ex.dn_code, U32(4), U32(8), U32(12), F32(16), F32(20), F32(24),
-                (unsigned)keep_native[gid], (int)rok, ref.size(), plan_body_bytes[gid], nd, first);
+            std::fprintf(stderr, "[dbg-gid] gid=%zu body_off=%llu dn_off=%u gu=%u dn=%u gut=%u dnt=%u flags=%u gs=%g us=%g ds=%g keep=%u refok=%d refsz=%zu plansz=%llu ndiff=%zu firstdiff=%zu\n",
+                gid, (unsigned long long)ex.body_off, ex.dn_off, ex.gu_code, ex.dn_code, U32(4), U32(8), U32(12), F32(16), F32(20), F32(24),
+                (unsigned)keep_native[gid], (int)rok, ref.size(), (unsigned long long)plan_body_bytes[gid], nd, first);
             if (const char* dp = std::getenv("INK_DBG_DUMP"))
                 if (FILE* f = std::fopen(dp, "wb")) { std::fwrite(bp, 1, plan_body_bytes[gid], f); std::fclose(f); }
         }
