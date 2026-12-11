@@ -148,17 +148,26 @@ void main() {
                 dg[(k0 >> 5u) & 1u][n] = db;
                 const uint qs2 = get32(bb + 2u + ib * 8u);
                 const uint qs2b = get32(bb + 6u + ib * 8u);
-                for (uint jj = 0u; jj < 16u; ++jj) {
-                    const uint j = h * 16u + jj;
-                    const uint sub = j >> 3u, l = j & 7u;
-                    const uint spk = (aux >> (7u * sub)) & 0x7Fu;
-                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
-                    const uint i1 = (sub < 2u) ? ((qs2 >> (sub * 16u)) & 0xFFu) : ((qs2b >> ((sub - 2u) * 16u)) & 0xFFu);
-                    const uint i2 = (sub < 2u) ? ((qs2 >> (sub * 16u + 8u)) & 0xFFu) : ((qs2b >> ((sub - 2u) * 16u + 8u)) & 0xFFu);
-                    const uint w = (l < 4u) ? grid3[i1] : grid3[i2];
-                    const uint byte = (w >> ((l & 3u) * 8u)) & 0xFFu;
-                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[j * 128u + n] = int8_t(v);
+                const uint s0 = 2u * h;
+                const uint spa = (aux >> (7u * s0)) & 0x7Fu;
+                const uint spb = (aux >> (7u * (s0 + 1u))) & 0x7Fu;
+                const uint sga = (kstab[spa >> 2u] >> ((spa & 3u) * 8u)) & 0xFFu;
+                const uint sgb = (kstab[spb >> 2u] >> ((spb & 3u) * 8u)) & 0xFFu;
+                const uint a1 = (s0 < 2u) ? ((qs2 >> (s0 * 16u)) & 0xFFu) : ((qs2b >> ((s0 - 2u) * 16u)) & 0xFFu);
+                const uint a2 = (s0 < 2u) ? ((qs2 >> (s0 * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 2u) * 16u + 8u)) & 0xFFu);
+                const uint b1 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u)) & 0xFFu);
+                const uint b2 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u + 8u)) & 0xFFu);
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    const uint w = jj < 4u ? grid3[a1] : grid3[a2];
+                    const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
+                    const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                    bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
+                }
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    const uint w = jj < 4u ? grid3[b1] : grid3[b2];
+                    const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
+                    const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                    bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);
                 }
             } else {
                 dg[(k0 >> 5u) & 1u][n] = 0.0;

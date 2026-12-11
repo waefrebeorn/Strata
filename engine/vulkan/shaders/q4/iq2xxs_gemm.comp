@@ -213,16 +213,23 @@ void main() {
                 const uint aux1 = get32(bb + 6u + ib * 8u);
                 const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
                 dg[(k0 >> 5u) & 1u][n] = db;
-                for (uint jj = 0u; jj < 16u; ++jj) {
-                    const uint j = h * 16u + jj;
-                    const uint sub = j >> 3u, l = j & 7u;
-                    const uint entry = (aux0 >> (sub * 8u)) & 0xFFu;
-                    const uint gw = l < 4u ? gridLO[entry] : gridHI[entry];
-                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
-                    const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
-                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
-                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[j * 128u + n] = int8_t(v);
+                const uint ea = (aux0 >> (16u * h)) & 0xFFu;
+                const uint eb = (aux0 >> (16u * h + 8u)) & 0xFFu;
+                const uint spa = (aux1 >> (14u * h)) & 0x7Fu;
+                const uint spb = (aux1 >> (14u * h + 7u)) & 0x7Fu;
+                const uint sga = (kstab[spa >> 2u] >> ((spa & 3u) * 8u)) & 0xFFu;
+                const uint sgb = (kstab[spb >> 2u] >> ((spb & 3u) * 8u)) & 0xFFu;
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    const uint gw = jj < 4u ? gridLO[ea] : gridHI[ea];
+                    const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                    const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                    bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
+                }
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    const uint gw = jj < 4u ? gridLO[eb] : gridHI[eb];
+                    const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                    const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                    bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);
                 }
             } else {
                 dg[(k0 >> 5u) & 1u][n] = 0.0;

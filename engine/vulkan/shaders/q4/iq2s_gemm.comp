@@ -588,14 +588,24 @@ void main() {
                 const uint qh = rdbyte(bb + 66u + ib);
                 const uint qs4 = get32(bb + 2u + ib * 4u);
                 const uint signs4 = get32(bb + 34u + ib * 4u);
-                for (uint jj = 0u; jj < 16u; ++jj) {
+                const uint s0 = 2u * h;
+                const uint ga = ((qs4 >> (s0 * 8u)) & 0xFFu) | ((qh << (8u - 2u * s0)) & 0x300u);
+                const uint gb = ((qs4 >> ((s0 + 1u) * 8u)) & 0xFFu) | ((qh << (6u - 2u * s0)) & 0x300u);
+                const uint sga = (signs4 >> (s0 * 8u)) & 0xFFu;
+                const uint sgb = (signs4 >> ((s0 + 1u) * 8u)) & 0xFFu;
+                for (uint jj = 0u; jj < 8u; ++jj) {
                     const uint j = h * 16u + jj;
-                    const uint sub = j >> 3u, l = j & 7u;
-                    const uint gidx = ((qs4 >> (sub * 8u)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
-                    const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
-                    const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
-                    const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
-                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
+                    const uint gw = jj < 4u ? gridLO[ga] : gridHI[ga];
+                    const uint byte = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                    const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                    bscr[h * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
+                }
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    const uint j = h * 16u + 8u + jj;
+                    const uint gw = jj < 4u ? gridLO[gb] : gridHI[gb];
+                    const uint byte = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                    const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
                     bscr[h * 4096u + j * 128u + n] = int8_t(v);
                     bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
                 }
