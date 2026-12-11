@@ -1,0 +1,46 @@
+// argmax_reduce.comp - reduce per-tile (value,index) partials to one argmax.
+// One workgroup (256 threads) strides the tiles array; ties -> lowest index.
+// Buffers: PVAL(f32), PIDX(u32), OUT(u32 argmax, f32 best at OUT+... separate:
+// bindings 3=OUTI u32, 4=OUTV f32). Push {n_tiles}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer PVAL { float pval[]; };
+layout(set = 0, binding = 1) readonly buffer PIDX { uint pidx[]; };
+layout(set = 0, binding = 2) writeonly buffer OUTI { uint outi[]; };
+layout(set = 0, binding = 3) writeonly buffer OUTV { float outv[]; };
+
+layout(push_constant) uniform PC { uint n; } pc;
+
+shared float sval[256];
+shared uint sidx[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    float best = -1e30;
+    uint besti = 0u;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = pval[i];
+        uint idx = pidx[i];
+        if (v > best || (v == best && idx < besti)) { best = v; besti = idx; }
+    }
+    sval[tid] = best;
+    sidx[tid] = besti;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float rv = sval[tid + stride];
+            uint ri = sidx[tid + stride];
+            if (rv > sval[tid] || (rv == sval[tid] && ri < sidx[tid])) {
+                sval[tid] = rv;
+                sidx[tid] = ri;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        outi[0] = sidx[0];
+        outv[0] = sval[0];
+    }
+}
