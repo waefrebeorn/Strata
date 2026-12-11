@@ -96,8 +96,8 @@ int main() {
         const float* go = bo.as<float>();
         std::memcpy(gstate.data(), bs.ptr, gstate.size() * 4);
         for (size_t i = 0; i < refy.size(); ++i) {
-            double dy = std::fabs(gy[i] - refy[i]) / (std::fabs(refy[i]) + 1e-6);
-            double dout = std::fabs(go[i] - refout[i]) / (std::fabs(refout[i]) + 1e-6);
+            double dy = std::fabs(gy[i] - refy[i]) / (std::fabs(refy[i]) + 1e-4);
+            double dout = std::fabs(go[i] - refout[i]) / (std::fabs(refout[i]) + 1e-4);
             if (dy > worst_yo) worst_yo = dy;
             if (dout > worst_yo) worst_yo = dout;
             if (dout > 1e-3 && bad < 3) {

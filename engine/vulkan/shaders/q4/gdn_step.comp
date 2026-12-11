@@ -20,7 +20,7 @@ layout(set = 0, binding = 4) readonly buffer BETA { float beta[]; };
 layout(set = 0, binding = 5) readonly buffer ALPHA { float alpha[]; };
 layout(set = 0, binding = 6) readonly buffer ALOG { float alog[]; };
 layout(set = 0, binding = 7) readonly buffer DTB { float dtb[]; };
-layout(set = 0, binding = 8) buffer STATE { float state[]; };
+layout(set = 0, binding = 8) buffer STATE { vec4 state4[]; };
 layout(set = 0, binding = 9) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 10) writeonly buffer OUTB { float oout[]; };
 
@@ -44,17 +44,29 @@ void main() {
     const float g = alog[h] * softplus(alpha[h] + dtb[h]);
     const float decay = exp(g);
 
+    // vec4 row accesses (leg34): row is contiguous; dk%4 tail via components.
+    const uint dk4 = pc.dk >> 2u;
     float kv = 0.0;
-    for (uint i = 0u; i < pc.dk; ++i) {
-        float s = state[soff + i] * decay;
-        state[soff + i] = s;
+    for (uint i4 = 0u; i4 < dk4; ++i4) {
+        vec4 s = state4[(soff >> 2u) + i4] * decay;
+        state4[(soff >> 2u) + i4] = s;
+        kv += dot(s, vec4(k[qoff + i4 * 4u], k[qoff + i4 * 4u + 1u], k[qoff + i4 * 4u + 2u], k[qoff + i4 * 4u + 3u]));
+    }
+    for (uint i = dk4 * 4u; i < pc.dk; ++i) {
+        float s = state4[soff >> 2u][i >> 2u] * decay;
+        state4[soff >> 2u][i >> 2u] = s;
         kv += s * k[qoff + i];
     }
     const float delta = beta * (v[h * pc.dv + j] - kv);
     float yv = 0.0;
-    for (uint i = 0u; i < pc.dk; ++i) {
-        float s = state[soff + i] + delta * k[qoff + i];
-        state[soff + i] = s;
+    for (uint i4 = 0u; i4 < dk4; ++i4) {
+        vec4 s = state4[(soff >> 2u) + i4] + delta * vec4(k[qoff + i4 * 4u], k[qoff + i4 * 4u + 1u], k[qoff + i4 * 4u + 2u], k[qoff + i4 * 4u + 3u]);
+        state4[(soff >> 2u) + i4] = s;
+        yv += dot(s, vec4(q[qoff + i4 * 4u], q[qoff + i4 * 4u + 1u], q[qoff + i4 * 4u + 2u], q[qoff + i4 * 4u + 3u]));
+    }
+    for (uint i = dk4 * 4u; i < pc.dk; ++i) {
+        float s = state4[soff >> 2u][i >> 2u] + delta * k[qoff + i];
+        state4[soff >> 2u][i >> 2u] = s;
         yv += s * q[qoff + i];
     }
     yv *= pc.qscale;
