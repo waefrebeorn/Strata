@@ -1,4 +1,4 @@
-// iq2xs_mv.comp - IQ2_XS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
+// iq2xs_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ2_XS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 // One thread per output row. Block = 74 bytes / 256 elems: d(fp16) + qs[32]u16
 // + scales[8]. Per uint16: grid idx = q&511 (iq2xs_grid[512], 8 int8 magnitudes
 // per entry), sign-pattern idx = q>>9 (ksigns_iq2xs). Per 32-group: db[0..1] =
@@ -304,35 +304,59 @@ uint grid_byte(uint entry, uint j) {
     return (word >> ((j & 3u) * 8u)) & 0xFFu;
 }
 
+shared uint grid_lo[512];
+shared uint grid_hi[512];
+shared uint ks[32];
+shared float red[256];
+
+uint grid_byte_sh(uint entry, uint j) {
+    uint word = j < 4u ? grid_lo[entry] : grid_hi[entry];
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+
 void main() {
-    const uint row = gl_GlobalInvocationID.x;
-    if (row >= pc.rows) return;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const bool live = row < pc.rows;
     const uint nb = pc.n_in / 256u;
-    const uint base = row * nb * 74u;
+    const uint sub = lane >> 3u;
+    const uint j = lane & 7u;
     float acc = 0.0;
-    for (uint b = 0u; b < nb; ++b) {
-        const uint blk = base + b * 74u;
-        const float d = half_at(blk);
-        for (uint ib = 0u; ib < 8u; ++ib) {
-            const uint sb = byte_at(blk + 66u + ib);
-            const float db0 = d * (0.5 + float(sb & 0xFu)) * 0.25;
-            const float db1 = d * (0.5 + float(sb >> 4u)) * 0.25;
-            const uint qoff = blk + 2u + ib * 8u;
-            const uint q01 = get32(qoff);
-            const uint q23 = get32(qoff + 4u);
-            for (uint l = 0u; l < 4u; ++l) {
-                const uint q = ((l & 1u) == 0u) ? ((l == 0u ? q01 : q23) & 0xFFFFu)
-                                                : ((l == 1u ? q01 : q23) >> 16u);
-                const uint signs = (KSIGNS[(q >> 9u) >> 2u] >> (((q >> 9u) & 3u) * 8u)) & 0xFFu;
-                const float db = (l < 2u) ? db0 : db1;
-                const uint xbase = b * 256u + ib * 32u + l * 8u;
-                for (uint j = 0u; j < 8u; ++j) {
-                    float v = db * float(grid_byte(q & 511u, j));
-                    if ((signs & (1u << j)) != 0u) v = -v;
-                    acc += v * x[xbase + j];
-                }
+    for (uint i = t; i < 512u; i += 256u) { grid_lo[i] = IQ2XS_GRID_LO[i]; grid_hi[i] = IQ2XS_GRID_HI[i]; }
+    if (t < 32u) ks[t] = KSIGNS[t];
+    barrier();
+    const uint base = live ? row * nb * 74u : 0u;
+    if (live) {
+        for (uint b = 0u; b < nb; ++b) {
+            const uint blk = base + b * 74u;
+            const float d = half_at(blk);
+            for (uint ib = 0u; ib < 8u; ++ib) {
+                const uint sb = byte_at(blk + 66u + ib);
+                const float db = d * (0.5 + float((sub < 2u) ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
+                const uint qoff = blk + 2u + ib * 8u;
+                const uint q01 = get32(qoff);
+                const uint q23 = get32(qoff + 4u);
+                const uint q = ((sub & 1u) == 0u) ? ((sub == 0u ? q01 : q23) & 0xFFFFu)
+                                                  : ((sub == 1u ? q01 : q23) >> 16u);
+                const uint signs = (ks[(q >> 9u) >> 2u] >> (((q >> 9u) & 3u) * 8u)) & 0xFFu;
+                float v = db * float(grid_byte_sh(q & 511u, j));
+                if ((signs & (1u << j)) != 0u) v = -v;
+                acc += v * x[b * 256u + ib * 32u + lane];
             }
         }
     }
-    y[row] = acc;
+
+    red[t] = acc;
+    barrier();
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
 }

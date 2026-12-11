@@ -111,7 +111,7 @@ int main() {
         d.args.push_back(vk::Arg::B(by));
         d.args.push_back(vk::Arg::V(n_in));
         d.args.push_back(vk::Arg::V(r));
-        d.grid[0] = (r + 255) / 256;
+        d.grid[0] = (r + 7) / 8;
         d.tg[0] = 256;
         return ctx.run({d});
     };
@@ -148,10 +148,10 @@ int main() {
     d.args.push_back(vk::Arg::B(ty));
     d.args.push_back(vk::Arg::V(n_in));
     d.args.push_back(vk::Arg::V(trows));
-    d.grid[0] = (trows + 255) / 256;
+    d.grid[0] = (trows + 7) / 8;
     d.tg[0] = 256;
     double tms = 0.0;
-    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
+    { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }
     double gib = (double)trows * nb * 144 / (1024.0 * 1024 * 1024);
     std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
                  trows, n_in, tms * 1e3, gib / tms);

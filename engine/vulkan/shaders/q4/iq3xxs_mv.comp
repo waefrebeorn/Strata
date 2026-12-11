@@ -1,4 +1,4 @@
-// iq3xxs_mv.comp - IQ3_XXS matvec (M=1) for Qwen4 expert down rows (ty18).
+// iq3xxs_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ3_XXS matvec (M=1) for Qwen4 expert down rows (ty18).
 // One thread per output row. Block = 98 bytes / 256 elems: d(fp16) + qs[64]
 // grid-index bytes + scales_and_signs[8] uint32. Per 32-group: db = d*(0.5 +
 // (aux>>28))*0.5; per l: signs = ksigns[(aux>>(7*l))&127], idx1=qs[2l],
@@ -111,38 +111,60 @@ float s8_of(uint word, uint j) {
     return b >= 128u ? float(int(b) - 256) : float(b);
 }
 
+shared uint grid3[256];
+shared uint ks[32];
+shared float red[256];
+
 void main() {
-    const uint row = gl_GlobalInvocationID.x;
-    if (row >= pc.rows) return;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const bool live = row < pc.rows;
     const uint nb = pc.n_in / 256u;
-    const uint base = row * nb * 98u;
+    const uint sub = lane >> 3u;
+    const uint j = lane & 7u;
     float acc = 0.0;
-    for (uint b = 0u; b < nb; ++b) {
-        const uint blk = base + b * 98u;
-        const float d = half_at(blk);
-        for (uint ib = 0u; ib < 8u; ++ib) {
-            const uint aux = get32(blk + 66u + ib * 4u);
-            const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
-            const uint qs2 = get32(blk + 2u + ib * 8u);
-            const uint qs2b = get32(blk + 6u + ib * 8u);
-            for (uint l = 0u; l < 4u; ++l) {
-                const uint spk = (aux >> (7u * l)) & 0x7Fu;
-                const uint signs = (KSIGNS[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
-                const uint i1 = (l < 2u) ? ((qs2 >> (l * 16u)) & 0xFFu) : ((qs2b >> ((l - 2u) * 16u)) & 0xFFu);
-                const uint i2 = (l < 2u) ? ((qs2 >> (l * 16u + 8u)) & 0xFFu) : ((qs2b >> ((l - 2u) * 16u + 8u)) & 0xFFu);
-                const uint g1 = IQ3XXS_GRID[i1];
-                const uint g2 = IQ3XXS_GRID[i2];
-                const uint xbase = b * 256u + ib * 32u + l * 8u;
-                for (uint j = 0u; j < 4u; ++j) {
-                    float v1 = db * s8_of(g1, j);
-                    if ((signs & (1u << j)) != 0u) v1 = -v1;
-                    float v2 = db * s8_of(g2, j);
-                    if ((signs & (1u << (j + 4u))) != 0u) v2 = -v2;
-                    acc += v1 * x[xbase + j];
-                    acc += v2 * x[xbase + 4u + j];
+    if (t < 256u) grid3[t] = IQ3XXS_GRID[t];
+    if (t < 32u) ks[t] = KSIGNS[t];
+    barrier();
+    const uint base = live ? row * nb * 98u : 0u;
+    const uint jj = j & 3u;
+    if (live) {
+        for (uint b = 0u; b < nb; ++b) {
+            const uint blk = base + b * 98u;
+            const float d = half_at(blk);
+            for (uint ib = 0u; ib < 8u; ++ib) {
+                const uint aux = get32(blk + 66u + ib * 4u);
+                const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+                const uint qs2 = get32(blk + 2u + ib * 8u);
+                const uint qs2b = get32(blk + 6u + ib * 8u);
+                const uint spk = (aux >> (7u * sub)) & 0x7Fu;
+                const uint signs = (ks[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
+                const uint i1 = (sub < 2u) ? ((qs2 >> (sub * 16u)) & 0xFFu) : ((qs2b >> ((sub - 2u) * 16u)) & 0xFFu);
+                const uint i2 = (sub < 2u) ? ((qs2 >> (sub * 16u + 8u)) & 0xFFu) : ((qs2b >> ((sub - 2u) * 16u + 8u)) & 0xFFu);
+                float v;
+                if (j < 4u) {
+                    v = db * s8_of(grid3[i1], jj);
+                    if ((signs & (1u << j)) != 0u) v = -v;
+                } else {
+                    v = db * s8_of(grid3[i2], jj);
+                    if ((signs & (1u << j)) != 0u) v = -v;
                 }
+                acc += v * x[b * 256u + ib * 32u + lane];
             }
         }
     }
-    y[row] = acc;
+
+    red[t] = acc;
+    barrier();
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
 }

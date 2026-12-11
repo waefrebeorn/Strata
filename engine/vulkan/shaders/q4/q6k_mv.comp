@@ -1,4 +1,4 @@
-// q6k_mv.comp - Q6_K matvec (M=1) for Qwen4 trunk projections (ty14, x70).
+// q6k_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row Q6_K GEMV (8 rows/WG256); lane=l owns 4 elems/half-block - Q6_K matvec (M=1) for Qwen4 trunk projections (ty14, x70).
 // One thread per output row. Block = 210 bytes / 256 elems: ql[128] (low 4
 // bits), qh[64] (high 2 bits), sc[16] int8, d(fp16) at +208. Per 128-half,
 // l in 0..31 (is=l/16): q1=((ql[l]&15)|((qh[l]&3)<<4))-32 -> elem l, sc[is];
@@ -31,45 +31,53 @@ uint get32(uint byteoff) {
 }
 float s8(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
 
+shared float red[256];
+
 void main() {
-    const uint row = gl_GlobalInvocationID.x;
-    if (row >= pc.rows) return;
-    const uint nb = pc.n_in / 256u;
-    const uint base = row * nb * 210u;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const bool live = row < pc.rows;
     float acc = 0.0;
-    for (uint b = 0u; b < nb; ++b) {
-        const uint blk = base + b * 210u;
-        const float d = half_at(blk + 208u);
-        for (uint hf = 0u; hf < 2u; ++hf) {
-            const uint ql0 = blk + hf * 64u;
-            const uint qh0 = blk + 128u + hf * 32u;
-            const uint sc0 = blk + 192u + hf * 8u;
-            for (uint l4 = 0u; l4 < 32u; l4 += 4u) {
-                const uint qla = get32(ql0 + l4);
-                const uint qlb = get32(ql0 + 32u + l4);
-                const uint qh4 = get32(qh0 + l4);
-                const uint is = l4 >> 4u;  // l/16 constant within group of 4? No: groups of 4 have same is since 16%4==0 and l4 steps of 4 -> is = l4/16 same for l4..l4+3 ✓
+    const uint nb = pc.n_in / 256u;
+    const uint base = live ? row * nb * 210u : 0u;
+    const uint is = lane >> 4u;
+    if (live) {
+        for (uint b = 0u; b < nb; ++b) {
+            const uint blk = base + b * 210u;
+            const float d = half_at(blk + 208u);
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                const uint sc0 = blk + 192u + hf * 8u;
                 const float s0 = s8(byte_at(sc0 + is));
                 const float s2 = s8(byte_at(sc0 + is + 2u));
                 const float s4 = s8(byte_at(sc0 + is + 4u));
                 const float s6 = s8(byte_at(sc0 + is + 6u));
-                const uint xbase = b * 256u + hf * 128u;
-                for (uint t = 0u; t < 4u; ++t) {
-                    const uint l = l4 + t;
-                    const uint qa = (qla >> (t * 8u)) & 0xFFu;
-                    const uint qb = (qlb >> (t * 8u)) & 0xFFu;
-                    const uint qh = (qh4 >> (t * 8u)) & 0xFFu;
-                    const float q1 = float(int(qa & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32.0;
-                    const float q2 = float(int(qb & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32.0;
-                    const float q3 = float(int(qa >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32.0;
-                    const float q4 = float(int(qb >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32.0;
-                    acc += d * s0 * q1 * x[xbase + l];
-                    acc += d * s2 * q2 * x[xbase + l + 32u];
-                    acc += d * s4 * q3 * x[xbase + l + 64u];
-                    acc += d * s6 * q4 * x[xbase + l + 96u];
-                }
+                const uint qa = byte_at(blk + hf * 64u + lane);
+                const uint qb = byte_at(blk + hf * 64u + 32u + lane);
+                const uint qh = byte_at(blk + 128u + hf * 32u + lane);
+                const uint xbase = b * 256u + hf * 128u + lane;
+                const float q1 = float(int(qa & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32.0;
+                const float q2 = float(int(qb & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32.0;
+                const float q3 = float(int(qa >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32.0;
+                const float q4 = float(int(qb >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32.0;
+                acc += d * s0 * q1 * x[xbase];
+                acc += d * s2 * q2 * x[xbase + 32u];
+                acc += d * s4 * q3 * x[xbase + 64u];
+                acc += d * s6 * q4 * x[xbase + 96u];
             }
         }
     }
-    y[row] = acc;
+
+    red[t] = acc;
+    barrier();
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
 }

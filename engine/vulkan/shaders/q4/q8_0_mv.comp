@@ -1,4 +1,4 @@
-// q8_0_mv.comp - Q8_0 matvec (M=1) for Qwen4 small dense weights (ty8:
+// q8_0_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row Q8_0 GEMV (8 rows/WG256); lane owns 1 elem/block - Q8_0 matvec (M=1) for Qwen4 small dense weights (ty8:
 // hc down_inject [8192,260], router gate_inp [2048,256], eq 232 tensors).
 // One thread per output row. Block = 34 bytes / 32 elems: d(fp16) + qs[32]
 // int8; value = d * qs[j]. Packed word loads (8 bytes per get64-ish pair).
@@ -29,27 +29,36 @@ uint get32(uint byteoff) {
 }
 float s8(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
 
+shared float red[256];
+
 void main() {
-    const uint row = gl_GlobalInvocationID.x;
-    if (row >= pc.rows) return;
-    const uint nb = pc.n_in / 32u;
-    const uint base = row * nb * 34u;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const bool live = row < pc.rows;
     float acc = 0.0;
-    for (uint b = 0u; b < nb; ++b) {
-        const uint blk = base + b * 34u;
-        const float d = half_at(blk);
-        const uint xbase = b * 32u;
-        for (uint g = 0u; g < 4u; ++g) {
-            uint pair[2];
-            pair[0] = get32(blk + 2u + g * 8u);
-            pair[1] = get32(blk + 6u + g * 8u);
-            for (uint h = 0u; h < 2u; ++h) {
-                for (uint k = 0u; k < 4u; ++k) {
-                    uint qb = (pair[h] >> (k * 8u)) & 0xFFu;
-                    acc += d * s8(qb) * x[xbase + g * 8u + h * 4u + k];
-                }
-            }
+    const uint nb = pc.n_in / 32u;
+    const uint base = live ? row * nb * 34u : 0u;
+    if (live) {
+        for (uint b = 0u; b < nb; ++b) {
+            const uint blk = base + b * 34u;
+            const float d = half_at(blk);
+            const uint qb = byte_at(blk + 2u + lane);
+            acc += d * s8(qb) * x[b * 32u + lane];
         }
     }
-    y[row] = acc * pc.out_scale;
+    acc *= pc.out_scale;
+
+    red[t] = acc;
+    barrier();
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
 }

@@ -71,13 +71,13 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
                   uint32_t type, uint32_t n_in, uint32_t rows, float scale, size_t woff) {
     const char* nm = nullptr;
     switch (type) {
-        case 12: nm = "q4k_mv_warp3"; break;
-        case 16: nm = "iq2xxs_mv_warp"; break;
-        case 17: nm = "iq2xs_mv_warp"; break;
-        case 22: nm = "iq2s_mv_warp"; break;
-        case 18: nm = "iq3xxs_mv_warp"; break;
-        case 14: nm = "q6k_mv_warp"; break;
-        case 8: nm = "q8_0_mv_warp"; break;
+        case 12: nm = "q4k_mv"; break;
+        case 16: nm = "iq2xxs_mv"; break;
+        case 17: nm = "iq2xs_mv"; break;
+        case 22: nm = "iq2s_mv"; break;
+        case 18: nm = "iq3xxs_mv"; break;
+        case 14: nm = "q6k_mv"; break;
+        case 8: nm = "q8_0_mv"; break;
         case 30: nm = "bf16_mv"; break;
         case 0: nm = "f32_mv"; break;
         default: std::fprintf(stderr, "runner: no GEMV for type %u\n", type); return;
@@ -136,18 +136,14 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         shard_base.push_back(m);
     }
     ctx.kernel_dir = "shaders/q4";
-    int lib = ctx.compile({"q4k_mv.comp", "q4k_mv_warp3.comp", "q6k_mv.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
-                           "iq2xxs_mv_warp.comp", "iq2xs_mv_warp.comp", "iq2s_mv_warp.comp", "iq3xxs_mv_warp.comp",
-                           "q6k_mv_warp.comp", "q8_0_mv_warp.comp",
+    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
                            "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp",
                            "q5k_logits.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp"});
-    const char* names[] = {"q4k_mv", "q4k_mv_warp3", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv",
-                           "iq2xxs_mv_warp", "iq2xs_mv_warp", "iq2s_mv_warp", "iq3xxs_mv_warp",
-                           "q6k_mv_warp", "q8_0_mv_warp", "iq2s_mv", "iq3xxs_mv",
+    const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",

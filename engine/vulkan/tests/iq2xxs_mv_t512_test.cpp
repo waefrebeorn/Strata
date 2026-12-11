@@ -146,8 +146,8 @@ int main() {
     vk::Context ctx;
     std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
     ctx.kernel_dir = "shaders/q4";
-    int lib = ctx.compile({"iq2xxs_mv_warp.comp"});
-    vk::Pipeline p = ctx.pipeline(lib, "iq2xxs_mv_warp");
+    int lib = ctx.compile({"iq2xxs_mv.comp"});
+    vk::Pipeline p = ctx.pipeline(lib, "iq2xxs_mv");
 
     const uint32_t n_in = 2048;
     const uint32_t rows = 37;  // odd: grid tail

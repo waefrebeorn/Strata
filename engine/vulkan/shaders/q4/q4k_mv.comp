@@ -1,78 +1,105 @@
-// q4k_mv.comp - Q4_K matvec (M=1 decode GEMV) for the Qwen4 q4lite Vulkan port.
-// One thread per output row. Grid (ceil(rows/256),1,1), local 256.
-// Q4_K superblock = 144 bytes / 256 elems: d(fp16) dmin(fp16) scales[12] qs[128].
-// Semantics mirror wubuwizard gguf_reader.c dequantize_q4_K_row / in2_dot_q4k_blk
-// (crossed axes: low nibbles of a 32-byte chunk -> elems j..j+31 with scale pair
-// (d1,m1); high nibbles -> elems j+32..j+63 with (d2,m2); block bytes 0..15 header,
-// qs at +16). Buffers are uint views; bytes extracted little-endian.
+// q4k_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - Q4_K matvec v6: warp3 + shared-x 2048 tiles.
+// workgroup 256 = 8 rows. No barriers in the block loop.
+// Per block each lane: loads header words 0..3 ONCE (broadcast/uniform),
+// caches the 12 scale bytes in registers, then per 64-group loads ONE qs
+// byte (warp lanes read 32 consecutive bytes = coalesced) and uses both
+// nibbles for elems (lane) and (32+lane) of the group. x reads coalesced.
+// Warp reduction via shared at the end only.
+// Grid (ceil(rows/8),1,1), local 256. Push {n_in, rows}. Semantics = q4k_mv.comp.
 #version 450
 
 layout(local_size_x = 256) in;
 
-layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
 
-uint byte_at(uint idx) {
-    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
-}
+shared float red[256];
+shared float xs[2048];
 
-float half_at(uint byte_idx) {
-    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
-    return unpackHalf2x16(word).x;
-}
-
-// get_scale_min_k4 (ggml): j in 0..7 over the 12 scale bytes.
-void scale_min(uint j, uint q0, uint q1, uint q2, uint q3, uint q4, uint q5, uint q6, uint q7, uint q8, uint q9, uint q10, uint q11, out uint d, out uint m) {
-    uint qq[12] = uint[12](q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11);
+void scale_min(uint j, uint sc0, uint sc1, uint sc2, uint sc3, uint sc4, uint sc5,
+               uint sc6, uint sc7, uint sc8, uint sc9, uint sc10, uint sc11,
+               out uint d, out uint m) {
+    uint qq0 = sc0, qq1 = sc1, qq2 = sc2, qq3 = sc3, qq4 = sc4, qq5 = sc5;
+    uint qq6 = sc6, qq7 = sc7, qq8 = sc8, qq9 = sc9, qq10 = sc10, qq11 = sc11;
     if (j < 4u) {
-        d = qq[j] & 63u;
-        m = qq[j + 4u] & 63u;
+        d = j == 0u ? qq0 : j == 1u ? qq1 : j == 2u ? qq2 : qq3;
+        d &= 63u;
+        m = j == 0u ? qq4 : j == 1u ? qq5 : j == 2u ? qq6 : qq7;
+        m &= 63u;
+    } else if (j == 4u) {
+        d = (qq8 & 0xFu) | ((qq0 >> 6u) << 4u);
+        m = (qq8 >> 4u) | ((qq4 >> 6u) << 4u);
+    } else if (j == 5u) {
+        d = (qq9 & 0xFu) | ((qq1 >> 6u) << 4u);
+        m = (qq9 >> 4u) | ((qq5 >> 6u) << 4u);
+    } else if (j == 6u) {
+        d = (qq10 & 0xFu) | ((qq2 >> 6u) << 4u);
+        m = (qq10 >> 4u) | ((qq6 >> 6u) << 4u);
     } else {
-        d = (qq[j + 4u] & 0xFu) | ((qq[j - 4u] >> 6u) << 4u);
-        m = (qq[j + 4u] >> 4u) | ((qq[j] >> 6u) << 4u);
+        d = (qq11 & 0xFu) | ((qq3 >> 6u) << 4u);
+        m = (qq11 >> 4u) | ((qq7 >> 6u) << 4u);
     }
 }
 
 void main() {
-    const uint row = gl_GlobalInvocationID.x;
-    if (row >= pc.rows) return;
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const bool live = row < pc.rows;
     const uint nb = pc.n_in / 256u;
-    const uint row_bytes = nb * 144u;
-    uint base = row * row_bytes;
+    const uint base = live ? row * nb * 144u : 0u;
     float acc = 0.0;
-    for (uint b = 0u; b < nb; ++b) {
-        const uint blk = base + b * 144u;
-        const float d = half_at(blk);
-        const float dmin = half_at(blk + 2u);
-        uint sc[12];
-        for (uint i = 0u; i < 12u; ++i) sc[i] = byte_at(blk + 4u + i);
-        uint is = 0u;
-        for (uint j = 0u; j < 256u; j += 64u) {
-            uint s1, m1, s2, m2;
-            scale_min(is, sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[8], sc[9], sc[10], sc[11], s1, m1);
-            scale_min(is + 1u, sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[8], sc[9], sc[10], sc[11], s2, m2);
-            const float d1 = d * float(s1), m1v = dmin * float(m1);
-            const float d2 = d * float(s2), m2v = dmin * float(m2);
-            const uint bq = blk + 16u + j / 2u;
-            const uint xbase = b * 256u + j;
-            // packed loads: 32 qs bytes = 8 uint words in registers; nibbles
-            // extracted from the word, never re-loaded per element.
-            uint qw[8];
-            for (uint k = 0u; k < 8u; ++k) qw[k] = w[(bq >> 2u) + k];
-            float a0 = 0.0, a1 = 0.0;
-            for (uint l = 0u; l < 32u; ++l) {
-                const uint byte = (qw[l >> 2u] >> ((l & 3u) * 8u)) & 0xFFu;
-                const float qlo = float(byte & 0xFu);
-                const float qhi = float(byte >> 4u);
-                a0 += (d1 * qlo - m1v) * x[xbase + l];
-                a1 += (d2 * qhi - m2v) * x[xbase + 32u + l];
+    const uint ntiles = (nb + 7u) / 8u;
+    for (uint tile = 0u; tile < ntiles; ++tile) {
+        const uint xb0 = tile * 2048u;
+        const uint te = min(2048u, pc.n_in - xb0);
+        for (uint i = t; i < te; i += 256u) xs[i] = x[xb0 + i];
+        barrier();
+        if (live) {
+            const uint b1 = min(nb, tile * 8u + 8u);
+            for (uint b = tile * 8u; b < b1; ++b) {
+                const uint blk = base + b * 144u;
+                const uvec4 hv = w4[blk >> 4u];
+                const uint hw0 = hv.x, hw1 = hv.y, hw2 = hv.z, hw3 = hv.w;
+                const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
+                const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
+                const uint s0 = (hw1 >> 0u) & 0xFFu, s1 = (hw1 >> 8u) & 0xFFu;
+                const uint s2 = (hw1 >> 16u) & 0xFFu, s3 = (hw1 >> 24u) & 0xFFu;
+                const uint s4 = (hw2 >> 0u) & 0xFFu, s5 = (hw2 >> 8u) & 0xFFu;
+                const uint s6 = (hw2 >> 16u) & 0xFFu, s7 = (hw2 >> 24u) & 0xFFu;
+                const uint s8 = (hw3 >> 0u) & 0xFFu, s9 = (hw3 >> 8u) & 0xFFu;
+                const uint s10 = (hw3 >> 16u) & 0xFFu, s11 = (hw3 >> 24u) & 0xFFu;
+                uint is = 0u;
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint u1, v1, u2, v2;
+                    scale_min(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u1, v1);
+                    scale_min(is + 1u, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u2, v2);
+                    const float d1 = d * float(u1), m1v = dmin * float(v1);
+                    const float d2 = d * float(u2), m2v = dmin * float(v2);
+                    const uint bq = blk + 16u + g * 32u + lane;
+                    const uint byte = (w4[bq >> 4u][(bq >> 2u) & 3u] >> ((bq & 3u) * 8u)) & 0xFFu;
+                    const uint xb = (b - tile * 8u) * 256u + g * 64u + lane;
+                    acc += (d1 * float(byte & 0xFu) - m1v) * xs[xb];
+                    acc += (d2 * float(byte >> 4u) - m2v) * xs[xb + 32u];
+                    is += 2u;
+                }
             }
-            acc += a0 + a1;
-            is += 2u;
         }
+        barrier();
     }
-    y[row] = acc;
+    red[t] = acc;
+    barrier();
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
 }
