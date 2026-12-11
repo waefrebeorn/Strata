@@ -356,6 +356,7 @@ struct InkVulkanModel {
     // WuBu Stage B pool state (persisted for adapt swaps; see adapt_pool_swaps)
     vk::Buffer pool_buf_;
     std::vector<uint64_t> pool_off_of_, exp_body_bytes_, orig_off_;
+    bool pool_h2d_ = false;  // wakeup #57: INK_VK_POOL_H2D escape
     std::vector<uint16_t> orig_chunk_;
     uint64_t pool_bytes_total_ = 0;
     uint16_t pool_piece_idx_ = 0;
@@ -639,26 +640,36 @@ struct InkVulkanModel {
                     if (free0 > pool_bytes + sec1_bytes + (128ull << 20))
                         cx.reserve_vram(free0 - pool_bytes - sec1_bytes - (128ull << 20));
                     pool_buf_ = cx.alloc_device(pool_bytes);
+                    // Pool fill (wakeup #57): default D2D from the sec4 wraps
+                    // after join+remap -- the pool bytes crossed PCIe once
+                    // already inside the wraps; H2D from the host arena would
+                    // cross them a second time (~4 GiB). INK_VK_POOL_H2D=1
+                    // restores the overlapped H2D fill (escape).
+                    pool_h2d_ = std::getenv("INK_VK_POOL_H2D") != nullptr;
                     wraps_async = !std::getenv("INK_VK_NO_WRAP_ASYNC");
                     if (wraps_async) {
-                        size_t batch = 0, cnt = 0;
-                        for (size_t g = 0; g < experts.size() && cnt < 128; ++g) {
-                            if (pool_off_of_[g] == UINT64_MAX) continue;
-                            batch += (size_t)exp_body_bytes[g];
-                            ++cnt;
+                        if (pool_h2d_) {
+                            size_t batch = 0, cnt = 0;
+                            for (size_t g = 0; g < experts.size() && cnt < 128; ++g) {
+                                if (pool_off_of_[g] == UINT64_MAX) continue;
+                                batch += (size_t)exp_body_bytes[g];
+                                ++cnt;
+                            }
+                            cx.reserve_transfer(batch);
                         }
-                        cx.reserve_transfer(batch);
                         wrap_thread = std::thread([&] { wrap_ok = do_wraps(); });
                     }
-                    std::vector<vk::Context::Transfer> ws;
-                    for (size_t g = 0; g < experts.size(); ++g) {
-                        if (pool_off_of_[g] == UINT64_MAX) continue;
-                        ws.push_back(vk::Context::write(pool_buf_, pool_off_of_[g],
-                            base + sec4_off + experts[g].body_off,
-                            (size_t)exp_body_bytes[g]));
-                        if (ws.size() >= 128) { cx.transfer(ws); ws.clear(); }  // wakeup #49: fewer syncs (pool stamp A/B)
+                    if (pool_h2d_) {
+                        std::vector<vk::Context::Transfer> ws;
+                        for (size_t g = 0; g < experts.size(); ++g) {
+                            if (pool_off_of_[g] == UINT64_MAX) continue;
+                            ws.push_back(vk::Context::write(pool_buf_, pool_off_of_[g],
+                                base + sec4_off + experts[g].body_off,
+                                (size_t)exp_body_bytes[g]));
+                            if (ws.size() >= 128) { cx.transfer(ws); ws.clear(); }
+                        }
+                        if (!ws.empty()) cx.transfer(ws);
                     }
-                    if (!ws.empty()) cx.transfer(ws);
                     size_t n_res = 0;
                     for (uint64_t v : pool_off_of_) if (v != UINT64_MAX) ++n_res;
                     pool_bytes_total_ = pool_bytes;
@@ -788,6 +799,20 @@ struct InkVulkanModel {
                     }
                 }
             }
+        }
+        if (pool_on_ && !pool_h2d_) {
+            // Single batch: one submit for the whole pool fill (the 128-flush
+            // pattern paid a fence wait per batch; measured wash at #57).
+            std::vector<vk::Context::Transfer> ws;
+            ws.reserve(experts.size());
+            for (size_t g = 0; g < experts.size(); ++g) {
+                if (pool_off_of_[g] == UINT64_MAX) continue;
+                ws.push_back(vk::Context::copy(pool_buf_, (size_t)pool_off_of_[g],
+                    sec4_piece_bufs[orig_chunk_[g]], (size_t)orig_off_[g],
+                    (size_t)exp_body_bytes[g]));
+            }
+            if (!ws.empty()) cx.transfer(ws);
+            if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert pool D2D %.2fs\n", vk::now_s() - tw0);
         }
         if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
             fprintf(stderr,
