@@ -203,29 +203,30 @@ int main() {
                  rows, n_in, max_rel, ms * 1e3, bad);
     if (bad) return 1;
 
-    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
-    const uint32_t trows = 8192;
-    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 66);
-    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 66);
-    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
-    vk::Buffer ty = ctx.alloc(trows * 4);
+    // Timing shape: BATCHED 8 experts x 512 rows (real gu/up dispatch), report-only.
+    // Batched-indexing parity is gated by q4_runner_test ladder (full model).
+    const uint32_t trows = 512, nexp = 8, ttrows = trows * nexp;
+    vk::Buffer tw = ctx.alloc_device((size_t)ttrows * nb * 66);
+    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)ttrows * nb * 66);
+    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});
+    vk::Buffer ty = ctx.alloc(ttrows * 4);
     vk::Dispatch d;
     d.p = &p;
     d.args.push_back(vk::Arg::B(tw));
     d.args.push_back(vk::Arg::B(bx));
     d.args.push_back(vk::Arg::B(ty));
     d.args.push_back(vk::Arg::V(n_in));
-    d.args.push_back(vk::Arg::V(trows));
+    d.args.push_back(vk::Arg::V(ttrows));
     d.args.push_back(vk::Arg::V(trows * nb * 66));
     d.args.push_back(vk::Arg::V(0u));
     d.args.push_back(vk::Arg::V(trows));
-    d.grid[0] = (trows + 7) / 8;
+    d.grid[0] = (ttrows + 15) / 16;
     d.tg[0] = 256;
-    double tms = 0.0;
-    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
-    double gib = (double)trows * nb * 66 / (1024.0 * 1024 * 1024);
-    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
-                 trows, n_in, tms * 1e3, gib / tms);
+    std::vector<vk::Dispatch> tape(100, d);
+    double tms = ctx.run_graph(tape) / 100.0;
+    double gib = (double)ttrows * nb * 66 / (1024.0 * 1024 * 1024);
+    std::fprintf(stderr, "timing: %ux%u batched %.3fms  %.1f GB/s effective (report-only)\n",
+                 ttrows, n_in, tms * 1e3, gib / tms);
     std::fprintf(stderr, "PASS iq2xxs_mv\n");
     return 0;
 }

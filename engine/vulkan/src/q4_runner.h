@@ -37,8 +37,7 @@ struct Runner {
     vk::Buffer qg, qq, gtbuf, kbuf, vbuf, attnout;
     vk::Buffer logits, idxbuf, wselbuf, eg, eu, edn, sgbuf, idbuf, emb1;
     vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
-    vk::Buffer exp_g, exp_u, exp_dnb;  // batched expert staging [KUSE][expert bytes] per kind
-    // Resident expert pool (Q4RUN_POOL_MIB>0): LRU slots across all layers,
+    // Resident expert pool (only expert path; Q4RUN_POOL_MIB sizes it): LRU slots across all layers,
     // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
     vk::Buffer pool_g, pool_u, pool_dn;
     size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
@@ -61,10 +60,6 @@ private:
     void gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
               uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0,
               size_t xoff = 0, size_t yoff = 0);
-    // Batched expert GEMV: KUSE experts in one dispatch (W slices at estr,
-    // X rows at xstride). rows_per = rows of one expert.
-    void gemv_b(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
-                uint32_t n_in, uint32_t rows_per, uint32_t estr, uint32_t xstride);
     void hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head);
     void run1(vk::Dispatch& d) { tape.push_back(d); }
     void flush() {

@@ -98,24 +98,6 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     run1(d);
 }
 
-void Runner::gemv_b(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
-                    uint32_t n_in, uint32_t rows_per, uint32_t estr, uint32_t xstride) {
-    const char* nm = nullptr;
-    switch (type) {
-        case 16: nm = "iq2xxs_mv"; break;
-        case 17: nm = "iq2xs_mv"; break;
-        case 22: nm = "iq2s_mv"; break;
-        case 18: nm = "iq3xxs_mv"; break;
-        default: std::fprintf(stderr, "runner: no batched GEMV for type %u\n", type); return;
-    }
-    vk::Dispatch d; d.p = &pipe[nm];
-    const uint32_t rows = rows_per * KUSE;
-    d.args = {vk::Arg::B(W), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows),
-              vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per)};
-    d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18) ? (rows + 15) / 16 : (rows + 7) / 8; d.tg[0] = 256;
-    run1(d);
-}
-
 void Runner::hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head) {
     {   // xn = rmsnorm(streams) * gamma
         if (std::getenv("Q4RUN_TRACE")) {
@@ -202,21 +184,10 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     }
     std::memset(ple_hist.ptr, 0, 9 * HID * 4);
     for (auto& t : model.tensors) if (is_expert3d(t.name)) maxexp = std::max(maxexp, (size_t)t.nbytes);
-    {   // batched staging buffers: KUSE expert slices per kind, sized to worst layer
-        size_t need_g = 0, need_u = 0, need_d = 0;
-        for (int il = 0; il < nlay; ++il) {
-            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
-            const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
-            const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
-            if (tg) need_g = std::max(need_g, (size_t)KUSE * tg->nbytes / NEXP);
-            if (tu) need_u = std::max(need_u, (size_t)KUSE * tu->nbytes / NEXP);
-            if (td) need_d = std::max(need_d, (size_t)KUSE * td->nbytes / NEXP);
-        }
-        exp_g = ctx.alloc(need_g); exp_u = ctx.alloc(need_u); exp_dnb = ctx.alloc(need_d);
-    }
-    {   // resident expert pool: default 2048 MiB, Q4RUN_POOL_MIB=0 disables
+    {   // resident expert pool (only expert path): default 2048 MiB, Q4RUN_POOL_MIB sizes it
         const char* pm = std::getenv("Q4RUN_POOL_MIB");
         size_t budget = pm ? ((size_t)std::atoll(pm) << 20) : ((size_t)2048 << 20);
+        if (!budget) budget = (size_t)2048 << 20;  // Q4RUN_POOL_MIB=0 means default: pool is the only expert path
         if (budget) {
             size_t mg = 0, mu = 0, md = 0;
             for (int il = 0; il < nlay; ++il) {
@@ -459,8 +430,7 @@ int Runner::step(int32_t tok) {
                          ebd = (size_t)td_all->nbytes / NEXP;
             auto t0 = std::chrono::steady_clock::now();
             uint32_t slots[KUSE];
-            if (pool_cap) {
-                // Resident pool: per-expert GEMV with slot offset binds.
+            {   // Resident pool: per-expert GEMV with slot offset binds.
                 // Route sync above drained the GPU, so slot reuse is safe.
                 // Two passes: gu/up first (dn must wait for batched silu_mul).
                 for (uint32_t s = 0; s < KUSE; ++s) {
@@ -494,30 +464,13 @@ int Runner::step(int32_t tok) {
                     gemv(pool_g, mixed, eg, tg_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebg, 0, (size_t)s * FF * 4);
                     gemv(pool_u, mixed, eu, tu_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebu, 0, (size_t)s * FF * 4);
                 }
-            } else {
-                for (uint32_t s = 0; s < KUSE; ++s) {
-                    const uint32_t e = eidx[s] % NEXP;
-                    std::memcpy((uint8_t*)exp_g.ptr + (size_t)s * ebg,
-                                (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
-                    std::memcpy((uint8_t*)exp_u.ptr + (size_t)s * ebu,
-                                (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
-                    std::memcpy((uint8_t*)exp_dnb.ptr + (size_t)s * ebd,
-                                (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
-                }
             }
             if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (!pool_cap) {
-                gemv_b(exp_g, mixed, eg, tg_all->type, NE, FF, (uint32_t)ebg, 0);
-                gemv_b(exp_u, mixed, eu, tu_all->type, NE, FF, (uint32_t)ebu, 0);
-            }
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
                 d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
-            if (!pool_cap) gemv_b(exp_dnb, eg, edn, td_all->type, FF, NE, (uint32_t)ebd, FF);
-            else {
-                for (uint32_t s = 0; s < KUSE; ++s)
-                    gemv(pool_dn, eg, edn, td_all->type, FF, NE, 1.0f, (size_t)slots[s] * pool_ebd, (size_t)s * FF * 4, (size_t)s * NE * 4);
-            }
+            for (uint32_t s = 0; s < KUSE; ++s)
+                gemv(pool_dn, eg, edn, td_all->type, FF, NE, 1.0f, (size_t)slots[s] * pool_ebd, (size_t)s * FF * 4, (size_t)s * NE * 4);
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
                 d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
