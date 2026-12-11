@@ -39,7 +39,7 @@ struct Runner {
     vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
     // Resident expert pool (only expert path; Q4RUN_POOL_MIB sizes it): LRU slots across all layers,
     // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
-    vk::Buffer pool_g, pool_u, pool_dn, slotidx;  // slotidx: decode batched-down slot table (leg76)
+    vk::Buffer pool_g, pool_u, pool_dn, slotidx, yofftab, slotidx2, yofftab2, slotidx3;  // slotidx: decode batched-down slot table (leg76); yofftab: batched GU y-offsets (leg87); *2: hit-batch tables, separate so miss-batch host writes can't race GPU hit reads; *3: dn table (same-submission race with miss batch)
     size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
     std::list<uint32_t> pool_lru;  // front = MRU
     std::unordered_map<uint32_t, std::pair<uint32_t, std::list<uint32_t>::iterator>> pool_map;
@@ -86,7 +86,8 @@ private:
     // IDX non-null -> segmented picks: group g reads expert IDX[g], X row g.
     void gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
                 uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr, uint32_t xstride,
-                size_t yoff = 0, size_t xoff = 0, const vk::Buffer* IDX = nullptr);
+                size_t yoff = 0, size_t xoff = 0, const vk::Buffer* IDX = nullptr,
+                const vk::Buffer* YOFF = nullptr);  // YOFF: per-group y row offsets (leg87, IQ2XXS/XS only)
     // Prefill [M] token-major buffers (allocated lazily, grown to fit).
     vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
     vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]

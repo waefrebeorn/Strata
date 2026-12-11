@@ -15,8 +15,9 @@ layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer IDX { uint idx[]; };  // group->expert (use_idx)
+layout(set = 0, binding = 4) readonly buffer YOFF { uint yoff[]; };  // group->y row offset (leg87)
 
-layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; uint use_idx; } pc;
+layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; uint use_idx; uint use_yoff; } pc;  // use_yoff/yofftab: batched GU scatter (leg87)
 
 const uint IQ2XXS_GRID_LO[256] = uint[256](
         0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -239,5 +240,5 @@ void main() {
     barrier();
     if (itid < 2u) red[t] += red[t + 2u];
     barrier();
-    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
+    if (itid == 0u && live) y[pc.use_yoff != 0u ? yoff[ex] + lrow : row] = red[t] + red[t + 1u];
 }

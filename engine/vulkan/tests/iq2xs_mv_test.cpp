@@ -249,6 +249,8 @@ int main() {
         d.args.push_back(vk::Arg::V(0u));
         d.args.push_back(vk::Arg::V(r));
         d.args.push_back(vk::Arg::V(0u));  // use_idx
+        d.args.push_back(vk::Arg::B(bx));  // YOFF dummy (leg87)
+        d.args.push_back(vk::Arg::V(0u));  // use_yoff
         d.grid[0] = (r + 15) / 16;
         d.tg[0] = 256;
         return ctx.run({d});
@@ -291,6 +293,8 @@ int main() {
     d.args.push_back(vk::Arg::V(0u));
     d.args.push_back(vk::Arg::V(trows));
         d.args.push_back(vk::Arg::V(0u));  // use_idx
+        d.args.push_back(vk::Arg::B(bx));  // YOFF dummy (leg87)
+        d.args.push_back(vk::Arg::V(0u));  // use_yoff
     d.grid[0] = (trows + 15) / 16;
     d.tg[0] = 256;
     double tms = 0.0;

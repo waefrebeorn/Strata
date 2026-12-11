@@ -102,6 +102,10 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         d.args.push_back(vk::Arg::V(rows));                              // rows_per
         d.args.push_back(vk::Arg::B(X, xoff));                           // IDX dummy (use_idx=0)
         d.args.push_back(vk::Arg::V(0u));                                // use_idx
+        if (type == 16 || type == 17) {                                  // leg87 YOFF dummy
+            d.args.push_back(vk::Arg::B(X, xoff));
+            d.args.push_back(vk::Arg::V(0u));                            // use_yoff
+        }
     }
     d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18 || type == 12) ? (rows + 15) / 16
                     : (type == 14 || type == 8 || type == 0)
@@ -217,6 +221,10 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             pool_u = ctx.alloc(pool_cap * mu);
             pool_dn = ctx.alloc(pool_cap * md);
             slotidx = ctx.alloc(64);
+            yofftab = ctx.alloc(64);
+            slotidx2 = ctx.alloc(64);
+            yofftab2 = ctx.alloc(64);
+            slotidx3 = ctx.alloc(64);
             std::fprintf(stderr, "runner: expert pool cap=%zu slots (%.2f GiB budget)\n",
                          pool_cap, budget / 1073741824.0);
         }
@@ -506,6 +514,18 @@ int Runner::step(int32_t tok) {
                     gemv(pool_g, mixed, eg, tg_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebg, 0, (size_t)s * FF * 4);
                     gemv(pool_u, mixed, eu, tu_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebu, 0, (size_t)s * FF * 4);
                 };
+                // Leg87: batched gate/up for hit/miss subsets (one IDX+YOFF gemv_x
+                // per kind instead of 2 dispatches/slot). Falls back to singles
+                // unless gate/up types are IQ2XXS/IQ2XS (YOFF-capable kernels).
+                const bool gu_batch = (tg_all->type == 16 && tu_all->type == 16);  // IQ2XXS gate+up in this model
+                uint32_t hit_s[KUSE]; uint32_t nhit = 0;
+                auto batch_gu = [&](const uint32_t* ss, uint32_t n, vk::Buffer& stab, vk::Buffer& ytab) {
+                    if (!n) return;
+                    uint32_t* sp = stab.as<uint32_t>(); uint32_t* yp = ytab.as<uint32_t>();
+                    for (uint32_t i = 0; i < n; ++i) { sp[i] = slots[ss[i]]; yp[i] = ss[i] * FF; }
+                    gemv_x(pool_g, mixed, eg, tg_all->type, NE, FF, n, (uint32_t)pool_ebg, 0, 0, 0, &stab, &ytab);
+                    gemv_x(pool_u, mixed, eu, tu_all->type, NE, FF, n, (uint32_t)pool_ebu, 0, 0, 0, &stab, &ytab);
+                };
                 for (uint32_t s = 0; s < KUSE; ++s) {
                     const uint32_t e = eidx[s] % NEXP;
                     const uint32_t key = keys[s];
@@ -515,7 +535,8 @@ int Runner::step(int32_t tok) {
                         slots[s] = it->second.first;
                         pool_lru.erase(it->second.second);
                         it->second.second = pool_lru.insert(pool_lru.begin(), key);
-                        record_gu(s, slots[s]);
+                        if (gu_batch) hit_s[nhit++] = s;  // batched after loop (leg87)
+                        else record_gu(s, slots[s]);
                     } else {
                         ++pool_miss;
                         uint32_t slot;
@@ -546,6 +567,7 @@ int Runner::step(int32_t tok) {
                     }
                 }
                 if (prof) prof_route_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
+                if (gu_batch) batch_gu(hit_s, nhit, slotidx2, yofftab2);  // own tables: miss writes below can't race (leg87)
                 if (nmiss) {
                     flush();  // hit GEMVs executing on GPU during miss staging below
                     for (uint32_t m = 0; m < nmiss; ++m) {
@@ -557,7 +579,8 @@ int Runner::step(int32_t tok) {
                         std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
                                     (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
                     }
-                    for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
+                    if (gu_batch) batch_gu(miss_s, nmiss, slotidx, yofftab);
+                    else for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
                 }
             }
             if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -566,9 +589,9 @@ int Runner::step(int32_t tok) {
                 d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
             {   // batched down-experts (leg76): one gemv_x dispatch for all
                 // KUSE slots via GPU slot table (was 8 single gemv dispatches).
-                uint32_t* sp = slotidx.as<uint32_t>();
+                uint32_t* sp = slotidx3.as<uint32_t>();
                 for (uint32_t s = 0; s < KUSE; ++s) sp[s] = slots[s];
-                gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, &slotidx);
+                gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, &slotidx3);
             }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
@@ -687,7 +710,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
 
 void Runner::gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
                     uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr, uint32_t xstride,
-                    size_t yoff, size_t xoff, const vk::Buffer* IDX) {
+                    size_t yoff, size_t xoff, const vk::Buffer* IDX, const vk::Buffer* YOFF) {
     const char* nm = nullptr;
     switch (type) {
         case 16: nm = "iq2xxs_mv"; break;
@@ -701,6 +724,10 @@ void Runner::gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& 
     d.args = {vk::Arg::B(W), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows),
               vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per),
               vk::Arg::B(IDX ? *IDX : X), vk::Arg::V(IDX ? 1u : 0u)};
+    if (type == 16 || type == 17) {  // leg87: YOFF binding/push (kernels carry use_yoff)
+        d.args.push_back(vk::Arg::B(YOFF ? *YOFF : X));
+        d.args.push_back(vk::Arg::V(YOFF ? 1u : 0u));
+    }
     d.grid[0] = (rows + 15) / 16; d.tg[0] = 256; run1(d);
 }
 
