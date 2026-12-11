@@ -111,7 +111,7 @@ int main() {
         d.args.push_back(vk::Arg::B(by));
         d.args.push_back(vk::Arg::V(n_in));
         d.args.push_back(vk::Arg::V(r));
-        d.grid[0] = (r + 7) / 8;
+        d.grid[0] = (r + 15) / 16;
         d.tg[0] = 256;
         return ctx.run({d});
     };
@@ -136,7 +136,7 @@ int main() {
     if (bad) return 1;
 
     // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
-    const uint32_t trows = 8192;
+    const uint32_t trows = 12288;
     vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 144);
     if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 144);
     else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
@@ -148,7 +148,7 @@ int main() {
     d.args.push_back(vk::Arg::B(ty));
     d.args.push_back(vk::Arg::V(n_in));
     d.args.push_back(vk::Arg::V(trows));
-    d.grid[0] = (trows + 7) / 8;
+    d.grid[0] = (trows + 15) / 16;
     d.tg[0] = 256;
     double tms = 0.0;
     { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }
