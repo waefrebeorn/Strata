@@ -1,0 +1,41 @@
+// argmax_rows.comp - per-token argmax over logits rows (batched prefill head).
+// One WG (256 threads) per token, strides the row; ties -> lowest index.
+// Buffers: LOGITS f32 [ntok][rows], OUTI u32 [ntok]. Push {rows}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer LOGITS { float v[]; };
+layout(set = 0, binding = 1) writeonly buffer OUTI { uint outi[]; };
+
+layout(push_constant) uniform PC { uint rows; } pc;
+
+shared float sval[256];
+shared uint sidx[256];
+
+void main() {
+    const uint tok = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint base = tok * pc.rows;
+    float best = -1e30;
+    uint besti = 0u;
+    for (uint i = tid; i < pc.rows; i += 256u) {
+        const float val = v[base + i];
+        if (val > best || (val == best && i < besti)) { best = val; besti = i; }
+    }
+    sval[tid] = best;
+    sidx[tid] = besti;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            const float rv = sval[tid + stride];
+            const uint ri = sidx[tid + stride];
+            if (rv > sval[tid] || (rv == sval[tid] && ri < sidx[tid])) {
+                sval[tid] = rv;
+                sidx[tid] = ri;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) outi[tok] = sidx[0];
+}

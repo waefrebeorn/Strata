@@ -155,13 +155,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_rows.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_rows.comp", "q5_gemm.comp", "argmax_rows.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_rows"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_rows", "q5_gemm", "argmax_rows"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -694,6 +694,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_ple_kn = A((size_t)M * HID); pf_ple_qn = A((size_t)M * HID); pf_ple_gate = A((size_t)M * HC);
         pf_ple_gated = A((size_t)M * HID); pf_ple_nrm = A((size_t)M * HID);
         pf_pval = A((size_t)M * 31040 * 4); pf_pidx = A((size_t)M * 31040 * 4); pf_outidx = A((size_t)M * 4); pf_outval = A((size_t)M * 4);
+        pf_headlog = ctx.alloc_device((size_t)M * 248320 * 4);  // VRAM: HV logits write+read measured slow @512
         pf_gx = A((size_t)M * KUSE * NE);  // gathered pick rows [M*KUSE][NE] (leg47)
         pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
         std::memset(pf_A.ptr, 0, pf_A.bytes);
@@ -1000,15 +1001,37 @@ int Runner::prefill(const int32_t* toks, int M_) {
     }
     const uint32_t ROWS = 248320;
     const uint32_t tiles = (ROWS + 7) / 8;
-    {   vk::Dispatch d; d.p = &pipe["q5k_logits"];  // batched head (leg52): 1 dispatch all tokens
-        d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed),
-                  vk::Arg::B(pf_pval), vk::Arg::B(pf_pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
-        d.grid[0] = tiles; d.grid[2] = M; d.tg[0] = 256; run1(d); }
-    {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
-        d.args = {vk::Arg::B(pf_pval), vk::Arg::B(pf_pidx), vk::Arg::B(pf_outidx), vk::Arg::B(pf_outval), vk::Arg::V(tiles)};
-        d.grid[0] = 1; d.grid[1] = M; d.tg[0] = 256; run1(d); }
-    flushsync();
-    for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
+    if (std::getenv("PF_GEMV")) {  // exact head for the bit-exact gate pass (leg54)
+        for (uint32_t t = 0; t < M; ++t) {
+            {   vk::Dispatch d; d.p = &pipe["q5k_logits"];
+                d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
+                          vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
+                d.grid[0] = tiles; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
+                d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
+                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
+            flushsync();
+            pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
+        }
+    } else {  // GEMM head (leg54): q8_act + q5_gemm + argmax_rows, 3 dispatches
+        const uint32_t Mp = (M + 63) / 64 * 64;
+        const uint32_t gx = (ROWS + 31) / 32, gy = (Mp + 63) / 64;
+        const size_t need_bscr = (size_t)gx * gy * 1024;
+        if (need_bscr > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need_bscr); pf_bscr_cap = need_bscr; }
+        {   vk::Dispatch d; d.p = &pipe["q8_act"];
+            d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(NE), vk::Arg::V(NE)};
+            d.grid[0] = M; d.tg[0] = 64; run1(d); }
+        {   vk::Dispatch d; d.p = &pipe["q5_gemm"];
+            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_headlog),
+                      vk::Arg::B(pf_BSCR), vk::Arg::B(pf_SUM),
+                      vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(ROWS), vk::Arg::V(NE), vk::Arg::V(gx), vk::Arg::V(ROWS)};
+            d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d); }
+        {   vk::Dispatch d; d.p = &pipe["argmax_rows"];
+            d.args = {vk::Arg::B(pf_headlog), vk::Arg::B(pf_outidx), vk::Arg::V(ROWS)};
+            d.grid[0] = M; d.tg[0] = 256; run1(d); }
+        flushsync();
+        for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
+    }
     if (std::getenv("PF_PHASE"))
         std::fprintf(stderr, "pfsub: ffnmix+router=%.2f routeSync+memset=%.2f gather=%.2f experts=%.2f shared+flush=%.2f\n",
                      pf_sub[1], pf_sub[2], pf_sub[3], pf_sub[4], pf_exp_s);

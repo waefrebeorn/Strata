@@ -1,0 +1,150 @@
+#version 450
+// q5_gemm.comp - prefill GEMM: Y = X[M][K] @ Q5_K W^T, W rows = N outputs (head unembed).
+// X is pre-quantized int8 (q8_act) with per-(row,32-group) scales SX[M][K/32].
+// Tile BM=64 x BN=32, BK=32 (one Q4_K group). WG256 = 8 subgroups, each owns a
+// 16x16 int8 coopmat tile (sg_m = sg>>1, sg_n = sg&1). B tile dequantized to
+// int8 (q - dmin_q) in shared; per-chunk int32 tile scaled by dg[n]*sx[m]
+// into shared f32 accumulator. Grid (ceil(N/32), ceil(M/64), 1).
+// Push {Mg, Mp, N, K}. A rows must be zero-padded to Mp (multiple of 64).
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
+layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };  // per-WG dequant tile [wgid][32][32]
+layout(set = 0, binding = 5) readonly buffer SUMA { int suma[]; };
+layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
+
+shared float dg[32];            // per-col d*scale for current chunk
+shared float dm[32];            // per-col dmin*minscale for current chunk
+shared int32_t tmps[2048];      // per-subgroup int32 tiles [sg][16][16] flat
+
+void scale_min_of(uint j, uint s0, uint s1, uint s2, uint s3, uint s4, uint s5,
+                  uint s6, uint s7, uint s8, uint s9, uint s10, uint s11,
+                  out uint d, out uint m) {
+    if (j < 4u) {
+        d = (j == 0u ? s0 : j == 1u ? s1 : j == 2u ? s2 : s3) & 63u;
+        m = (j == 0u ? s4 : j == 1u ? s5 : j == 2u ? s6 : s7) & 63u;
+    } else if (j == 4u) {
+        d = (s8 & 0xFu) | ((s0 >> 6u) << 4u); m = (s8 >> 4u) | ((s4 >> 6u) << 4u);
+    } else if (j == 5u) {
+        d = (s9 & 0xFu) | ((s1 >> 6u) << 4u); m = (s9 >> 4u) | ((s5 >> 6u) << 4u);
+    } else if (j == 6u) {
+        d = (s10 & 0xFu) | ((s2 >> 6u) << 4u); m = (s10 >> 4u) | ((s6 >> 6u) << 4u);
+    } else {
+        d = (s11 & 0xFu) | ((s3 >> 6u) << 4u); m = (s11 >> 4u) | ((s7 >> 6u) << 4u);
+    }
+}
+
+uint rdbyte(uint byteidx) {
+    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint sg = t >> 5u;
+    const uint sg_m = sg >> 1u, sg_n = sg & 1u;
+    const uint n0 = gl_WorkGroupID.x * 32u;
+    const uint m0 = gl_WorkGroupID.y * 64u;
+    const uint nb = pc.K >> 8u;        // 256-blocks per row
+    const uint ng = pc.K >> 5u;        // 32-groups per row
+    const uint wgid = gl_WorkGroupID.y * pc.gdx + gl_WorkGroupID.x;
+    // register-blocked accumulator: thread t owns rows (t>>3) and (t>>3)+32,
+    // cols ((t&7)*4)+[0..4) -> accr[0..3] row0, accr[4..7] row1.
+    const uint er0 = t >> 3u, er1 = er0 + 32u, ec0 = (t & 7u) * 4u;
+    float accr[8];
+    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
+    barrier();
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        const uint blk = k0 >> 8u;
+        const uint c32 = (k0 >> 5u) & 7u;
+        const uint pr = c32 >> 1u, hf = c32 & 1u;  // 64-pair p, half h (lo=elems 0..31, hi=32..63)
+        const uint is = pr * 2u + hf;              // scale index
+        // 1) per-col dg[n] (threads 0..31)
+        if (t < 32u) {
+            const uint gn = n0 + t;
+            if (gn < pc.N) {
+                const uint bb = gn * nb * 176u + blk * 176u;
+                const uvec4 hv = w4[bb >> 4u];
+                const float d = unpackHalf2x16(hv.x & 0xFFFFu).x;
+                const float dmin = unpackHalf2x16(hv.x >> 16u).x;
+                const uint s0 = (hv.y >> 0u) & 0xFFu, s1 = (hv.y >> 8u) & 0xFFu,
+                           s2 = (hv.y >> 16u) & 0xFFu, s3 = (hv.y >> 24u) & 0xFFu;
+                const uint s4 = (hv.z >> 0u) & 0xFFu, s5 = (hv.z >> 8u) & 0xFFu,
+                           s6 = (hv.z >> 16u) & 0xFFu, s7 = (hv.z >> 24u) & 0xFFu;
+                const uint s8 = (hv.w >> 0u) & 0xFFu, s9 = (hv.w >> 8u) & 0xFFu,
+                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
+                uint dq, mq;
+                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
+                dg[t] = d * float(dq);
+                dm[t] = dmin * float(mq);
+            } else {
+                dg[t] = 0.0;
+                dm[t] = 0.0;
+            }
+        }
+        // 2) dequant B tile: 1024 elems, 4 per thread. idx -> j=idx>>5 (k), n=idx&31
+        for (uint e = 0u; e < 4u; ++e) {
+            const uint idx = t * 4u + e;
+            const uint j = idx >> 5u, n = idx & 31u;
+            const uint gn = n0 + n;
+            int8_t v = int8_t(0);
+            if (gn < pc.N) {
+                const uint bb = gn * nb * 176u + blk * 176u;
+                const uvec4 hv = w4[bb >> 4u];
+                const uint s0 = (hv.y >> 0u) & 0xFFu, s1 = (hv.y >> 8u) & 0xFFu,
+                           s2 = (hv.y >> 16u) & 0xFFu, s3 = (hv.y >> 24u) & 0xFFu;
+                const uint s4 = (hv.z >> 0u) & 0xFFu, s5 = (hv.z >> 8u) & 0xFFu,
+                           s6 = (hv.z >> 16u) & 0xFFu, s7 = (hv.z >> 24u) & 0xFFu;
+                const uint s8 = (hv.w >> 0u) & 0xFFu, s9 = (hv.w >> 8u) & 0xFFu,
+                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
+                uint dq, mq;
+                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
+                const uint qbyte = rdbyte(bb + 48u + pr * 32u + j);
+                const uint hb = rdbyte(bb + 16u + j);
+                const uint nib = (hf == 1u) ? ((qbyte >> 4u) & 0xFu) : (qbyte & 0xFu);
+                const uint qv = nib | (((hb >> (pr * 2u + hf)) & 1u) << 4u);
+                v = int8_t(qv);
+            }
+            bscr[wgid * 1024u + j * 32u + n] = v;
+        }
+        memoryBarrierBuffer();
+        barrier();
+        // 3) MMA
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
+        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
+        coopMatLoad(fa, a, (m0 + sg_m * 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(fb, bscr, wgid * 1024u + sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
+        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        // 4) scale epilogue into registers
+        const uint chunk = k0 >> 5u;
+        const float sx0 = sx[(m0 + er0) * ng + chunk];
+        const float sx1 = sx[(m0 + er1) * ng + chunk];
+        const float su0 = float(suma[(m0 + er0) * ng + chunk]);
+        const float su1 = float(suma[(m0 + er1) * ng + chunk]);
+        for (uint e = 0u; e < 4u; ++e) {
+            const uint cn = ec0 + e;
+            const uint s20 = (er0 >> 4u) * 2u + (cn >> 4u);
+            const uint s21 = (er1 >> 4u) * 2u + (cn >> 4u);
+            const float tv0 = float(tmps[s20 * 256u + (er0 & 15u) * 16u + (cn & 15u)]);
+            const float tv1 = float(tmps[s21 * 256u + (er1 & 15u) * 16u + (cn & 15u)]);
+            accr[e]     += sx0 * (dg[cn] * tv0 - dm[cn] * su0);
+            accr[4u + e] += sx1 * (dg[cn] * tv1 - dm[cn] * su1);
+        }
+        barrier();
+    }
+    // 5) store guarded (register accumulator)
+    for (uint e = 0u; e < 4u; ++e) {
+        const uint cn = ec0 + e;
+        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e];
+        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e];
+    }
+}
