@@ -8,9 +8,12 @@
 //   scales [rows/16][cols/32][16] fp16: the block scale of each row of the tile.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 namespace ink2 {
 
@@ -39,6 +42,47 @@ inline void ink_q8f_pack(const uint8_t* src, size_t rows, size_t cols, uint8_t* 
             }
         }
     }
+}
+
+// Parallel pack over 16-row tiles (wakeup #49: sec1 assembly was
+// single-threaded; tiles write disjoint ranges, output identical).
+inline void ink_q8f_pack_par(const uint8_t* src, size_t rows, size_t cols, uint8_t* out, unsigned nt) {
+    const size_t nrt = rows / 16;
+    if (nt <= 1 || nrt < 2 || rows * cols < (1ull << 20)) { ink_q8f_pack(src, rows, cols, out); return; }
+    const size_t nblk = cols / 32;
+    const size_t rb = nblk * 34;
+    uint8_t* q_out = out;
+    uint8_t* sc_out = out + rows * cols;
+    auto run = [&](size_t rt0, size_t rt1) {
+        for (size_t rt = rt0; rt < rt1; ++rt) {
+            for (size_t kb = 0; kb < nblk; ++kb) {
+                uint8_t* tile = q_out + (rt * nblk + kb) * 512;
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int g = lane >> 2, t = lane & 3;
+                    const uint8_t* s0 = src + (rt * 16 + g) * rb + kb * 34 + 2;
+                    const uint8_t* s1 = src + (rt * 16 + g + 8) * rb + kb * 34 + 2;
+                    uint8_t* o = tile + lane * 16;
+                    std::memcpy(o + 0, s0 + t * 4, 4);
+                    std::memcpy(o + 4, s1 + t * 4, 4);
+                    std::memcpy(o + 8, s0 + 16 + t * 4, 4);
+                    std::memcpy(o + 12, s1 + 16 + t * 4, 4);
+                }
+                for (int rr = 0; rr < 16; ++rr) {
+                    std::memcpy(sc_out + ((rt * nblk + kb) * 16 + rr) * 2, src + (rt * 16 + rr) * rb + kb * 34, 2);
+                }
+            }
+        }
+    };
+    if (nt > nrt) nt = (unsigned)nrt;
+    const size_t chunk = (nrt + nt - 1) / nt;
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < nt; ++t) {
+        const size_t r0 = (size_t)t * chunk, r1 = std::min(nrt, r0 + chunk);
+        if (r0 >= r1) break;
+        pool.emplace_back([&run, r0, r1] { run(r0, r1); });
+    }
+    run(0, std::min(nrt, chunk));
+    for (auto& th : pool) th.join();
 }
 
 }  // namespace ink2

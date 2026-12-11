@@ -494,6 +494,7 @@ struct InkVulkanModel {
     // into up to kMaxSec4Chunks buffers when Section 4 > maxBufferLength (fixes #6630 out-of-bounds sec4 read!).
     bool wrap_model_buffers(vk::Context& cx, const std::vector<uint64_t>& exp_body_bytes, std::string& err) {
         exp_body_bytes_ = exp_body_bytes;
+        const double tw0 = vk::now_s();
         const uint64_t pg = 16384ull;
         const uint64_t hw_max_buf = (cx.max_buffer_length() / pg) * pg;
         uint64_t eff_max_buf = hw_max_buf;
@@ -574,7 +575,7 @@ struct InkVulkanModel {
                         ws.push_back(vk::Context::write(pool_buf_, pool_off_of_[g],
                             base + sec4_off + experts[g].body_off,
                             (size_t)exp_body_bytes[g]));
-                        if (ws.size() >= 16) { cx.transfer(ws); ws.clear(); }
+                        if (ws.size() >= 128) { cx.transfer(ws); ws.clear(); }  // wakeup #49: fewer syncs (pool stamp A/B)
                     }
                     if (!ws.empty()) cx.transfer(ws);
                     size_t n_res = 0;
@@ -591,6 +592,7 @@ struct InkVulkanModel {
             }
         }
 
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert pool copy %.2fs\n", vk::now_s() - tw0);
         // 1. Wrap Section 1 (trunk + DSpark)
         sec1_map_off = (sec1_off / pg) * pg;
         const uint64_t sec1_end_pg = std::min<uint64_t>(map_len, ((sec1_off + sec1_bytes + pg - 1) / pg) * pg);
@@ -649,6 +651,7 @@ struct InkVulkanModel {
             return false;
         }
 
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: sec1+sec4 wraps %.2fs\n", vk::now_s() - tw0);
         // 3. Flatten each buffer's dl-wrap pieces into sec4_piece_bufs, then remap every
         //    expert's (body_off, chunk_idx) to (flat piece index, offset inside that piece).
         //    A bound descriptor element covers only ONE piece (~cap bytes), so an expert
@@ -962,6 +965,7 @@ struct InkVulkanModel {
         // 2. Read Section 1 (Trunk + DSpark) and plan native lossless GGUF_RAW or transcoded S_K expert layout
         std::vector<uint8_t> sec1;
         if (!mf.read_section1(sec1, err)) return false;
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: read_section1 %.2fs\n", vk::now_s() - t0);
 
         const size_t n_total = (size_t)man.c.n_phys * (size_t)man.c.n_experts;
         // Exact-native GGUF_RAW path (gguf_w13 IQ1_S / gguf_w2 Q2_0, proven
@@ -1048,6 +1052,7 @@ struct InkVulkanModel {
         }
         sec1.clear();
         sec1.shrink_to_fit();
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: mmap+sec1 memcpy %.2fs\n", vk::now_s() - t0);
 
         // 4. Stream native lossless GGUF_RAW (or transcode exotic quants) in parallel directly into base + sec4_off
         const int n_threads = ink2::transcode::default_transcode_threads();
@@ -1097,8 +1102,10 @@ struct InkVulkanModel {
                 if (FILE* f = std::fopen(dp, "wb")) { std::fwrite(bp, 1, plan_body_bytes[gid], f); std::fclose(f); }
         }
         if (!ok) return false;
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert memcpy %.2fs\n", vk::now_s() - t0);
         // 5. Wrap zero-copy in Vulkan buffer(s) + upload descriptors & pre-oriented tables
         if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: wrap buffers %.2fs\n", vk::now_s() - t0);
 
         expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
         cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});

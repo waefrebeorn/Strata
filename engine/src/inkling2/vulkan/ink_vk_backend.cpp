@@ -5,6 +5,7 @@
 #include "strata/core/ink_kv_rule.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,16 @@
 #endif
 
 namespace ink_vk {
+// Startup phase timers (STRATA_VK_TIMING=1): cold start is ~10s on an
+// 8.5GB model; split load vs runner-init before optimizing either.
+inline double vk_now_s() {
+    using namespace std::chrono;
+    static const auto t0 = steady_clock::now();
+    return duration<double>(steady_clock::now() - t0).count();
+}
+inline bool vk_timing() { const char* e = std::getenv("STRATA_VK_TIMING"); return e && e[0] == '1'; }
+// (startup-timer helpers above live in namespace ink_vk)
+
 inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std::string& err) {
     // Vulkan: one SPIR-V module per .comp kernel; modules keyed by filename
     // stem (== the Metal kernel name). Two prelude variants: ink_common for
@@ -304,6 +315,8 @@ public:
     }
 
     bool init(const InkModelFile& model, const BackendOpts& opts, std::string& err) override {
+        const double vk_t0 = ink_vk::vk_now_s();
+        if (ink_vk::vk_timing()) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] init entry mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
         if (kv_dtype_is_int_quant(opts.kv_dtype)) {
             err = "vulkan: --kv k8v4/k8v8 is not supported on the Vulkan backend (allocates fp16-sized pages); use --kv fp8 or fp16";
             return false;
@@ -318,6 +331,8 @@ public:
         } else {
             if (!mod_.load_from_model_file(cx_, model, err)) return false;
         }
+        const double vk_t_model = ink_vk::vk_now_s();
+        if (ink_vk::vk_timing()) fprintf(stderr, "[ink_vk timing] model load %.2fs\n", vk_t_model - vk_t0);
         const int par = std::max(1, std::min(64, opts.parallel));
         // Probe M5 Max config early to size batch_cap for chunk=8192 when STRATA_INK_M5MAX=1
         const auto m5_pre = ink_vk::M5MaxCfg::detect(cx_);
@@ -359,6 +374,8 @@ public:
                 line += " - --kv fp16 was given, but the M5 Max fast set stores FP8 K/V (STRATA_INK_M5MAX=0 turns the set off)";
             fprintf(stderr, "%s\n", line.c_str());
         }
+        if (ink_vk::vk_timing()) fprintf(stderr, "[ink_vk timing] runner init %.2fs (total %.2fs)\n", ink_vk::vk_now_s() - vk_t_model, ink_vk::vk_now_s() - vk_t0);
+        if (ink_vk::vk_timing()) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] init done mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
         snaps_.resize((size_t)par);
         frnn_snaps_.resize((size_t)par);
         ckpts_.assign((size_t)par, PromptCkpt{});

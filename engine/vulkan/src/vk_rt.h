@@ -195,6 +195,7 @@ public:
     Pipeline pipeline_uncached(int lib, const std::string& fn, const Constants& c);
 
     Buffer alloc(size_t bytes);                      // host-visible+coherent, zeroed
+    Buffer alloc_staging(size_t bytes);              // host-RAM staging (fast memcpy in, DMA out); falls back to alloc()
     Buffer alloc_device(size_t bytes, bool vram_only = false);  // DEVICE_LOCAL, GPU-fill zeroed; .ptr=null
     // Zero-copy wrap of page-aligned host memory (VK_EXT_external_memory_host
     // or host-visible imported pointer). On asahi the UMA heap makes this the
@@ -325,6 +326,7 @@ private:
     uint64_t allocated_ = 0;
     SegTiming seg_tm_;
     Buffer xfer_stage_;
+    Buffer xfer_big_;  // persistent oversized staging (grows on demand)
     bool safe_math_locked_ = false;
 };
 

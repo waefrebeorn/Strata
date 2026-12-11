@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <filesystem>
 #include <sstream>
 #include <unordered_map>
 
@@ -105,6 +106,8 @@ struct Context::Impl {
     VkDeviceSize max_storage_range = 0;
     bool coopmat = false;
     bool sidot = false;  // shaderIntegerDotProduct (OpSDot / DP4A)
+    VkPipelineCache vcache = VK_NULL_HANDLE;  // persistent pipeline cache (wakeup #49)
+    std::string vcache_path;
     uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
     uint32_t device_local_host_visible_type = UINT32_MAX;
     uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
@@ -173,6 +176,75 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
     --i.dset_pool_left;
     return s;
 }
+
+namespace {
+// Persistent VkPipelineCache (wakeup #49): ~185 pipelines cost ~10s of
+// driver compile per cold start. A validated on-disk cache makes warm
+// starts ~1-2s. Header pins driverVersion + deviceName; any mismatch
+// (or create failure) falls back to an empty cache and overwrites.
+// Disable: STRATA_VK_PIPE_CACHE=0. Path: STRATA_VK_PIPE_CACHE_PATH or
+// $XDG_CACHE_HOME|~/.cache + /strata-vk/pipeline.cache.
+constexpr char kVcMagic[8] = {'S', 'V', 'P', 'C', '0', '0', '0', '1'};
+struct VcHeader { char magic[8]; uint32_t driver_version; uint32_t api_version; char device_name[256]; };
+std::string vcache_resolve_path() {
+    if (const char* p = std::getenv("STRATA_VK_PIPE_CACHE_PATH")) return p;
+    std::string base;
+    if (const char* x = std::getenv("XDG_CACHE_HOME")) base = x;
+    else if (const char* h = std::getenv("HOME")) base = std::string(h) + "/.cache";
+    else return {};
+    return base + "/strata-vk/pipeline.cache";
+}
+VkPipelineCache create_vcache(VkDevice dev, const VkPhysicalDeviceProperties& pr, std::string& path_out) {
+    path_out.clear();
+    if (const char* e = std::getenv("STRATA_VK_PIPE_CACHE"))
+        if (e[0] == '0') return VK_NULL_HANDLE;
+    path_out = vcache_resolve_path();
+    std::vector<char> blob;
+    if (!path_out.empty()) {
+        std::ifstream f(path_out, std::ios::binary);
+        if (f) {
+            VcHeader h2{};
+            f.read((char*)&h2, sizeof(h2));
+            if (f && !memcmp(h2.magic, kVcMagic, 8) && h2.driver_version == pr.driverVersion &&
+                !memcmp(h2.device_name, pr.deviceName, 256)) {
+                blob.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            }
+        }
+    }
+    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    ci.initialDataSize = blob.size();
+    ci.pInitialData = blob.empty() ? nullptr : blob.data();
+    VkPipelineCache c = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(dev, &ci, nullptr, &c) != VK_SUCCESS) {
+        ci.initialDataSize = 0; ci.pInitialData = nullptr;
+        if (vkCreatePipelineCache(dev, &ci, nullptr, &c) != VK_SUCCESS) { path_out.clear(); return VK_NULL_HANDLE; }
+        blob.clear();
+    }
+    fprintf(stderr, "[ink_vk] pipeline cache in=%zuB path=%s\n", blob.size(), path_out.c_str());
+    return c;
+}
+void save_vcache(VkDevice dev, VkPipelineCache c, const VkPhysicalDeviceProperties& pr, const std::string& path) {
+    if (!c || path.empty()) return;
+    size_t sz = 0;
+    if (vkGetPipelineCacheData(dev, c, &sz, nullptr) != VK_SUCCESS || sz == 0) return;
+    std::vector<char> blob(sz);
+    if (vkGetPipelineCacheData(dev, c, &sz, blob.data()) != VK_SUCCESS) return;
+    VcHeader hdr{};
+    memcpy(hdr.magic, kVcMagic, 8);
+    hdr.driver_version = pr.driverVersion; hdr.api_version = pr.apiVersion;
+    memcpy(hdr.device_name, pr.deviceName, sizeof(hdr.device_name) - 1);
+    std::error_code ec;
+    std::filesystem::path p(path);
+    std::filesystem::create_directories(p.parent_path(), ec);
+    std::string tmp = path + ".tmp";
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) return;
+    f.write((const char*)&hdr, sizeof(hdr));
+    f.write(blob.data(), sz);
+    f.close();
+    if (f) std::filesystem::rename(tmp, path, ec);
+}
+}  // namespace
 
 Context::Context() : impl_(new Impl) {
     Impl& i = *impl_;
@@ -383,6 +455,8 @@ Context::Context() : impl_(new Impl) {
         fprintf(stderr, "strata-vk: subgroupSizeControl=%u fullSubgroups=%u (env STRATA_VK_W32)\n",
                 (unsigned)i.sg_size_control, (unsigned)i.full_subgroups);
     }
+    i.vcache = create_vcache(i.dev, i.props, i.vcache_path);
+    if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] context ready mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
     i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
     i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
     i.heap_reserve.assign(i.mem_props.memoryHeapCount, 0);
@@ -479,9 +553,11 @@ Context::Context() : impl_(new Impl) {
 }
 
 Context::~Context() {
+    if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] ctx dtor entry mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
     if (!impl_) return;
     if (impl_->dev) {
         vkDeviceWaitIdle(impl_->dev);
+        save_vcache(impl_->dev, impl_->vcache, impl_->props, impl_->vcache_path);
         for (auto& kv : impl_->pipe_cache) {
             vkDestroyPipeline(impl_->dev, kv.second.pipe, nullptr);
             vkDestroyPipelineLayout(impl_->dev, kv.second.layout, nullptr);
@@ -504,6 +580,7 @@ Context::~Context() {
                 delete p;
             }
         }
+        if (impl_->vcache) vkDestroyPipelineCache(impl_->dev, impl_->vcache, nullptr);
         if (impl_->pool) vkDestroyCommandPool(impl_->dev, impl_->pool, nullptr);
         vkDestroyDevice(impl_->dev, nullptr);
     }
@@ -1200,6 +1277,70 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
     }
     vk_check(vkMapMemory(i.dev, b->mem, 0, bytes, 0, &b->mapped), "vkMapMemory");
     std::memset(b->mapped, 0, bytes);  // alloc() zeroes, matching Metal shared storage
+    i.bufs.push_back(b);
+    allocated_ += bytes;
+    Buffer r; r.handle = b; r.ptr = b->mapped; r.bytes = bytes;
+    return r;
+}
+
+// Staging buffer in HOST RAM (wakeup #49): transfer() stages through
+// alloc()'s pick, which prefers DEVICE_LOCAL|HOST_VISIBLE (VRAM
+// aperture) -- memcpy into the aperture runs ~3GB/s vs ~15GB/s into
+// RAM, and the DMA engine then reads RAM at PCIe speed. Falls back
+// to alloc() when no suitable RAM type exists (UMA stacks).
+Buffer Context::alloc_staging(size_t bytes) {
+    Impl& i = *impl_;
+    BufferImpl* b = new BufferImpl;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) { delete b; return alloc(bytes); }
+    b->size = bytes;
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
+    auto avail = [&](uint32_t t) -> VkDeviceSize {
+        uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+        VkDeviceSize budget = (h < i.heap_budget.size() && i.heap_budget[h]) ? i.heap_budget[h] : i.mem_props.memoryHeaps[h].size;
+        VkDeviceSize used = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        VkDeviceSize res = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
+        VkDeviceSize a = budget > used + res ? budget - used - res : 0;
+        return a;
+    };
+    uint32_t type = UINT32_MAX;
+    VkDeviceSize best = 0;
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        if (!((req.memoryTypeBits >> t) & 1u)) continue;
+        const VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) continue;
+        const bool ram = !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const VkDeviceSize a = avail(t);
+        if (a < req.size) continue;
+        if (type == UINT32_MAX) { type = t; best = a; continue; }
+        const bool cur_ram = !(i.mem_props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if ((ram && !cur_ram) || (ram == cur_ram && a > best)) { type = t; best = a; }
+    }
+    VkResult ar = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (type != UINT32_MAX) {
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
+    }
+    if (ar != VK_SUCCESS || vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS ||
+        vkMapMemory(i.dev, b->mem, 0, bytes, 0, &b->mapped) != VK_SUCCESS) {
+        if (b->buf) vkDestroyBuffer(i.dev, b->buf, nullptr);
+        if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
+        delete b;
+        return alloc(bytes);
+    }
+    b->alloc_size = req.size;
+    b->mem_type = type;
+    {
+        uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
+        if (h < i.heap_used.size()) i.heap_used[h] += req.size;
+    }
     i.bufs.push_back(b);
     allocated_ += bytes;
     Buffer r; r.handle = b; r.ptr = b->mapped; r.bytes = bytes;
@@ -1981,6 +2122,9 @@ void Context::free(Buffer& b) {
 
 void Context::transfer(const std::vector<Transfer>& ops) {
     Impl& i = *impl_;
+    static const bool xfer_timing = []{ const char* e = std::getenv("STRATA_VK_TIMING"); return e && e[0] == '1'; }();
+    auto xnow = []{ using namespace std::chrono; return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count(); };
+    const double xt0 = xnow();
     std::vector<const Transfer*> gpu;
     size_t staged = 0;
     for (const Transfer& t : ops) {
@@ -2001,7 +2145,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
     if (gpu.empty()) return;
 
     const bool own_stage = staged > xfer_stage_.bytes;
-    Buffer stage = own_stage ? alloc(staged) : xfer_stage_;
+    Buffer stage = xfer_stage_;
+    if (own_stage) {
+        // Persistent big staging (wakeup #49): alloc/free of a ~280MB
+        // buffer per pool batch cost ~24ms each; grow-once reuse.
+        if (staged > xfer_big_.bytes) {
+            if (xfer_big_.handle) free(xfer_big_);
+            xfer_big_ = alloc_staging(staged);
+        }
+        stage = xfer_big_;
+    }
+    const double xt_alloc = xnow();
     // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
     // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
     auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
@@ -2102,7 +2256,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cb;
     vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
+    const double xt_submit = xnow();
     vk_check(vkWaitForFences(i.dev, 1, &f, VK_TRUE, UINT64_MAX), "transfer wait");
+    if (xfer_timing && staged > (16ull << 20)) fprintf(stderr, "[ink_vk xfer] staged=%.1fMB own=%d alloc=%.1fms memcpy=%.1fms gpuwait=%.1fms\n", staged/1048576.0, (int)own_stage, xt_alloc-xt0, xt_submit-xt_alloc, xnow()-xt_submit);
     vkDestroyFence(i.dev, f, nullptr);
     vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
     at = 0;
@@ -2110,7 +2266,6 @@ void Context::transfer(const std::vector<Transfer>& ops) {
         if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
         if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
     }
-    if (own_stage) free(stage);
 }
 
 void* Context::transfer_async_slot(const std::vector<Transfer>& ops, int slot_idx) {
@@ -2259,7 +2414,7 @@ void Context::reserve_transfer(size_t bytes) {
     // UMA: alloc_device buffers are mapped, so transfer() never stages
     if (bytes <= xfer_stage_.bytes || !has_pure_device_local(*impl_)) return;
     free(xfer_stage_);
-    xfer_stage_ = alloc(bytes);
+    xfer_stage_ = alloc_staging(bytes);
 }
 
 int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
@@ -2547,7 +2702,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
             ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
     ci.layout = p->layout;
-    vk_check(vkCreateComputePipelines(i.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p->pipe),
+    vk_check(vkCreateComputePipelines(i.dev, i.vcache, 1, &ci, nullptr, &p->pipe),
              "vkCreateComputePipelines");
     Pipeline r; r.handle = p; r.name = fn;
     r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;

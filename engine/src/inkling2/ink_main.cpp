@@ -140,6 +140,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         fprintf(stderr, "open: %s\n", err.c_str());
         return 1;
     }
+    if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] manifest open done mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
     BackendOpts bo = bopts;
     bo.enable_dspark = use_dspark;
     if (prompt_len + gen_len > bo.max_ctx) {
@@ -1085,6 +1086,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
 }
 
 int main(int argc, char** argv) {
+    if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] main entry mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
 #if defined(__linux__) && defined(INKLING_ENABLE_HIP)
     if (const std::string nb = strata::platform::numa_balancing::keep_scanner_off(); !nb.empty()) {
         std::fprintf(stderr, "%s\n", nb.c_str());
