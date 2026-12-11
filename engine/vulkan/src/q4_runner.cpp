@@ -899,26 +899,29 @@ int Runner::prefill(const int32_t* toks, int M_) {
                           vk::Arg::V(ROPE_DIM), vk::Arg::V(p), vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS)};
                 d.grid[0] = heads; d.tg[0] = 256; run1(d);
             };
-            for (uint32_t t = 0; t < M; ++t) {
-                const uint32_t p = pos0 + t;
-                const size_t qgo = (size_t)t * NH * 2 * HD * 4, qqo = (size_t)t * NH * HD * 4, gto = qqo;
-                const size_t ko = (size_t)t * NKV * HD * 4;
-                {   vk::Dispatch d; d.p = &pipe["qsa_split"];
-                    d.args = {vk::Arg::B(pf_qg, qgo), vk::Arg::B(pf_qq, qqo), vk::Arg::B(pf_gt, gto),
-                              vk::Arg::V(NH), vk::Arg::V(HD)};
-                    d.grid[0] = (NH * HD + 255) / 256; d.tg[0] = 256; run1(d); }
-                rope("attn_q_norm.weight", pf_qq, qqo, NH, p);
-                rope("attn_k_norm.weight", pf_k, ko, NKV, p);
-                {   vk::Dispatch d; d.p = &pipe["kv_store"];
-                    d.args = {vk::Arg::B(pf_k, ko), vk::Arg::B(pf_v, ko), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
-                              vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(p)};
-                    d.grid[0] = (NKV * HD + 255) / 256; d.tg[0] = 256; run1(d); }
-                {   vk::Dispatch d; d.p = &pipe["qsa_attn"];
-                    d.args = {vk::Arg::B(pf_qq, qqo), vk::Arg::B(pf_gt, gto), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
-                              vk::Arg::B(pf_attnout, qqo), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(p),
-                              vk::Arg::V(1.0f / 16.0f)};
-                    d.grid[0] = NH; d.tg[0] = 256; run1(d); }
-            }
+            {   vk::Dispatch d; d.p = &pipe["qsa_split"];
+                d.args = {vk::Arg::B(pf_qg), vk::Arg::B(pf_qq), vk::Arg::B(pf_gt),
+                          vk::Arg::V(NH), vk::Arg::V(HD)};
+                d.grid[0] = (NH * HD + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["qsa_rope_norm"];
+                d.args = {vk::Arg::B(DW(blk(il, "attn_q_norm.weight"))), vk::Arg::B(pf_qq),
+                          vk::Arg::V(NH), vk::Arg::V(HD), vk::Arg::V(ROPE_DIM), vk::Arg::V(pos0),
+                          vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS)};
+                d.grid[0] = NH; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["qsa_rope_norm"];
+                d.args = {vk::Arg::B(DW(blk(il, "attn_k_norm.weight"))), vk::Arg::B(pf_k),
+                          vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(ROPE_DIM), vk::Arg::V(pos0),
+                          vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS)};
+                d.grid[0] = NKV; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["kv_store"];
+                d.args = {vk::Arg::B(pf_k), vk::Arg::B(pf_v), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
+                          vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(pos0)};
+                d.grid[0] = (NKV * HD + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["qsa_attn"];
+                d.args = {vk::Arg::B(pf_qq), vk::Arg::B(pf_gt), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
+                          vk::Arg::B(pf_attnout), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(pos0),
+                          vk::Arg::V(1.0f / 16.0f)};
+                d.grid[0] = NH; d.grid[1] = M; d.tg[0] = 256; run1(d); }
             const q4gguf::Tensor* to = T(blk(il, "attn_output.weight"));
             gemm_b(DW(blk(il, "attn_output.weight")), to->type, pf_attnout, pf_block, NH * HD, NE, 1.0f, 0, 0, 0, M);
         }
