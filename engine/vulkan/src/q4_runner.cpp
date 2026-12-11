@@ -609,12 +609,6 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
     }
     const uint32_t Mp = (M + 63) / 64 * 64;
     const uint32_t gx = (N + 31) / 32, gy = (Mp + 63) / 64;
-    const size_t need_bscr = (size_t)gx * gy * 2048;
-    if (need_bscr > pf_bscr_cap) {
-        flushsync();  // recorded dispatches may reference the old BSCR
-        pf_BSCR = ctx.alloc(need_bscr);
-        pf_bscr_cap = need_bscr;
-    }
     {   // q8_act: X[M][K] f32 -> A int8 + SX scales + SUM sums (per 32-group)
         vk::Dispatch d; d.p = &pipe["q8_act"];
         d.args = {vk::Arg::B(X, xoff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(K), vk::Arg::V(xstride)};
@@ -624,22 +618,19 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
     if (type == 12) {
         d.p = &pipe["q4k_gemm"];
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
-                  vk::Arg::B(pf_BSCR), vk::Arg::B(pf_SUM),
+                  vk::Arg::B(pf_SUM),
                   vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(ystride)};
     } else if (type == 8) {
         d.p = &pipe["q8_gemm"];
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
-                  vk::Arg::B(pf_BSCR),
                   vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(scale), vk::Arg::V(ystride)};
     } else if (type == 30) {
         d.p = &pipe["bf16_gemm"];
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
-                  vk::Arg::B(pf_BSCR),
                   vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(scale), vk::Arg::V(ystride)};
     } else {
         d.p = &pipe["q6_gemm"];
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
-                  vk::Arg::B(pf_BSCR),
                   vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(ystride)};
     }
     d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d);
@@ -720,8 +711,6 @@ int Runner::prefill(const int32_t* toks, int M_) {
         for (int i = 0; i < 2; ++i) {  // double-buffered expert staging (leg51): max tensor sizes
             pf_expg[i] = ctx.alloc(192 << 20); pf_expu[i] = ctx.alloc(192 << 20); pf_expd[i] = ctx.alloc(128 << 20);
         }
-        pf_BSCR = ctx.alloc((size_t)384 * ((Mp + 63) / 64) * 2048);  // max gx (12288-wide qkvz) pre-sized
-        pf_bscr_cap = pf_BSCR.bytes;
         pf_M = M;
     }
     pf_argmax.clear();
@@ -999,15 +988,11 @@ int Runner::prefill(const int32_t* toks, int M_) {
             };
             const char* gu_kern = tg_all->type == 16 ? "iq2xxs_gemm" : tg_all->type == 17 ? "iq2xs_gemm" : "iq2s_gemm";
             const char* dn_kern = td_all->type == 17 ? "iq2xs_gemm" : td_all->type == 22 ? "iq2s_gemm" : "iq3xxs_gemm";
-            const uint32_t gu_bscr = (tg_all->type == 17 || tg_all->type == 22) ? 8192u : 4096u;
-            const uint32_t dn_bscr = (td_all->type == 17 || td_all->type == 22) ? 8192u : 4096u;
             auto gemm_all = [&](const char* kern, vk::Buffer& Ws, vk::Buffer& Yb,
-                                uint32_t N, uint32_t K, uint32_t bscr_per) {
+                                uint32_t N, uint32_t K) {
                 const uint32_t gx = (N + 127) / 128;
-                const size_t need = (size_t)nent_b * gx * bscr_per;
-                if (need > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need); pf_bscr_cap = pf_BSCR.bytes; }
                 vk::Dispatch d; d.p = &pipe[kern];
-                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(Yb), vk::Arg::B(pf_BSCR), vk::Arg::B(pf_gtab),
+                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(Yb), vk::Arg::B(pf_gtab),
                           vk::Arg::V(N), vk::Arg::V(K)};
                 d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent_b; d.tg[0] = 256; run1(d);
             };
@@ -1016,8 +1001,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
             gemv_x(pf_expu[il % 2], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
             } else {
                 q8act_x(pf_gx, NE, NE);
-                gemm_all(gu_kern, pf_expg[il % 2], pf_egu, FF, NE, gu_bscr);
-                gemm_all(gu_kern, pf_expu[il % 2], pf_euu, FF, NE, gu_bscr);
+                gemm_all(gu_kern, pf_expg[il % 2], pf_egu, FF, NE);
+                gemm_all(gu_kern, pf_expu[il % 2], pf_euu, FF, NE);
             }
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NPpad)};
@@ -1026,7 +1011,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             gemv_x(pf_expd[il % 2], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
                 q8act_x(pf_egu, FF, FF);
-                gemm_all(dn_kern, pf_expd[il % 2], pf_edn2, NE, FF, dn_bscr);
+                gemm_all(dn_kern, pf_expd[il % 2], pf_edn2, NE, FF);
             }
             {   vk::Dispatch d; d.p = &pipe["scatter_rows"];
                 d.args = {vk::Arg::B(pf_edn2), vk::Arg::B(pf_osc), vk::Arg::B(pf_ednall), vk::Arg::V(NE)};
@@ -1090,14 +1075,12 @@ int Runner::prefill(const int32_t* toks, int M_) {
     } else {  // GEMM head (leg54): q8_act + q5_gemm + argmax_rows, 3 dispatches
         const uint32_t Mp = (M + 63) / 64 * 64;
         const uint32_t gx = (ROWS + 31) / 32, gy = (Mp + 63) / 64;
-        const size_t need_bscr = (size_t)gx * gy * 1024;
-        if (need_bscr > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need_bscr); pf_bscr_cap = need_bscr; }
         {   vk::Dispatch d; d.p = &pipe["q8_act"];
             d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(NE), vk::Arg::V(NE)};
             d.grid[0] = M; d.tg[0] = 64; run1(d); }
         {   vk::Dispatch d; d.p = &pipe["q5_gemm"];
             d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_headlog),
-                      vk::Arg::B(pf_BSCR), vk::Arg::B(pf_SUM),
+                      vk::Arg::B(pf_SUM),
                       vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(ROWS), vk::Arg::V(NE), vk::Arg::V(gx), vk::Arg::V(ROWS)};
             d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d); }
         {   vk::Dispatch d; d.p = &pipe["argmax_rows"];

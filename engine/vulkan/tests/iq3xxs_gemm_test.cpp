@@ -185,7 +185,7 @@ int main() {
     vk::Dispatch dg;
     dg.p = &pg;
     dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr)); dg.args.push_back(vk::Arg::B(bgt));
+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bgt));
     dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K));
     dg.grid[0] = gx; dg.grid[1] = 1; dg.grid[2] = gy; dg.tg[0] = 256;
     ctx.run({dg});
@@ -251,7 +251,7 @@ int main() {
     vk::Dispatch d2;
     d2.p = &pg;
     d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2)); d2.args.push_back(vk::Arg::B(bgt2));
+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bgt2));
     d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K));
     d2.grid[0] = gx2; d2.grid[1] = 1; d2.grid[2] = gy2; d2.tg[0] = 256;
     std::vector<vk::Dispatch> tape(100, d2);

@@ -12,8 +12,8 @@ layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 layout(set = 0, binding = 3) buffer Y { float y[]; };
-layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
-layout(set = 0, binding = 5) readonly buffer GTAB { uvec4 gtab[]; };
+shared int8_t bscr[8192];  // per-WG dequant tile in shared (leg72)
+layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 layout(push_constant) uniform PC { uint N; uint K; } pc;
 
 const uint IQ2S_GRID_LO[1024] = uint[1024](
@@ -596,27 +596,26 @@ void main() {
                     const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
                     const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
-                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
+                    bscr[ + h * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[ + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
                 }
             } else {
                 dg[h][n] = 0.0;
-                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (h * 16u + jj) * 128u + n] = int8_t(0);
-                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
                 dg[1u - h][n] = 0.0;
             }
         }
-        memoryBarrierBuffer();
         barrier();
         {
             coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
             coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
             coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
             coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
-            coopMatLoad(fb, bscr, wgid * 8192u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
             coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(fb, bscr, wgid * 8192u + 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, bscr, 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
             acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
             coopMatStore(acc, tmps, sg * 256u + 2048u, 16u, gl_CooperativeMatrixLayoutRowMajor);
             barrier();

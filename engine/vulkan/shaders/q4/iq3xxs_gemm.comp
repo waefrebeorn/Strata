@@ -12,8 +12,8 @@ layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 layout(set = 0, binding = 3) buffer Y { float y[]; };
-layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };
-layout(set = 0, binding = 5) readonly buffer GTAB { uvec4 gtab[]; };
+shared int8_t bscr[4096];  // per-WG dequant tile in shared (leg72)
+layout(set = 0, binding = 4) readonly buffer GTAB { uvec4 gtab[]; };
 layout(push_constant) uniform PC { uint N; uint K; } pc;
 
 const uint IQ3XXS_GRID[256] = uint[256](
@@ -158,21 +158,20 @@ void main() {
                     const uint w = (l < 4u) ? grid3[i1] : grid3[i2];
                     const uint byte = (w >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
-                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
+                    bscr[ + j * 128u + n] = int8_t(v);
                 }
             } else {
                 dg[n] = 0.0;
-                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
+                for (uint jj = 0u; jj < 16u; ++jj) bscr[ + (h * 16u + jj) * 128u + n] = int8_t(0);
                 
             }
         }
-        memoryBarrierBuffer();
         barrier();
         coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
         coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
         coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
         coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(fb, bscr, wgid * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(fb, bscr, sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
         acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
         coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
         barrier();

@@ -95,8 +95,8 @@ private:
     vk::Buffer pf_Ae, pf_SXe;  // leg56 grouped-expert GEMM activations [NPpad][NE] int8 + scales
     vk::Buffer pf_gtab;  // leg56b GEMM group table {expert,start,rows16} slice entries
     vk::Buffer pf_cnt, pf_cur, pf_pst, pf_nmeta;  // leg59 GPU sort state
-    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
-    uint32_t pf_M = 0; size_t pf_bscr_cap = 0;
+    vk::Buffer pf_A, pf_SX, pf_SUM;
+    uint32_t pf_M = 0;
     void run1(vk::Dispatch& d) { tape.push_back(d); }
     void flush() {
         if (tape.empty()) return;

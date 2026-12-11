@@ -100,7 +100,7 @@ int main() {
     vk::Dispatch dg;
     dg.p = &pg;
     dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
-    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr));
+    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by));
     dg.args.push_back(vk::Arg::B(bsum));
     dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
     dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(N));
@@ -164,7 +164,7 @@ int main() {
     vk::Dispatch d2;
     d2.p = &pg;
     d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
-    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2));
+    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2));
     d2.args.push_back(vk::Arg::B(bsum2));
     d2.args.push_back(vk::Arg::V(M2)); d2.args.push_back(vk::Arg::V(Mp2));
     d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2)); d2.args.push_back(vk::Arg::V(N2));
