@@ -93,7 +93,7 @@ private:
     std::string cur_seg;
     std::map<std::string, std::pair<double, uint64_t>> prof_seg;
     double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
-    double prof_rec_s = 0.0, prof_wait_s = 0.0, prof_sub_s = 0.0;
+    double prof_rec_s = 0.0, prof_wait_s = 0.0, prof_sub_s = 0.0, prof_route_s = 0.0;
 };
 
 }  // namespace q4run

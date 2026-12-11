@@ -418,6 +418,7 @@ int Runner::step(int32_t tok) {
             d.args = {vk::Arg::B(logits), vk::Arg::B(idxbuf), vk::Arg::B(wselbuf), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
             d.grid[0] = 1; d.tg[0] = 256; run1(d); }
         flushsync();  // host reads idx/wsel below; experts staged before more tape
+        const auto route_t0 = std::chrono::steady_clock::now();  // GPU queue drained here: host window below is pure bubble
         cur_seg = "expert";
         std::memset(block.ptr, 0, NE * 4);
         const uint32_t* eidx = idxbuf.as<uint32_t>();
@@ -482,6 +483,7 @@ int Runner::step(int32_t tok) {
                         }
                     }
                 }
+                if (prof) prof_route_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
                 if (nmiss) {
                     flush();  // hit GEMVs executing on GPU during miss staging below
                     for (uint32_t m = 0; m < nmiss; ++m) {
@@ -538,8 +540,8 @@ int Runner::step(int32_t tok) {
         for (auto& kv : prof_seg)
             std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
                          (unsigned long long)kv.second.second);
-        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs sub=%.2fs wait=%.2fs pool hits=%llu miss=%llu\n",
-                     prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s,
+        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs sub=%.2fs wait=%.2fs route=%.2fs pool hits=%llu miss=%llu\n",
+                     prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s, prof_route_s,
                      (unsigned long long)pool_hits, (unsigned long long)pool_miss);
     }
     if (nlay != 40) return -1;
