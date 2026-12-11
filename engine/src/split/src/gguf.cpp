@@ -122,7 +122,7 @@ Gguf::Gguf(const std::string& first) {
     if (std::regex_match(first, m, split)) {
         const int n = std::stoi(m[4]);
         for (int i = 1; i <= n; ++i) {
-            char num[8];
+            char num[16];
             std::snprintf(num, sizeof num, "%05d", i);
             load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
         }

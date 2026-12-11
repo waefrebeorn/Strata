@@ -1338,7 +1338,7 @@ Buffer Context::arena_view(Buffer& arena, size_t off, size_t bytes) {
     v->pool_sub = true;  // shared mem: free() must never release it
     v->base_off = local;
     v->size = local + (VkDeviceSize)bytes;  // binding range = size - local
-    if (base->mapped) v->mapped = base->mapped + local;  // host arenas: CPU-writable views
+    if (base->mapped) v->mapped = static_cast<uint8_t*>(base->mapped) + local;  // host arenas: CPU-writable views
     Buffer r;
     r.handle = v;
     r.ptr = v->mapped;

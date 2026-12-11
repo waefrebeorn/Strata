@@ -836,7 +836,7 @@ void ExpertPool::diag(std::FILE* f) const {
         std::fprintf(f, "  threads [tid name state cpu wchan]:");
         while (const dirent* de = readdir(d)) {
             if (de->d_name[0] == '.') continue;
-            char path[96], line[512] = {0}, wchan[64] = {0};
+            char path[288], line[512] = {0}, wchan[64] = {0};  // d_name can be 255B
             std::snprintf(path, sizeof path, "/proc/self/task/%s/stat", de->d_name);
             if (std::FILE* sf = std::fopen(path, "r")) { if (!std::fgets(line, sizeof line, sf)) line[0] = 0; std::fclose(sf); }
             std::snprintf(path, sizeof path, "/proc/self/task/%s/wchan", de->d_name);
