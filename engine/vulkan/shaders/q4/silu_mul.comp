@@ -1,0 +1,17 @@
+// silu_mul.comp - expert/shared activation: G[i] = silu(G[i]) * U[i] in place.
+// Thread per element. Buffers: G f32 in/out, U f32. Push {n}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer G { float g[]; };
+layout(set = 0, binding = 1) readonly buffer U { float u[]; };
+
+layout(push_constant) uniform PC { uint n; } pc;
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float gv = g[i];
+    g[i] = (gv / (1.0 + exp(-gv))) * u[i];
+}

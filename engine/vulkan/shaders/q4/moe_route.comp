@@ -1,0 +1,70 @@
+// moe_route.comp - Qwen4 MoE router: softmax over all expert logits,
+// top-k (ties to lower index), renormalise selected weights to sum 1.
+// One workgroup (256 threads). Softmax in float (C ref: float exp, double
+// sum - divergence ~1e-7, only matters on exact probability ties).
+// Buffers: LOGITS f32 [n_exp], IDX u32 [k], WSEL f32 [k]. Push {n_exp, k}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer LOGITS { float lg[]; };
+layout(set = 0, binding = 1) writeonly buffer IDX { uint idx[]; };
+layout(set = 0, binding = 2) writeonly buffer WSEL { float w[]; };
+
+layout(push_constant) uniform PC { uint n_exp; uint k; } pc;
+
+shared float probs[256];
+shared float red[256];
+
+float tree_max_sum(float v, out float sum) {
+    red[gl_LocalInvocationIndex] = v;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationIndex < stride) red[gl_LocalInvocationIndex] = max(red[gl_LocalInvocationIndex], red[gl_LocalInvocationIndex + stride]);
+        barrier();
+    }
+    float mx = red[0];
+    float e = exp(v - mx);
+    probs[gl_LocalInvocationIndex] = e;
+    barrier();
+    red[gl_LocalInvocationIndex] = e;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (gl_LocalInvocationIndex < stride) red[gl_LocalInvocationIndex] += red[gl_LocalInvocationIndex + stride];
+        barrier();
+    }
+    sum = red[0];
+    return mx;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    float lv = (tid < pc.n_exp) ? lg[tid] : -1e30;
+    float sum;
+    tree_max_sum(lv, sum);
+    if (tid == 0u) {
+        float inv = 1.0 / sum;
+        // probs[] holds exp(logit-max); selection on prob == on exp (monotone).
+        float wsel[8];
+        uint sel[8];
+        for (uint s = 0u; s < pc.k; ++s) {
+            float best = -1.0;
+            uint bi = 0u;
+            for (uint i = 0u; i < pc.n_exp; ++i) {
+                bool used = false;
+                for (uint u = 0u; u < s; ++u) if (sel[u] == i) used = true;
+                if (used) continue;
+                if (probs[i] > best) { best = probs[i]; bi = i; }
+            }
+            sel[s] = bi;
+            wsel[s] = best * inv;
+        }
+        float ws = 0.0;
+        for (uint s = 0u; s < pc.k; ++s) ws += wsel[s];
+        float winv = 1.0 / ws;
+        for (uint s = 0u; s < pc.k; ++s) {
+            idx[s] = sel[s];
+            w[s] = wsel[s] * winv;
+        }
+    }
+}

@@ -73,6 +73,8 @@ add_executable(hc_glue_test tests/hc_glue_test.cpp)
 target_link_libraries(hc_glue_test PRIVATE vk_rt)
 add_executable(qsa_test tests/qsa_test.cpp)
 target_link_libraries(qsa_test PRIVATE vk_rt)
+add_executable(moe_glue_test tests/moe_glue_test.cpp)
+target_link_libraries(moe_glue_test PRIVATE vk_rt)
 
 # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
 # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
