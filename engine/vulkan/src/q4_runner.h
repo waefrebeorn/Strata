@@ -65,6 +65,12 @@ private:
     const q4gguf::Tensor* T(const std::string& name) const;
     const uint8_t* bytes(const std::string& name) const;
     vk::Buffer& DW(const std::string& name);  // dense-uploaded tensor
+    std::unordered_map<std::string, vk::Buffer> q8conv;  // gate_inp f32->Q8_0 (leg82)
+    const vk::Buffer& W8(const std::string& name, uint32_t& ty, uint32_t ty0) {
+        auto it = q8conv.find(name);
+        if (it != q8conv.end()) { ty = 8; return it->second; }
+        ty = ty0; return DW(name);
+    }
     void gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
               uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0,
               size_t xoff = 0, size_t yoff = 0);
@@ -74,7 +80,7 @@ private:
     // xoff/yoff/woff are byte offsets into X/Y/W token slices.
     void gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, const vk::Buffer& Y,
                 uint32_t K, uint32_t N, float scale = 1.0f, size_t xoff = 0, size_t yoff = 0,
-                size_t woff = 0, uint32_t M = 0, uint32_t xstride = 0, uint32_t ystride = 0);
+                size_t woff = 0, uint32_t M = 0, uint32_t xstride = 0, uint32_t ystride = 0, bool reuse_q = false);
     void hc_mix_b(const std::string& norm, const std::string& down, const std::string& up, bool head, uint32_t M);
     // Grouped-expert batched MMV (IQ types): one expert, ntok gathered token rows.
     // IDX non-null -> segmented picks: group g reads expert IDX[g], X row g.

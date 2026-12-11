@@ -248,6 +248,42 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             up_bytes += (size_t)t.nbytes;
         }
     }
+    if (!std::getenv("Q4RUN_NO_Q8GATE")) {  // leg82: gate_inp f32 -> Q8_0 for GEMM path
+        auto f2h = [](float v) -> uint16_t {
+            uint32_t x; std::memcpy(&x, &v, 4);
+            uint32_t s = (x >> 31) & 1u; int e = (int)((x >> 23) & 0xffu) - 112;
+            uint32_t m = (x & 0x7fffffu) >> 13;
+            if (e <= 0) return (uint16_t)(s << 15);
+            if (e > 30) return (uint16_t)((s << 15) | (31u << 10));
+            return (uint16_t)((s << 15) | ((uint32_t)e << 10) | m);
+        };
+        for (auto& t : model.tensors) {
+            if (t.type != 0 || t.name.find("ffn_gate_inp.weight") == std::string::npos ||
+                t.name.find("_shexp") != std::string::npos || !dev.count(t.name)) continue;
+            const uint32_t K = NE, rows = (uint32_t)(t.nbytes / ((size_t)K * 4));
+            if (!rows || t.nbytes != (size_t)rows * K * 4) continue;
+            const float* src = DW(t.name).as<float>();
+            const uint32_t nb = K / 32;
+            std::vector<uint8_t> dst((size_t)rows * nb * 34);
+            for (uint32_t r = 0; r < rows; ++r)
+                for (uint32_t b = 0; b < nb; ++b) {
+                    const float* blk = src + (size_t)r * K + b * 32;
+                    float amax = 0; for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(blk[j]));
+                    const float d = amax / 127.0f;
+                    uint8_t* o = dst.data() + ((size_t)r * nb + b) * 34;
+                    uint16_t h = f2h(d); o[0] = h & 0xff; o[1] = h >> 8;
+                    for (int j = 0; j < 32; ++j) {
+                        int q = d > 0 ? (int)std::lround(blk[j] / d) : 0;
+                        q = std::max(-127, std::min(127, q));
+                        o[2 + j] = (uint8_t)(int8_t)q;
+                    }
+                }
+            vk::Buffer bf = ctx.alloc(dst.size());
+            std::memcpy(bf.ptr, dst.data(), dst.size());
+            q8conv[t.name] = bf;
+        }
+        if (!q8conv.empty()) std::fprintf(stderr, "runner: %zu gate_inp tensors converted to Q8_0\n", q8conv.size());
+    }
     std::fprintf(stderr, "runner: %zu dense tensors, %.2f GiB uploaded, max expert %.0f KiB\n",
                  dev.size(), up_bytes / 1073741824.0, maxexp / 1024.0);
     return true;
@@ -434,7 +470,8 @@ int Runner::step(int32_t tok) {
         // ---- ffn half ----
         hc_mix(blk(il, "hc_ffn_norm.weight"), blk(il, "hc_ffn_down_inject.weight"), blk(il, "hc_ffn_up.weight"), false);
         const q4gguf::Tensor* tr = T(blk(il, "ffn_gate_inp.weight"));
-        gemv(DW(blk(il, "ffn_gate_inp.weight")), mixed, logits, tr->type, NE, NEXP);
+        uint32_t gty; const vk::Buffer& gw = W8(blk(il, "ffn_gate_inp.weight"), gty, tr->type);
+        gemv(gw, mixed, logits, gty, NE, NEXP);
         {   vk::Dispatch d; d.p = &pipe["moe_route"];
             d.args = {vk::Arg::B(logits), vk::Arg::B(idxbuf), vk::Arg::B(wselbuf), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
             d.grid[0] = 1; d.tg[0] = 256; run1(d); }
@@ -587,7 +624,7 @@ int Runner::step(int32_t tok) {
 
 void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, const vk::Buffer& Y,
                     uint32_t K, uint32_t N, float scale, size_t xoff, size_t yoff, size_t woff, uint32_t M,
-                    uint32_t xstride, uint32_t ystride) {
+                    uint32_t xstride, uint32_t ystride, bool reuse_q) {
     if (M == 0) M = pf_M;
     if (xstride == 0) xstride = K;
     if (ystride == 0) ystride = N;
@@ -614,10 +651,13 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
     }
     const uint32_t Mp = (M + 63) / 64 * 64;
     const uint32_t gx = (N + 31) / 32, gy = (Mp + 63) / 64;
-    {   // q8_act: X[M][K] f32 -> A int8 + SX scales + SUM sums (per 32-group)
-        vk::Dispatch d; d.p = &pipe["q8_act"];
-        d.args = {vk::Arg::B(X, xoff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(K), vk::Arg::V(xstride)};
-        d.grid[0] = M; d.tg[0] = 64; run1(d);
+    {   // q8_act: X[M][K] f32 -> A int8 + SX scales + SUM sums (per 32-group).
+        // reuse_q: X identical to previous gemm_b call (leg81 dedup).
+        if (!reuse_q) {
+            vk::Dispatch d; d.p = &pipe["q8_act"];
+            d.args = {vk::Arg::B(X, xoff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(K), vk::Arg::V(xstride)};
+            d.grid[0] = M; d.tg[0] = 64; run1(d);
+        }
     }
     vk::Dispatch d;
     if (type == 12) {
@@ -859,7 +899,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const q4gguf::Tensor* tq = T(blk(il, "attn_qkv_gate.weight"));
             gemm_b(DW(blk(il, "attn_qkv_gate.weight")), tq->type, pf_mixed, pf_qkvz, NE, CONVD + VD, 1.0f, 0, 0, 0, M);
             const q4gguf::Tensor* tb = T(blk(il, "ssm_beta_alpha.weight"));
-            gemm_b(DW(blk(il, "ssm_beta_alpha.weight")), tb->type, pf_mixed, pf_ba, NE, 2 * NVH, 1.0f, 0, 0, 0, M);
+            gemm_b(DW(blk(il, "ssm_beta_alpha.weight")), tb->type, pf_mixed, pf_ba, NE, 2 * NVH, 1.0f, 0, 0, 0, M, 0, 0, true);
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_conv"];
                 d.args = {vk::Arg::B(pf_qkvz), vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
                           vk::Arg::B(pf_qkv), vk::Arg::B(pf_z), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
@@ -894,9 +934,9 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const q4gguf::Tensor* tq = T(blk(il, "attn_q.weight"));
             gemm_b(DW(blk(il, "attn_q.weight")), tq->type, pf_mixed, pf_qg, NE, NH * 2 * HD, 1.0f, 0, 0, 0, M);
             const q4gguf::Tensor* tk = T(blk(il, "attn_k.weight"));
-            gemm_b(DW(blk(il, "attn_k.weight")), tk->type, pf_mixed, pf_k, NE, NKV * HD, 1.0f, 0, 0, 0, M);
+            gemm_b(DW(blk(il, "attn_k.weight")), tk->type, pf_mixed, pf_k, NE, NKV * HD, 1.0f, 0, 0, 0, M, 0, 0, true);
             const q4gguf::Tensor* tv = T(blk(il, "attn_v.weight"));
-            gemm_b(DW(blk(il, "attn_v.weight")), tv->type, pf_mixed, pf_v, NE, NKV * HD, 1.0f, 0, 0, 0, M);
+            gemm_b(DW(blk(il, "attn_v.weight")), tv->type, pf_mixed, pf_v, NE, NKV * HD, 1.0f, 0, 0, 0, M, 0, 0, true);
             auto rope = [&](const char* wname, const vk::Buffer& V, size_t voff, uint32_t heads, uint32_t p) {
                 vk::Dispatch d; d.p = &pipe["qsa_rope_norm"];
                 d.args = {vk::Arg::B(V, voff), vk::Arg::B(DW(blk(il, wname))), vk::Arg::V(heads), vk::Arg::V(HD),
@@ -941,7 +981,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
         hc_mix_b(blk(il, "hc_ffn_norm.weight"), blk(il, "hc_ffn_down_inject.weight"),
                  blk(il, "hc_ffn_up.weight"), false, M);
         const q4gguf::Tensor* tr = T(blk(il, "ffn_gate_inp.weight"));
-        gemm_b(DW(blk(il, "ffn_gate_inp.weight")), tr->type, pf_mixed, pf_logits, NE, NEXP, 1.0f, 0, 0, 0, M);
+        uint32_t gty; const vk::Buffer& gw = W8(blk(il, "ffn_gate_inp.weight"), gty, tr->type);
+        gemm_b(gw, gty, pf_mixed, pf_logits, NE, NEXP, 1.0f, 0, 0, 0, M);
         if (std::getenv("PF_PHASE")) pf_mark2(1);
         {   vk::Dispatch d; d.p = &pipe["moe_route"];
             d.args = {vk::Arg::B(pf_logits), vk::Arg::B(pf_idx), vk::Arg::B(pf_wsel), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
