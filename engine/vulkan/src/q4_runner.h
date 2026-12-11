@@ -39,7 +39,7 @@ struct Runner {
     vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
     // Resident expert pool (only expert path; Q4RUN_POOL_MIB sizes it): LRU slots across all layers,
     // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
-    vk::Buffer pool_g, pool_u, pool_dn;
+    vk::Buffer pool_g, pool_u, pool_dn, slotidx;  // slotidx: decode batched-down slot table (leg76)
     size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
     std::list<uint32_t> pool_lru;  // front = MRU
     std::unordered_map<uint32_t, std::pair<uint32_t, std::list<uint32_t>::iterator>> pool_map;

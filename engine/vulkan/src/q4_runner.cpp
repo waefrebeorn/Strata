@@ -216,6 +216,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             pool_g = ctx.alloc(pool_cap * mg);
             pool_u = ctx.alloc(pool_cap * mu);
             pool_dn = ctx.alloc(pool_cap * md);
+            slotidx = ctx.alloc(64);
             std::fprintf(stderr, "runner: expert pool cap=%zu slots (%.2f GiB budget)\n",
                          pool_cap, budget / 1073741824.0);
         }
@@ -522,8 +523,12 @@ int Runner::step(int32_t tok) {
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
                 d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
-            for (uint32_t s = 0; s < KUSE; ++s)
-                gemv(pool_dn, eg, edn, td_all->type, FF, NE, 1.0f, (size_t)slots[s] * pool_ebd, (size_t)s * FF * 4, (size_t)s * NE * 4);
+            {   // batched down-experts (leg76): one gemv_x dispatch for all
+                // KUSE slots via GPU slot table (was 8 single gemv dispatches).
+                uint32_t* sp = slotidx.as<uint32_t>();
+                for (uint32_t s = 0; s < KUSE; ++s) sp[s] = slots[s];
+                gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, &slotidx);
+            }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
                 d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
