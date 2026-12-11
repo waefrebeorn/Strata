@@ -624,6 +624,11 @@ struct InkVulkanModel {
                         for (size_t g = e; g < experts.size(); g += ne)
                             order.push_back((uint32_t)g);
                 }
+                // Selection pass (round-robin order decides the resident SET
+                // under budget), then slot reassignment in gid order so dst
+                // offsets are src-monotonic: the D2D fill can merge per-layer
+                // runs into ~48 big copies instead of ~1000 small ones
+                // (wakeup #58; per-copy overhead dominated at ~0.19s).
                 uint64_t pool_bytes = 0;
                 for (uint32_t g : order) {
                     const uint64_t eb = (g < exp_body_bytes.size()) ? exp_body_bytes[g] : 0;
@@ -632,6 +637,16 @@ struct InkVulkanModel {
                     if (slot + eb > budget) continue;
                     pool_off_of_[g] = slot;
                     pool_bytes = slot + eb;
+                }
+                {
+                    uint64_t reassigned = 0;
+                    for (size_t g = 0; g < experts.size(); ++g) {
+                        if (pool_off_of_[g] == UINT64_MAX) continue;
+                        const uint64_t slot = (reassigned + 63ull) & ~63ull;
+                        pool_off_of_[g] = slot;
+                        reassigned = slot + exp_body_bytes[g];
+                    }
+                    pool_bytes = reassigned;
                 }
                 if (pool_bytes >= (64ull << 20)) {
                     // Preset the reserve BEFORE claiming: picks then account
@@ -731,6 +746,7 @@ struct InkVulkanModel {
                   std::to_string(kMaxSec4Pieces) + ")";
             return false;
         }
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: flatten done %.2fs\n", vk::now_s() - tw0);
         for (size_t gid = 0; gid < experts.size(); ++gid) {
             const uint64_t eb = (gid < exp_body_bytes.size()) ? exp_body_bytes[gid] : 0;
             if (eb == 0) {
@@ -800,17 +816,34 @@ struct InkVulkanModel {
                 }
             }
         }
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: remap done %.2fs\n", vk::now_s() - tw0);
         if (pool_on_ && !pool_h2d_) {
             // Single batch: one submit for the whole pool fill (the 128-flush
             // pattern paid a fence wait per batch; measured wash at #57).
             std::vector<vk::Context::Transfer> ws;
             ws.reserve(experts.size());
+            // Merge runs where src (piece,off) and dst slot are both
+            // contiguous in gid order (per-layer resident sets are).
             for (size_t g = 0; g < experts.size(); ++g) {
                 if (pool_off_of_[g] == UINT64_MAX) continue;
-                ws.push_back(vk::Context::copy(pool_buf_, (size_t)pool_off_of_[g],
-                    sec4_piece_bufs[orig_chunk_[g]], (size_t)orig_off_[g],
-                    (size_t)exp_body_bytes[g]));
+                const uint16_t pc = orig_chunk_[g];
+                const uint64_t so = orig_off_[g], dn = pool_off_of_[g], eb = exp_body_bytes[g];
+                if (!ws.empty()) {
+                    vk::Context::Transfer& last = ws.back();
+                    // Gap-tolerant: slot/file 64B alignment padding between
+                    // consecutive experts rides along (bytes are in-piece).
+                    const uint64_t s_end = last.src_off + last.n, d_end = last.dst_off + last.n;
+                    if (last.src == &sec4_piece_bufs[pc] && last.dst == &pool_buf_ &&
+                        so >= s_end && dn >= d_end && (so - s_end) == (dn - d_end) &&
+                        dn + eb <= pool_buf_.bytes) {
+                        last.n = (size_t)(dn + eb - last.dst_off);
+                        continue;
+                    }
+                }
+                ws.push_back(vk::Context::copy(pool_buf_, (size_t)dn,
+                    sec4_piece_bufs[pc], (size_t)so, (size_t)eb));
             }
+            if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: pool D2D ops=%zu\n", ws.size());
             if (!ws.empty()) cx.transfer(ws);
             if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert pool D2D %.2fs\n", vk::now_s() - tw0);
         }
