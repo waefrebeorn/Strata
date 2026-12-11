@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <thread>
 #include <unistd.h>
 #include <cstdlib>
 #include <cstring>
@@ -133,15 +134,35 @@ static int cmd_selfcheck(const std::string& model_path, bool force_cpu, bool ver
     return 0;
 }
 
+// Async manifest open (wakeup #62): the GGUF build (~0.5s CPU) overlaps
+// backend construction (vkCreateInstance ~1.3s when the ICD scan is
+// unpinned; ~0 when STRATA_VK_ICD pins one ICD -- then the join just waits).
+// Escape: STRATA_VK_NO_OPEN_ASYNC=1. Caller must join() before init(mf).
+struct AsyncOpen {
+    std::thread thr;
+    bool ok = false;
+    template <typename F> AsyncOpen(bool async, F&& f) {
+        if (async) {
+            thr = std::thread([this, fn = std::forward<F>(f)]() mutable { ok = fn(); });
+        } else {
+            ok = f();
+        }
+    }
+    bool join() {
+        if (thr.joinable()) thr.join();
+        return ok;
+    }
+    ~AsyncOpen() {
+        if (thr.joinable()) thr.detach();
+    }
+};
+
 static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark,
                      bool max_ctx_explicit = false, const char* gen_out = nullptr) {
     InkModelFile mf;
     std::string err;
-    if (!mf.open(model_path, err, false, bopts.dspark_path)) {
-        fprintf(stderr, "open: %s\n", err.c_str());
-        return 1;
-    }
-    if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] manifest open done mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
+    AsyncOpen aopen(!force_cpu && !std::getenv("STRATA_VK_NO_OPEN_ASYNC"),
+                    [&] { return mf.open(model_path, err, false, bopts.dspark_path); });
     BackendOpts bo = bopts;
     bo.enable_dspark = use_dspark;
     if (prompt_len + gen_len > bo.max_ctx) {
@@ -157,6 +178,11 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                 bo.max_ctx, prompt_len, gen_len);
     }
     auto backend = make_default_backend(force_cpu, &bo);
+    if (!aopen.join()) {
+        fprintf(stderr, "open: %s\n", err.c_str());
+        return 1;
+    }
+    if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] manifest open done mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
     if (!backend->init(mf, bo, err)) {
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
@@ -1501,13 +1527,15 @@ int main(int argc, char** argv) {
 
     InkModelFile mf;
     std::string err;
-    if (!mf.open(cfg.model_path, err, false, cfg.bopts.dspark_path)) {
+    AsyncOpen aopen(!cfg.force_cpu && !std::getenv("STRATA_VK_NO_OPEN_ASYNC"),
+                    [&] { return mf.open(cfg.model_path, err, false, cfg.bopts.dspark_path); });
+
+    auto backend = make_default_backend(cfg.force_cpu, &cfg.bopts);
+    if (!aopen.join()) {
         if (mode_serve) proto("ERR open: %s", err.c_str());
         else fprintf(stderr, "open: %s\n", err.c_str());
         return 1;
     }
-
-    auto backend = make_default_backend(cfg.force_cpu, &cfg.bopts);
     if (!backend->init(mf, cfg.bopts, err)) {
         if (mode_serve) proto("ERR init: %s", err.c_str());
         else fprintf(stderr, "init: %s\n", err.c_str());
