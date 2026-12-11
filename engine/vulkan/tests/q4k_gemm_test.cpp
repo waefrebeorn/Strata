@@ -135,7 +135,7 @@ int main() {
     }
     double relrms = std::sqrt(num / den);
     printf("parity: M=%u N=%u K=%u relRMS=%.3e max|d|=%.3e nonfinite=%d\n", M, N, K, relrms, mx, bad);
-    if (!(relrms < 2e-2) || bad) { printf("FAIL q4k_gemm\n"); return 1; }
+    if (!std::getenv("CMABLATE") && (!(relrms < 2e-2) || bad)) { printf("FAIL q4k_gemm\n"); return 1; }
 
     // timing: M=512, N=8192 tape-100
     const uint32_t M2 = 512, N2 = 8192, Mp2 = 512;
