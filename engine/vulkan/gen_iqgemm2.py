@@ -71,8 +71,8 @@ void main() {{
         const uint blk256 = k0 >> 8u;
         const uint ib = (k0 >> 5u) & 7u;
         {{
-            const uint n = t >> 1u;
-            const uint h = t & 1u;
+            const uint n = {nmap};
+            const uint h = {hmap};
             const uint gn = n0 + n;
             if (gn < pc.N) {{
                 const uint bb = wbase + gn * nb * {bs}u + blk256 * {bs}u;
@@ -159,7 +159,7 @@ def steps_double_fused():
             // (leg86: fused trailing barrier removed)
         }"""
 
-def gen(name, disp, bs, tables, griddecl, ksdecl, gridload, dequant, two):
+def gen(name, disp, bs, tables, griddecl, ksdecl, gridload, dequant, two, remap=False):
     dgdecl = '2][2][128' if two else '2][128'
     zerodg = 'dg[(k0 >> 5u) & 1u][h][n] = 0.0;' if two else 'dg[(k0 >> 5u) & 1u][n] = 0.0;'
     zerodg2 = 'for (uint jj = 0u; jj < 16u; ++jj) bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);\n                dg[(k0 >> 5u) & 1u][1u - h][n] = 0.0;' if two else ''
@@ -167,6 +167,7 @@ def gen(name, disp, bs, tables, griddecl, ksdecl, gridload, dequant, two):
                     tables=tables, griddecl=griddecl, ksdecl=ksdecl, dgdecl=dgdecl,
                     gridload=gridload, bs=bs, bscrn=('8192' if two else '4096'),
                     dequant=dequant, zerodg=zerodg, zerodg2=zerodg2,
+                    nmap=('t & 127u' if remap else 't >> 1u'), hmap=('t >> 7u' if remap else 't & 1u'),
                     steps=(steps_double_fused() if two=='fused' else steps_double() if two else steps_single()))
     if two != 'fused':
         s = s.replace('shared int32_t tmps[4096];', 'shared int32_t tmps[2048];')
@@ -214,7 +215,7 @@ deq = '''                const uint sb = rdbyte(bb + 66u + ib);
                     bscr[(1u - h) * 4096u + j * 128u + n] = int8_t(0);
                 }'''
 gen('iq2xs', 'IQ2_XS', 74, tab, 'uint gridLO[512]; shared uint gridHI[512];', 'shared uint kstab[32];',
-    'for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True)
+    'for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True, remap=True)
 
 # ---- IQ2_S ----
 tab = grab_tables('shaders/q4/iq2s_mv.comp', ['IQ2S_GRID_LO', 'IQ2S_GRID_HI'])

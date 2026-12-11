@@ -331,8 +331,8 @@ void main() {
         const uint blk256 = k0 >> 8u;
         const uint ib = (k0 >> 5u) & 7u;
         {
-            const uint n = t >> 1u;
-            const uint h = t & 1u;
+            const uint n = t & 127u;
+            const uint h = t >> 7u;
             const uint gn = n0 + n;
             if (gn < pc.N) {
                 const uint bb = wbase + gn * nb * 74u + blk256 * 74u;
