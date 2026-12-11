@@ -84,7 +84,7 @@ private:
     // Prefill [M] token-major buffers (allocated lazily, grown to fit).
     vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
     vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
-    vk::Buffer pf_expg, pf_expu, pf_expd;  // whole-tensor expert staging (leg47)
+    vk::Buffer pf_expg[2], pf_expu[2], pf_expd[2];  // whole-tensor expert staging, double-buffered (leg47/51)
     vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
     vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
     vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
@@ -116,6 +116,16 @@ private:
         pending.clear();
     }
     void flushsync() { flush(); sync(); }
+    // Wait all pending segments except the most recent (keep GPU 1 segment ahead).
+    void drain_except_last() {
+        if (pending.size() <= 1) return;
+        size_t keep = pending.size() - 1;
+        for (size_t i = 0; i < keep; ++i) {
+            double s = ctx.wait(pending[i].r);
+            if (std::getenv("Q4RUN_PROFILE")) prof_wait_s += s;
+        }
+        pending.erase(pending.begin(), pending.begin() + keep);
+    }
     struct Pend { vk::Context::Recorded r; std::string label; uint64_t nd; };
     std::vector<Pend> pending;
     std::vector<vk::Dispatch> tape;

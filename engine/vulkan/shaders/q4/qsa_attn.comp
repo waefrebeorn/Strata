@@ -45,20 +45,22 @@ float tree_sum(float v) {
 
 void main() {
     const uint h = gl_WorkGroupID.x;
+    const uint tok = gl_WorkGroupID.y;  // batched prefill: one WG per (head,token); causal pos=pos0+tok
+    const uint p = pc.pos + tok;
     const uint tid = gl_LocalInvocationIndex;
     const uint group = pc.n_head / pc.n_kv;
     const uint kvi = h / group;
-    const uint qoff = h * pc.hd;
+    const uint qoff = tok * pc.n_head * pc.hd + h * pc.hd;
     const uint kvstride = pc.n_kv * pc.hd;
 
     float acc = 0.0;
     if (tid == 0u) { sblk[0] = -1e30; sblk[1] = 0.0; }
     barrier();
 
-    for (uint base = 0u; base <= pc.pos; base += 256u) {
+    for (uint base = 0u; base <= p; base += 256u) {
         const uint j = base + tid;
         float s = -1e30;
-        if (j <= pc.pos) {
+        if (j <= p) {
             float d = 0.0;
             const uint koff = j * kvstride + kvi * pc.hd;
             for (uint i = 0u; i < pc.hd; ++i) d += q[qoff + i] * kc[koff + i];
@@ -70,16 +72,16 @@ void main() {
         const float m_new = sblk[2];
         const float f = exp(sblk[0] - m_new);
         acc *= f;
-        float p = (j <= pc.pos) ? exp(s - m_new) : 0.0;
-        pval[tid] = p;
+        float pv = (j <= p) ? exp(s - m_new) : 0.0;
+        pval[tid] = pv;
         barrier();
-        const float bsum = tree_sum(p);
+        const float bsum = tree_sum(pv);
         if (tid == 0u) {
             sblk[1] = sblk[1] * f + bsum;
             sblk[0] = m_new;
         }
         barrier();
-        const uint nblk = min(256u, pc.pos + 1u - base);
+        const uint nblk = min(256u, p + 1u - base);
         for (uint jj = 0u; jj < nblk; ++jj) {
             acc += pval[jj] * vc[(base + jj) * kvstride + kvi * pc.hd + tid];
         }

@@ -21,7 +21,7 @@ shared float buf[256];
 void main() {
     const uint h = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
-    const uint off = h * pc.hd;
+    const uint off = gl_WorkGroupID.z * pc.heads * pc.hd + h * pc.hd;  // token=WG.z, pos=pos0+tok (decode grid.z=1)
     float val = v[off + tid];
     float ss = val * val;
     red[tid] = ss;
@@ -37,7 +37,7 @@ void main() {
     const uint np = pc.rope_dim / 2u;
     if (tid < np) {
         float theta = pow(pc.base, -float(tid) / float(np));
-        float ang = float(pc.pos) * theta;
+        float ang = float(pc.pos + gl_WorkGroupID.z) * theta;
         float c = cos(ang), s = sin(ang);
         float a = buf[tid];
         float b = buf[tid + np];

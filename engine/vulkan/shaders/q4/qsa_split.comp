@@ -12,11 +12,13 @@ layout(set = 0, binding = 2) writeonly buffer GT { float gt[]; };
 layout(push_constant) uniform PC { uint n_head; uint hd; } pc;
 
 void main() {
-    const uint idx = gl_GlobalInvocationID.x;
-    if (idx >= pc.n_head * pc.hd) return;
-    const uint h = idx / pc.hd;
-    const uint i = idx - h * pc.hd;
-    const uint base = h * 2u * pc.hd;
+    const uint lid = gl_GlobalInvocationID.x;
+    if (lid >= pc.n_head * pc.hd) return;
+    const uint tok = gl_WorkGroupID.z;  // batched prefill (decode: grid.z=1)
+    const uint idx = tok * pc.n_head * pc.hd + lid;
+    const uint h = lid / pc.hd;
+    const uint i = lid - h * pc.hd;
+    const uint base = tok * pc.n_head * 2u * pc.hd + h * 2u * pc.hd;
     q[idx] = qg[base + i];
     gt[idx] = qg[base + pc.hd + i];
 }

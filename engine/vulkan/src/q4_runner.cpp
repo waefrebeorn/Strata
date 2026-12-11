@@ -154,13 +154,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_rows.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_rows"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -666,6 +666,7 @@ void Runner::hc_mix_b(const std::string& norm, const std::string& down, const st
 
 int Runner::prefill(const int32_t* toks, int M_) {
     flushsync();
+    static auto pf_t0 = std::chrono::steady_clock::now(); pf_t0 = std::chrono::steady_clock::now();
     const uint32_t M = (uint32_t)M_;
     const uint32_t pos0 = pos;
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -686,7 +687,9 @@ int Runner::prefill(const int32_t* toks, int M_) {
         std::memset(pf_A.ptr, 0, pf_A.bytes);
         std::memset(pf_SX.ptr, 0, pf_SX.bytes);
         std::memset(pf_SUM.ptr, 0, pf_SUM.bytes);
-        pf_expg = ctx.alloc(1); pf_expu = ctx.alloc(1); pf_expd = ctx.alloc(1);
+        for (int i = 0; i < 2; ++i) {  // double-buffered expert staging (leg51): max tensor sizes
+            pf_expg[i] = ctx.alloc(192 << 20); pf_expu[i] = ctx.alloc(192 << 20); pf_expd[i] = ctx.alloc(128 << 20);
+        }
         pf_BSCR = ctx.alloc((size_t)384 * ((Mp + 63) / 64) * 2048);  // max gx (12288-wide qkvz) pre-sized
         pf_bscr_cap = pf_BSCR.bytes;
         pf_M = M;
@@ -716,7 +719,31 @@ int Runner::prefill(const int32_t* toks, int M_) {
         }
     }
 
+    double pf_sub[6] = {0,0,0,0,0,0};
+    double pf_attn_s = 0, pf_ffn_s = 0, pf_exp_s = 0; auto pf_mark = std::chrono::steady_clock::now();
+    auto pf_mark2 = [&](int k){ auto nw = std::chrono::steady_clock::now(); pf_sub[k] += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; };
+    // Double-buffered expert staging (leg51): stage layer il+1 right after
+    // layer il's attn segment is submitted (GPU busy), parity sets alternate.
+    // Reuse safety: per-layer route flushsync drains GPU before experts of
+    // layer il read set[il%2]; staging set[(il+1)%2] touches only the set
+    // last read by layer il-1 (already drained).
+    auto stage_layer = [&](int lay, int set) {
+        auto t0 = std::chrono::steady_clock::now();
+        const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
+        const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
+        const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
+        std::memcpy(pf_expg[set].ptr, (const uint8_t*)shard_base[tg->shard] + tg->file_off, tg->nbytes);
+        std::memcpy(pf_expu[set].ptr, (const uint8_t*)shard_base[tu->shard] + tu->file_off, tu->nbytes);
+        std::memcpy(pf_expd[set].ptr, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes);
+        if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    if (nlay > 0) stage_layer(0, 0);
     for (int il = 0; il < nlay; ++il) {
+        if (std::getenv("PF_PHASE") && il % 10 == 0) {
+            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count();
+            std::fprintf(stderr, "pfphase il=%d wall=%.2f stage=%.2f rec=%.2f sub=%.2f wait=%.2f attn=%.2f exp=%.2f\n",
+                         il, el, prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s, pf_attn_s, pf_exp_s);
+        }
         const bool is_attn = (il % 4 == 3);
         if (il == 1 && !std::getenv("Q4RUN_NOPLE")) {
             static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
@@ -871,16 +898,20 @@ int Runner::prefill(const int32_t* toks, int M_) {
                       vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
             d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         flush();
+        if (il + 1 < nlay) { drain_except_last(); stage_layer(il + 1, (il + 1) % 2); }  // overlap staging w/ GPU (leg51)
 
+        if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_attn_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
         // ---- ffn half ----
         hc_mix_b(blk(il, "hc_ffn_norm.weight"), blk(il, "hc_ffn_down_inject.weight"),
                  blk(il, "hc_ffn_up.weight"), false, M);
         const q4gguf::Tensor* tr = T(blk(il, "ffn_gate_inp.weight"));
         gemm_b(DW(blk(il, "ffn_gate_inp.weight")), tr->type, pf_mixed, pf_logits, NE, NEXP, 1.0f, 0, 0, 0, M);
+        if (std::getenv("PF_PHASE")) pf_mark2(1);
         {   vk::Dispatch d; d.p = &pipe["moe_route"];
             d.args = {vk::Arg::B(pf_logits), vk::Arg::B(pf_idx), vk::Arg::B(pf_wsel), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
             d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         flushsync();  // host reads all idx/wsel; pf_block zeroed below on idle GPU
+        if (std::getenv("PF_PHASE")) pf_mark2(2);
         std::memset(pf_block.ptr, 0, (size_t)M * NE * 4);
         const uint32_t* eidx = pf_idx.as<uint32_t>();
         {
@@ -896,30 +927,22 @@ int Runner::prefill(const int32_t* toks, int M_) {
             // gathered token rows; dn scattered into pf_ednall for batched wacc.
             // Segmented experts (leg47): stage whole expert tensors once per
             // layer, gather pick rows, ONE batched MMV per matmul (IDX segmented).
-            if (pf_expg.bytes < tg_all->nbytes) { pf_expg = ctx.alloc(tg_all->nbytes); }
-            if (pf_expu.bytes < tu_all->nbytes) { pf_expu = ctx.alloc(tu_all->nbytes); }
-            if (pf_expd.bytes < td_all->nbytes) { pf_expd = ctx.alloc(td_all->nbytes); }
-            auto stage_all = [&](vk::Buffer& dst, const q4gguf::Tensor* t) {
-                std::memcpy(dst.ptr, (const uint8_t*)shard_base[t->shard] + t->file_off, t->nbytes);
-            };
-            stage_all(pf_expg, tg_all);
-            stage_all(pf_expu, tu_all);
-            stage_all(pf_expd, td_all);
-            float* gx = pf_gx.as<float>();
-            const float* mx = pf_mixed.as<float>();
-            for (uint32_t pp = 0; pp < M * KUSE; ++pp)
-                std::memcpy(gx + (size_t)pp * NE, mx + (size_t)(pp / KUSE) * NE, NE * 4);
             const uint32_t NP = M * KUSE;
-            gemv_x(pf_expg, pf_gx, pf_egu, tg_all->type, NE, FF, NP, (uint32_t)ebg, NE, 0, 0, &pf_idx);
-            gemv_x(pf_expu, pf_gx, pf_euu, tu_all->type, NE, FF, NP, (uint32_t)ebu, NE, 0, 0, &pf_idx);
+            {   vk::Dispatch d; d.p = &pipe["gather_rows"];  // GPU gather (leg51): host memcpy of BAR buffers measured 291ms/layer
+                d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_gx), vk::Arg::V(NE), vk::Arg::V(KUSE)};
+                d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NP; d.tg[0] = 256; run1(d); }
+                        if (std::getenv("PF_PHASE")) pf_mark2(3);
+            gemv_x(pf_expg[il % 2], pf_gx, pf_egu, tg_all->type, NE, FF, NP, (uint32_t)ebg, NE, 0, 0, &pf_idx);
+            gemv_x(pf_expu[il % 2], pf_gx, pf_euu, tu_all->type, NE, FF, NP, (uint32_t)ebu, NE, 0, 0, &pf_idx);
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NP)};
                 d.grid[0] = (FF * NP + 255) / 256; d.tg[0] = 256; run1(d); }
-            gemv_x(pf_expd, pf_egu, pf_ednall, td_all->type, FF, NE, NP, (uint32_t)ebd, FF, 0, 0, &pf_idx);
+            gemv_x(pf_expd[il % 2], pf_egu, pf_ednall, td_all->type, FF, NE, NP, (uint32_t)ebd, FF, 0, 0, &pf_idx);
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(pf_block), vk::Arg::B(pf_ednall), vk::Arg::B(pf_wsel), vk::Arg::V(NE), vk::Arg::V(KUSE)};
                 d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         }
+                if (std::getenv("PF_PHASE")) pf_mark2(4);
         {   // shared expert
             {   vk::Dispatch d; d.p = &pipe["dot1_sig"];
                 d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(pf_mixed),
@@ -943,6 +966,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             d.args = {vk::Arg::B(pf_streams), vk::Arg::B(pf_block), vk::Arg::B(pf_inject),
                       vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
             d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+        if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_exp_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
         flush();
     }
 
@@ -969,6 +993,12 @@ int Runner::prefill(const int32_t* toks, int M_) {
         flushsync();
         pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
     }
+    if (std::getenv("PF_PHASE"))
+        std::fprintf(stderr, "pfsub: ffnmix+router=%.2f routeSync+memset=%.2f gather=%.2f experts=%.2f shared+flush=%.2f\n",
+                     pf_sub[1], pf_sub[2], pf_sub[3], pf_sub[4], pf_exp_s);
+    if (std::getenv("Q4RUN_PROFILE"))
+        std::fprintf(stderr, "pfprofile: stage=%.2fs rec=%.2fs sub=%.2fs wait=%.2fs\n",
+                     prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s);
     return pf_argmax.empty() ? -1 : pf_argmax.back();
 }
 

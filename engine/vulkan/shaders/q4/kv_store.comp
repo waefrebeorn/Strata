@@ -14,9 +14,11 @@ layout(set = 0, binding = 3) buffer VCACHE { float vcache[]; };
 layout(push_constant) uniform PC { uint n_kv; uint hd; uint pos; } pc;
 
 void main() {
-    const uint idx = gl_GlobalInvocationID.x;
-    if (idx >= pc.n_kv * pc.hd) return;
-    const uint dst = pc.pos * pc.n_kv * pc.hd + idx;
-    kcache[dst] = kc_[idx];
-    vcache[dst] = vc_[idx];
+    const uint lid = gl_GlobalInvocationID.x;
+    if (lid >= pc.n_kv * pc.hd) return;
+    const uint tok = gl_WorkGroupID.z;  // batched prefill (decode: grid.z=1)
+    const uint src = tok * pc.n_kv * pc.hd + lid;
+    const uint dst = (pc.pos + tok) * pc.n_kv * pc.hd + lid;
+    kcache[dst] = kc_[src];
+    vcache[dst] = vc_[src];
 }

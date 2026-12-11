@@ -1,0 +1,23 @@
+// gather_rows.comp - DST[p] = SRC[p / per] row copy (prefill expert gather).
+// One thread per vec4 element. Push {n (row elems), per (rows per src row)}.
+// Buffers: SRC f32, DST f32.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer SRC { float s[]; };
+layout(set = 0, binding = 1) writeonly buffer DST { float d[]; };
+
+layout(push_constant) uniform PC { uint n; uint per; } pc;
+
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;   // vec4 index within row
+    const uint p = gl_WorkGroupID.y;           // dst row
+    if (i4 * 4u >= pc.n) return;
+    const vec4 v = vec4(s[(p / pc.per) * pc.n + i4 * 4u], s[(p / pc.per) * pc.n + i4 * 4u + 1u],
+                        s[(p / pc.per) * pc.n + i4 * 4u + 2u], s[(p / pc.per) * pc.n + i4 * 4u + 3u]);
+    d[p * pc.n + i4 * 4u] = v.x;
+    d[p * pc.n + i4 * 4u + 1u] = v.y;
+    d[p * pc.n + i4 * 4u + 2u] = v.z;
+    d[p * pc.n + i4 * 4u + 3u] = v.w;
+}
