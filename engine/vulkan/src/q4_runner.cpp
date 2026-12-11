@@ -750,17 +750,21 @@ int Runner::prefill(const int32_t* toks, int M_) {
     // Reuse safety: per-layer route flushsync drains GPU before experts of
     // layer il read set[il%2]; staging set[(il+1)%2] touches only the set
     // last read by layer il-1 (already drained).
-    auto stage_layer = [&](int lay, int set) {
+    auto stage_gu = [&](int lay, int set) {
         auto t0 = std::chrono::steady_clock::now();
         const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
         const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
-        const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
         std::memcpy(pf_expg[set].ptr, (const uint8_t*)shard_base[tg->shard] + tg->file_off, tg->nbytes);
         std::memcpy(pf_expu[set].ptr, (const uint8_t*)shard_base[tu->shard] + tu->file_off, tu->nbytes);
+        if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    auto stage_dn = [&](int lay, int set) {
+        auto t0 = std::chrono::steady_clock::now();
+        const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
         std::memcpy(pf_expd[set].ptr, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes);
         if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
-    if (nlay > 0) stage_layer(0, 0);
+    if (nlay > 0) { stage_gu(0, 0); stage_dn(0, 0); }
     for (int il = 0; il < nlay; ++il) {
         if (std::getenv("PF_PHASE") && il % 10 == 0) {
             double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count();
@@ -1012,6 +1016,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NPpad)};
                 d.grid[0] = (FF * NPpad + 255) / 256; d.tg[0] = 256; run1(d); }
+            if (il + 1 < nlay) stage_dn(il + 1, (il + 1) % 2);  // leg79: overlaps attn/mix/gu GPU work
             if (pf_exact) {
             gemv_x(pf_expd[il % 2], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
@@ -1055,7 +1060,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         // keeps running (~19ms) during the 21ms memcpy; drain_except_last
         // waits attn(il) (set[(il+1)%2] last read by ffn(il-1), drained at
         // the mid-layer drain). Safe: ffn(il) reads set[il%2], not the target.
-        if (il + 1 < nlay) { drain_except_last(); stage_layer(il + 1, (il + 1) % 2); }
+        if (il + 1 < nlay) { drain_except_last(); stage_gu(il + 1, (il + 1) % 2); }  // leg79: dn staged mid-next-layer
     }
 
     pos += M;
