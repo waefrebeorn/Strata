@@ -9,6 +9,12 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -46,7 +52,67 @@ inline void ink_q8f_pack(const uint8_t* src, size_t rows, size_t cols, uint8_t* 
 
 // Parallel pack over 16-row tiles (wakeup #49: sec1 assembly was
 // single-threaded; tiles write disjoint ranges, output identical).
-inline void ink_q8f_pack_par(const uint8_t* src, size_t rows, size_t cols, uint8_t* out, unsigned nt) {
+// Persistent row-range pool (wakeup #76): sec1 build dispatches per tensor
+// (~600x); spawning up to 15 threads per call cost ~0.2s of churn. Workers
+// pull chunks from an atomic cursor; the caller thread participates.
+struct RowPool {
+    std::vector<std::thread> ws;
+    std::mutex m;
+    std::condition_variable cv_go, cv_done;
+    const std::function<void(int64_t, int64_t)>* fn = nullptr;
+    int64_t rows = 0, chunk = 1;
+    std::atomic<int64_t> next{0};
+    int pending = 0;
+    uint64_t gen = 0;
+    bool stop = false;
+    explicit RowPool(unsigned nworkers) {
+        for (unsigned i = 0; i < nworkers; ++i) ws.emplace_back([this] { worker(); });
+    }
+    ~RowPool() {
+        { std::lock_guard<std::mutex> lk(m); stop = true; ++gen; }
+        cv_go.notify_all();
+        for (auto& t : ws) t.join();
+    }
+    void grab() {
+        for (;;) {
+            int64_t r0 = next.fetch_add(chunk, std::memory_order_relaxed);
+            if (r0 >= rows) return;
+            (*fn)(r0, std::min(rows, r0 + chunk));
+        }
+    }
+    void worker() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(m);
+                cv_go.wait(lk, [&] { return stop || gen != seen; });
+                if (stop) return;
+                seen = gen;
+            }
+            grab();
+            std::lock_guard<std::mutex> lk(m);
+            if (--pending == 0) cv_done.notify_one();
+        }
+    }
+    // fn(r0, r1) over [0, rows); caller thread participates.
+    void run(int64_t nrows, int64_t nchunks_hint, const std::function<void(int64_t, int64_t)>& f) {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            fn = &f; rows = nrows;
+            chunk = std::max<int64_t>(1, (nrows + nchunks_hint - 1) / std::max<int64_t>(1, nchunks_hint));
+            next.store(0, std::memory_order_relaxed);
+            pending = (int)ws.size();
+            ++gen;
+        }
+        cv_go.notify_all();
+        grab();
+        std::unique_lock<std::mutex> lk(m);
+        cv_done.wait(lk, [&] { return pending == 0; });
+        fn = nullptr;
+    }
+};
+
+inline void ink_q8f_pack_par(const uint8_t* src, size_t rows, size_t cols, uint8_t* out, unsigned nt, RowPool* pool = nullptr) {
     const size_t nrt = rows / 16;
     if (nt <= 1 || nrt < 2 || rows * cols < (1ull << 20)) { ink_q8f_pack(src, rows, cols, out); return; }
     const size_t nblk = cols / 32;
@@ -73,16 +139,22 @@ inline void ink_q8f_pack_par(const uint8_t* src, size_t rows, size_t cols, uint8
             }
         }
     };
+    if (pool && !std::getenv("STRATA_VK_NO_RANGE_POOL")) {
+        std::function<void(int64_t, int64_t)> f = [&](int64_t r0, int64_t r1) { run((size_t)r0, (size_t)r1); };
+        pool->run((int64_t)nrt, (int64_t)nt * 4, f);
+        return;
+    }
     if (nt > nrt) nt = (unsigned)nrt;
     const size_t chunk = (nrt + nt - 1) / nt;
-    std::vector<std::thread> pool;
+    std::vector<std::thread> spawns;
     for (unsigned t = 1; t < nt; ++t) {
         const size_t r0 = (size_t)t * chunk, r1 = std::min(nrt, r0 + chunk);
         if (r0 >= r1) break;
-        pool.emplace_back([&run, r0, r1] { run(r0, r1); });
+        spawns.emplace_back([&run, r0, r1] { run(r0, r1); });
     }
     run(0, std::min(nrt, chunk));
-    for (auto& th : pool) th.join();
+    for (auto& th : spawns) th.join();
 }
+
 
 }  // namespace ink2

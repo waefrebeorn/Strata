@@ -18,6 +18,8 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <string>
@@ -380,6 +382,9 @@ inline void par_touch(uint8_t* dst, size_t n) {
     for (auto& th : pool) th.join();
 }
 
+
+using RowPool = ink2::RowPool;  // wakeup #76: defined in ink_q8f_pack.h
+
 }  // namespace gguf_detail
 
 struct GgufAdapter {
@@ -652,23 +657,37 @@ struct GgufAdapter {
         // llama.cpp load postmortem blames CPU repacking for slow starts --
         // rows are independent here: own dst slice, own scratch buffer).
         // fn(r0, r1) must be safe to run concurrently on disjoint ranges.
+        // Persistent pool (wakeup #76): spawn-per-call churn measured ~0.2s
+        // across ~600 sec1 tensors. Escape STRATA_VK_NO_RANGE_POOL=1.
+        static gguf_detail::RowPool row_pool([] {
+            unsigned nt = std::thread::hardware_concurrency();
+            if (nt == 0) nt = 1;
+            if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
+            nt = std::min<unsigned>(nt, 16);
+            return nt > 1 ? nt - 1 : 0;
+        }());
         auto par_ranges = [&](int64_t rows, int64_t cols, auto&& fn) {
             unsigned nt = std::thread::hardware_concurrency();
             if (nt == 0) nt = 1;
             if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
             nt = std::min<unsigned>(nt, 16);
             if (nt <= 1 || rows * cols < (1 << 20) || rows < 2) { fn((int64_t)0, rows); return; }
-            nt = std::min<unsigned>(nt, (unsigned)rows);
-            const int64_t chunk = (rows + (int64_t)nt - 1) / (int64_t)nt;
-            std::vector<std::thread> pool;
-            pool.reserve(nt - 1);
-            for (unsigned t = 1; t < nt; ++t) {
-                const int64_t r0 = (int64_t)t * chunk, r1 = std::min(rows, r0 + chunk);
-                if (r0 >= r1) break;
-                pool.emplace_back([&fn, r0, r1] { fn(r0, r1); });
+            if (std::getenv("STRATA_VK_NO_RANGE_POOL")) {
+                nt = std::min<unsigned>(nt, (unsigned)rows);
+                const int64_t chunk = (rows + (int64_t)nt - 1) / (int64_t)nt;
+                std::vector<std::thread> pool;
+                pool.reserve(nt - 1);
+                for (unsigned t = 1; t < nt; ++t) {
+                    const int64_t r0 = (int64_t)t * chunk, r1 = std::min(rows, r0 + chunk);
+                    if (r0 >= r1) break;
+                    pool.emplace_back([&fn, r0, r1] { fn(r0, r1); });
+                }
+                fn((int64_t)0, std::min(rows, chunk));
+                for (auto& th : pool) th.join();
+                return;
             }
-            fn((int64_t)0, std::min(rows, chunk));
-            for (auto& th : pool) th.join();
+            std::function<void(int64_t, int64_t)> f = fn;
+            row_pool.run(rows, (int64_t)nt * 4, f);
         };
 
         auto add_f32 = [&](const std::string& canon_name, const std::vector<float>& vals, const std::vector<int64_t>& shape) {
@@ -831,7 +850,7 @@ struct GgufAdapter {
                 {
                     unsigned nt = std::thread::hardware_concurrency();
                     if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
-                    ink2::ink_q8f_pack_par(ptr, nr, static_cast<size_t>(cols), out0, std::min(nt, 16u));
+                    ink2::ink_q8f_pack_par(ptr, nr, static_cast<size_t>(cols), out0, std::min(nt, 16u), &row_pool);
                 }
             }
             TInfoT out_ti;
@@ -899,6 +918,7 @@ struct GgufAdapter {
         if (!copy_vec_f32("output_norm.weight", "model.llm.norm.weight", {D})) return false;
         if (!copy_vec_f32(nm("", "output_res_score.weight"), "model.llm.attn_res.output_query", {D})) return false;
 
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] gguf build: norm copies done %.2fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - _t_open);
         const int core_len = c.core_end - c.core_start;
         if (c.num_passes > 1 && core_len > 0) {
             if (model->find("loop_res_query.weight")) {
@@ -1064,6 +1084,7 @@ struct GgufAdapter {
             }
         }
 
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] gguf build: trunk loop done %.2fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - _t_open);
         if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] gguf build: sec1 assemble done %.2fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - _t_open);
         // 3. Optional external DSpark drafter (either mtp.safetensors or dspark-*.gguf!)
         //    Auto-discover companion dspark-*.gguf / mtp.safetensors in the model directory when not explicitly provided.
