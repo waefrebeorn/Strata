@@ -14,6 +14,7 @@ layout(push_constant) uniform PC { uint ne; uint hc; } pc;
 void main() {
     const uint idx = gl_GlobalInvocationID.x;
     if (idx >= pc.ne * pc.hc) return;
+    const uint tok = gl_WorkGroupID.z;  // batched prefill (decode grid.z=1)
     const uint s = idx / pc.ne;
-    o[idx] = v[idx - s * pc.ne] * g[s];
+    o[tok * pc.hc * pc.ne + idx] = v[tok * pc.ne + idx - s * pc.ne] * g[tok * pc.hc + s];
 }

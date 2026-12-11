@@ -87,6 +87,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
     if (type == 8) d.args.push_back(vk::Arg::V(scale));
     if (type == 0) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // f32 xstride/ystride (decode M=1)
+    if (type == 30) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // bf16 xstride/ystride (decode M=1)
     if (type == 16 || type == 17 || type == 22 || type == 18) {
         const uint32_t iqbs = type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : 98;
         d.args.push_back(vk::Arg::V(rows * (n_in / 256) * iqbs));  // estr (single expert)
@@ -588,6 +589,13 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
             d.grid[0] = (N + 7) / 8; d.grid[2] = M; d.tg[0] = 256; run1(d);
             return;
         }
+        if (type == 30) {  // batched BF16 matvec over tokens (leg52): one dispatch
+            vk::Dispatch d; d.p = &pipe["bf16_mv"];
+            d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
+                      vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride)};
+            d.grid[0] = (N + 255) / 256; d.grid[1] = M; d.tg[0] = 256; run1(d);
+            return;
+        }
         for (uint32_t t = 0; t < M; ++t)
             gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
         return;
@@ -682,6 +690,10 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_logits = A((size_t)M * NEXP); pf_idx = A((size_t)M * KUSE); pf_wsel = A((size_t)M * KUSE);
         pf_ednall = A((size_t)M * KUSE * NE); pf_egu = A((size_t)M * KUSE * FF); pf_euu = A((size_t)M * KUSE * FF);
         pf_edns = A((size_t)M * NE); pf_sg = A(M); pf_ids = A(M); pf_emb = A((size_t)M * NE); pf_egs = A((size_t)M * FF);
+        pf_ple_emb = A((size_t)M * 2048); pf_ple_key = A((size_t)M * HID); pf_ple_val = A((size_t)M * NE);
+        pf_ple_kn = A((size_t)M * HID); pf_ple_qn = A((size_t)M * HID); pf_ple_gate = A((size_t)M * HC);
+        pf_ple_gated = A((size_t)M * HID); pf_ple_nrm = A((size_t)M * HID);
+        pf_pval = A((size_t)M * 31040 * 4); pf_pidx = A((size_t)M * 31040 * 4); pf_outidx = A((size_t)M * 4); pf_outval = A((size_t)M * 4);
         pf_gx = A((size_t)M * KUSE * NE);  // gathered pick rows [M*KUSE][NE] (leg47)
         pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
         std::memset(pf_A.ptr, 0, pf_A.bytes);
@@ -757,17 +769,10 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const q4gguf::Tensor* tt = T("per_layer_token_embd.weight");
             const uint8_t* tbl = (const uint8_t*)shard_base[tt->shard] + tt->file_off;
             const size_t rowb = (size_t)(tt->dims[0] / 32) * 18;
-            auto gn = [&](const vk::Buffer& X, size_t xoff, const char* wname, const vk::Buffer& Y, size_t yoff) {
-                vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
-                d.args = {vk::Arg::B(X, xoff), vk::Arg::B(DW(wname)), vk::Arg::B(Y, yoff),
-                          vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
-                d.grid[0] = HC; d.tg[0] = 256; run1(d);
-            };
+            // Batched PLE (leg52): host hash+embed rows, then GPU batched chain.
+            float* pemb = pf_ple_emb.as<float>();
             for (uint32_t t = 0; t < M; ++t) {
                 const int32_t tok = toks[t];
-                // CPU-tool semantics: predecessor history empty beyond this
-                // token (ctx = {tok, EOS, EOS}); ple_hist state still carries
-                // across tokens within this prefill exactly like decode steps.
                 int32_t ctxv[3] = {tok, EOS, EOS};
                 int64_t rows16[16];
                 for (int n = 2; n <= 3; ++n) {
@@ -778,28 +783,41 @@ int Runner::prefill(const int32_t* toks, int M_) {
                         rows16[h] = (int64_t)(mixedh % (uint64_t)VOC[h]) + OFF[h];
                     }
                 }
-                float* pe = ple_emb.as<float>();
-                for (int h = 0; h < 16; ++h) iq4nl_row(tbl + (size_t)rows16[h] * rowb, pe + h * 128, 128);
-                gemv(DW("blk.1.ple_key.weight"), ple_emb, ple_key, 30, 2048, HID);
-                gemv(DW("blk.1.ple_value.weight"), ple_emb, ple_val, 30, 2048, NE);
-                gn(ple_key, 0, "blk.1.ple_norm_key.weight", ple_kn, 0);
-                gn(pf_streams, (size_t)t * HID * 4, "blk.1.ple_norm_query.weight", ple_qn, 0);
-                {   vk::Dispatch d; d.p = &pipe["ple_gate"];
-                    d.args = {vk::Arg::B(ple_kn), vk::Arg::B(ple_qn), vk::Arg::B(ple_gate4), vk::Arg::V(NE), vk::Arg::V(HC)};
-                    d.grid[0] = HC; d.tg[0] = 256; run1(d); }
-                {   vk::Dispatch d; d.p = &pipe["ple_bcast"];
-                    d.args = {vk::Arg::B(ple_val), vk::Arg::B(ple_gate4), vk::Arg::B(ple_gated), vk::Arg::V(NE), vk::Arg::V(HC)};
-                    d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
-                gn(ple_gated, 0, "blk.1.ple_norm_conv.weight", ple_nrm, 0);
-                {   vk::Dispatch d; d.p = &pipe["ple_conv"];
-                    d.args = {vk::Arg::B(ple_nrm), vk::Arg::B(ple_hist), vk::Arg::B(DW("blk.1.ple_conv1d.weight")),
-                              vk::Arg::B(ple_gated), vk::Arg::B(pf_streams, (size_t)t * HID * 4),
-                              vk::Arg::V(HID), vk::Arg::V(4u), vk::Arg::V(3u), vk::Arg::V(9u)};
-                    d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
-                flushsync();
+                for (int h = 0; h < 16; ++h) iq4nl_row(tbl + (size_t)rows16[h] * rowb, pemb + (size_t)t * 2048 + h * 128, 128);
+            }
+            gemm_b(DW("blk.1.ple_key.weight"), 30, pf_ple_emb, pf_ple_key, 2048, HID, 1.0f, 0, 0, 0, M);
+            gemm_b(DW("blk.1.ple_value.weight"), 30, pf_ple_emb, pf_ple_val, 2048, NE, 1.0f, 0, 0, 0, M);
+            auto gnb = [&](const vk::Buffer& X, uint32_t ts, const char* wname, const vk::Buffer& Y) {
+                vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
+                d.args = {vk::Arg::B(X), vk::Arg::B(DW(wname)), vk::Arg::B(Y),
+                          vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(ts)};
+                d.grid[0] = HC; d.grid[2] = M; d.tg[0] = 256; run1(d);
+            };
+            gnb(pf_ple_key, HID, "blk.1.ple_norm_key.weight", pf_ple_kn);
+            gnb(pf_streams, HID, "blk.1.ple_norm_query.weight", pf_ple_qn);
+            {   vk::Dispatch d; d.p = &pipe["ple_gate"];
+                d.args = {vk::Arg::B(pf_ple_kn), vk::Arg::B(pf_ple_qn), vk::Arg::B(pf_ple_gate), vk::Arg::V(NE), vk::Arg::V(HC)};
+                d.grid[0] = HC; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["ple_bcast"];
+                d.args = {vk::Arg::B(pf_ple_val), vk::Arg::B(pf_ple_gate), vk::Arg::B(pf_ple_gated), vk::Arg::V(NE), vk::Arg::V(HC)};
+                d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+            gnb(pf_ple_gated, HID, "blk.1.ple_norm_conv.weight", pf_ple_nrm);
+            {   vk::Dispatch d; d.p = &pipe["ple_conv"];
+                d.args = {vk::Arg::B(pf_ple_nrm), vk::Arg::B(ple_hist), vk::Arg::B(DW("blk.1.ple_conv1d.weight")),
+                          vk::Arg::B(pf_ple_gated), vk::Arg::B(pf_streams),
+                          vk::Arg::V(HID), vk::Arg::V(4u), vk::Arg::V(3u), vk::Arg::V(9u)};
+                d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+            flushsync();
+            {   // rebuild ple_hist = last 9 normalised rows (old tail + this chunk)
                 float* hist = ple_hist.as<float>();
-                std::memmove(hist, hist + HID, 8 * HID * 4);
-                std::memcpy(hist + 8 * HID, ple_nrm.as<float>(), HID * 4);
+                const float* nrm = pf_ple_nrm.as<float>();
+                std::vector<float> nh((size_t)9 * HID);
+                for (int s2 = 0; s2 < 9; ++s2) {
+                    int src = (int)M - 9 + s2;
+                    const float* row = (src >= 0) ? nrm + (size_t)src * HID : hist + (size_t)(s2 + (int)M) * HID;
+                    std::memcpy(nh.data() + (size_t)s2 * HID, row, HID * 4);
+                }
+                std::memcpy(hist, nh.data(), (size_t)9 * HID * 4);
             }
         }
 
@@ -982,17 +1000,15 @@ int Runner::prefill(const int32_t* toks, int M_) {
     }
     const uint32_t ROWS = 248320;
     const uint32_t tiles = (ROWS + 7) / 8;
-    for (uint32_t t = 0; t < M; ++t) {
-        {   vk::Dispatch d; d.p = &pipe["q5k_logits"];
-            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
-                      vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
-            d.grid[0] = tiles; d.tg[0] = 256; run1(d); }
-        {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
-            d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
-            d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-        flushsync();
-        pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
-    }
+    {   vk::Dispatch d; d.p = &pipe["q5k_logits"];  // batched head (leg52): 1 dispatch all tokens
+        d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed),
+                  vk::Arg::B(pf_pval), vk::Arg::B(pf_pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
+        d.grid[0] = tiles; d.grid[2] = M; d.tg[0] = 256; run1(d); }
+    {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
+        d.args = {vk::Arg::B(pf_pval), vk::Arg::B(pf_pidx), vk::Arg::B(pf_outidx), vk::Arg::B(pf_outval), vk::Arg::V(tiles)};
+        d.grid[0] = 1; d.grid[1] = M; d.tg[0] = 256; run1(d); }
+    flushsync();
+    for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
     if (std::getenv("PF_PHASE"))
         std::fprintf(stderr, "pfsub: ffnmix+router=%.2f routeSync+memset=%.2f gather=%.2f experts=%.2f shared+flush=%.2f\n",
                      pf_sub[1], pf_sub[2], pf_sub[3], pf_sub[4], pf_exp_s);

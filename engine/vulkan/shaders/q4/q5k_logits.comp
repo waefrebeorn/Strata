@@ -12,7 +12,7 @@ layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer PVAL { float pval[]; };
 layout(set = 0, binding = 3) writeonly buffer PIDX { uint pidx[]; };
 
-layout(push_constant) uniform PC { uint D; uint rows; } pc;
+layout(push_constant) uniform PC { uint D; uint rows; } pc;  // token=WG.z (decode grid.z=1); tiles=(rows+7)/8
 
 uint byte_at(uint idx) {
     return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
@@ -65,8 +65,9 @@ void main() {
                 const uint qhb = byte_at(blk + 16u + lane);
                 const float qlo = float(byte & 0xFu) + (((qhb >> (2u * c)) & 1u) != 0u ? 16.0 : 0.0);
                 const float qhi = float(byte >> 4u) + (((qhb >> (2u * c + 1u)) & 1u) != 0u ? 16.0 : 0.0);
-                acc += (d1 * qlo - m1v) * x[b * 256u + c * 64u + lane];
-                acc += (d2 * qhi - m2v) * x[b * 256u + c * 64u + 32u + lane];
+                const uint xo = gl_WorkGroupID.z * pc.D;
+                acc += (d1 * qlo - m1v) * x[xo + b * 256u + c * 64u + lane];
+                acc += (d2 * qhi - m2v) * x[xo + b * 256u + c * 64u + 32u + lane];
             }
         }
     }
@@ -101,7 +102,8 @@ void main() {
         if (sval[1] > sval[0] || (sval[1] == sval[0] && sidx[1] < sidx[0])) {
             sval[0] = sval[1]; sidx[0] = sidx[1];
         }
-        pval[gl_WorkGroupID.x] = sval[0];
-        pidx[gl_WorkGroupID.x] = sidx[0];
+        const uint toi = gl_WorkGroupID.z * ((pc.rows + 7u) >> 3u) + gl_WorkGroupID.x;
+        pval[toi] = sval[0];
+        pidx[toi] = sidx[0];
     }
 }

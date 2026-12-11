@@ -18,11 +18,12 @@ shared uint sidx[256];
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
+    const uint tok = gl_WorkGroupID.y;  // batched prefill (decode grid.y=1)
     float best = -1e30;
     uint besti = 0u;
     for (uint i = tid; i < pc.n; i += 256u) {
-        float v = pval[i];
-        uint idx = pidx[i];
+        float v = pval[tok * pc.n + i];
+        uint idx = pidx[tok * pc.n + i];
         if (v > best || (v == best && idx < besti)) { best = v; besti = idx; }
     }
     sval[tid] = best;
@@ -40,7 +41,7 @@ void main() {
         barrier();
     }
     if (tid == 0u) {
-        outi[0] = sidx[0];
-        outv[0] = sval[0];
+        outi[tok] = sidx[0];
+        outv[tok] = sval[0];
     }
 }

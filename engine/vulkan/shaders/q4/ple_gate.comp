@@ -17,7 +17,8 @@ shared float red[256];
 void main() {
     const uint s = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
-    const uint off = s * pc.ne;
+    const uint tok = gl_WorkGroupID.z;  // batched prefill (decode grid.z=1)
+    const uint off = tok * pc.hc * pc.ne + s * pc.ne;
     float part = 0.0;
     for (uint i = tid; i < pc.ne; i += 256u) part += kn[off + i] * qn[off + i];
     red[tid] = part;
@@ -30,6 +31,6 @@ void main() {
         float sc = red[0] / sqrt(float(pc.ne));
         float a = max(abs(sc), 1e-6);
         float sg = (sc > 0.0) ? 1.0 : ((sc < 0.0) ? -1.0 : 0.0);
-        g[s] = 1.0 / (1.0 + exp(-sg * sqrt(a)));
+        g[tok * pc.hc + s] = 1.0 / (1.0 + exp(-sg * sqrt(a)));
     }
 }

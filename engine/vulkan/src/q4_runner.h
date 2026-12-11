@@ -88,6 +88,8 @@ private:
     vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
     vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
     vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
+    vk::Buffer pf_ple_emb, pf_ple_key, pf_ple_val, pf_ple_kn, pf_ple_qn, pf_ple_gate, pf_ple_gated, pf_ple_nrm;  // leg52 batched PLE
+    vk::Buffer pf_pval, pf_pidx, pf_outidx, pf_outval;  // leg52 batched head
     vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
     uint32_t pf_M = 0; size_t pf_bscr_cap = 0;
     void run1(vk::Dispatch& d) { tape.push_back(d); }

@@ -10,7 +10,7 @@ layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 
-layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+layout(push_constant) uniform PC { uint n_in; uint rows; uint xstride; uint ystride; } pc;  // token=WG.y (decode grid.y=1)
 
 float bf16_at(uint idx) {
     uint word = w[idx >> 1u];
@@ -21,12 +21,14 @@ float bf16_at(uint idx) {
 void main() {
     const uint r = gl_GlobalInvocationID.x;
     if (r >= pc.rows) return;
+    const uint tok = gl_WorkGroupID.y;
+    const uint xo = tok * pc.xstride;
     const uint base = r * pc.n_in;
     float acc = 0.0;
     uint j = 0u;
     for (; j + 1u < pc.n_in; j += 2u) {
-        acc += bf16_at(base + j) * x[j] + bf16_at(base + j + 1u) * x[j + 1u];
+        acc += bf16_at(base + j) * x[xo + j] + bf16_at(base + j + 1u) * x[xo + j + 1u];
     }
-    if (j < pc.n_in) acc += bf16_at(base + j) * x[j];
-    o[r] = acc;
+    if (j < pc.n_in) acc += bf16_at(base + j) * x[xo + j];
+    o[tok * pc.ystride + r] = acc;
 }

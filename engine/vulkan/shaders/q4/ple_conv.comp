@@ -20,12 +20,18 @@ layout(push_constant) uniform PC { uint dim; uint K; uint dilation; uint n_taps;
 void main() {
     const uint c = gl_GlobalInvocationID.x;
     if (c >= pc.dim) return;
+    const int tok = int(gl_WorkGroupID.z);  // batched prefill (decode grid.z=1)
+    const uint tb = uint(tok) * pc.dim;
     float acc = 0.0;
     for (uint k = 0u; k < pc.K; ++k) {
         const uint back = (pc.K - 1u - k) * pc.dilation;
-        float xv = (back == 0u) ? nrm[c] : hist[(pc.n_taps - back) * pc.dim + c];
+        const int src = tok - int(back);
+        float xv;
+        if (back == 0u) xv = nrm[tb + c];
+        else if (src >= 0) xv = nrm[uint(src) * pc.dim + c];
+        else xv = hist[uint(int(pc.n_taps) + src) * pc.dim + c];
         acc += wc[k + pc.K * c] * xv;
     }
     float co = acc / (1.0 + exp(-acc));
-    o[c] = o[c] + gated[c] + co;
+    o[tb + c] = o[tb + c] + gated[tb + c] + co;
 }
