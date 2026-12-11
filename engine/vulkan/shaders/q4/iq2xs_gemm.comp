@@ -287,7 +287,7 @@ const uint KSIGNS[32] = uint[32](
         0xf37271f0u,0x77f6f574u,0x7bfaf978u,0xff7e7dfcu
 );
 
-shared uvec2 grid2[512];
+shared uint gridLO[512]; shared uint gridHI[512];
 shared uint kstab[32];
 shared float dg[2][128];
 shared int32_t tmps[2048];
@@ -321,7 +321,7 @@ void main() {
     const uint gxmax = (pc.N + 127u) >> 7u;
     const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
     const uint wbase = grp_e * pc.N * nb * 74u;
-    for (uint i = t; i < 512u; i += 256u) grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);
+    for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }
     if (t < 32u) kstab[t] = KSIGNS[t];
     barrier();
     float accr[8];
@@ -349,8 +349,8 @@ void main() {
                                  : (sub == 2u) ? (q23 & 0xFFFFu) : (q23 >> 16u);
                     const uint si = q >> 9u;
                     const uint signs = (kstab[si >> 2u] >> ((si & 3u) * 8u)) & 0xFFu;
-                    const uvec2 g = grid2[q & 511u];
-                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
+                    const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
+                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
                     bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
                     bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);

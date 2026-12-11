@@ -184,15 +184,15 @@ deq = '''                const uint aux0 = get32(bb + 2u + ib * 8u);
                     const uint j = h * 16u + jj;
                     const uint sub = j >> 3u, l = j & 7u;
                     const uint entry = (aux0 >> (sub * 8u)) & 0xFFu;
-                    const uvec2 g = grid2[entry];
-                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
+                    const uint gw = l < 4u ? gridLO[entry] : gridHI[entry];
+                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
                     const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
                     bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
                 }'''
-gen('iq2xxs', 'IQ2_XXS', 66, tab, 'uvec2 grid2[256];', 'shared uint kstab[32];',
-    'if (t < 256u) grid2[t] = uvec2(IQ2XXS_GRID_LO[t], IQ2XXS_GRID_HI[t]);\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
+gen('iq2xxs', 'IQ2_XXS', 66, tab, 'uint gridLO[256]; shared uint gridHI[256];', 'shared uint kstab[32];',
+    'if (t < 256u) { gridLO[t] = IQ2XXS_GRID_LO[t]; gridHI[t] = IQ2XXS_GRID_HI[t]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
 
 # ---- IQ2_XS ----
 tab = grab_tables('shaders/q4/iq2xs_mv.comp', ['IQ2XS_GRID_LO', 'IQ2XS_GRID_HI', 'KSIGNS'])
@@ -208,14 +208,14 @@ deq = '''                const uint sb = rdbyte(bb + 66u + ib);
                                  : (sub == 2u) ? (q23 & 0xFFFFu) : (q23 >> 16u);
                     const uint si = q >> 9u;
                     const uint signs = (kstab[si >> 2u] >> ((si & 3u) * 8u)) & 0xFFu;
-                    const uvec2 g = grid2[q & 511u];
-                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
+                    const uint gw = l < 4u ? gridLO[q & 511u] : gridHI[q & 511u];
+                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
                     bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
                     bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
                 }'''
-gen('iq2xs', 'IQ2_XS', 74, tab, 'uvec2 grid2[512];', 'shared uint kstab[32];',
-    'for (uint i = t; i < 512u; i += 256u) grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True)
+gen('iq2xs', 'IQ2_XS', 74, tab, 'uint gridLO[512]; shared uint gridHI[512];', 'shared uint kstab[32];',
+    'for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True)
 
 # ---- IQ2_S ----
 tab = grab_tables('shaders/q4/iq2s_mv.comp', ['IQ2S_GRID_LO', 'IQ2S_GRID_HI'])
@@ -230,14 +230,14 @@ deq = '''                const uint sb = rdbyte(bb + 74u + ib);
                     const uint sub = j >> 3u, l = j & 7u;
                     const uint gidx = ((qs4 >> (sub * 8u)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
                     const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
-                    const uvec2 g = grid2[gidx];
-                    const uint byte = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
+                    const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
+                    const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
                     bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
                     bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
                 }'''
-gen('iq2s', 'IQ2_S', 82, tab, 'uvec2 grid2[1024];', '',
-    'for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);', deq, 'fused')
+gen('iq2s', 'IQ2_S', 82, tab, 'uint gridLO[1024]; shared uint gridHI[1024];', '',
+    'for (uint i = t; i < 1024u; i += 256u) { gridLO[i] = IQ2S_GRID_LO[i]; gridHI[i] = IQ2S_GRID_HI[i]; }', deq, 'fused')
 
 # ---- IQ3_XXS ----
 tab = grab_tables('shaders/q4/iq3xxs_mv.comp', ['IQ3XXS_GRID', 'KSIGNS'])

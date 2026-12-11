@@ -159,7 +159,7 @@ const uint KSIGNS[32] = uint[32](
         0xf37271f0u,0x77f6f574u,0x7bfaf978u,0xff7e7dfcu
 );
 
-shared uvec2 grid2[256];
+shared uint gridLO[256]; shared uint gridHI[256];
 shared uint kstab[32];
 shared float dg[128];
 shared int32_t tmps[2048];
@@ -193,7 +193,7 @@ void main() {
     const uint gxmax = (pc.N + 127u) >> 7u;
     const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
     const uint wbase = grp_e * pc.N * nb * 66u;
-    if (t < 256u) grid2[t] = uvec2(IQ2XXS_GRID_LO[t], IQ2XXS_GRID_HI[t]);
+    if (t < 256u) { gridLO[t] = IQ2XXS_GRID_LO[t]; gridHI[t] = IQ2XXS_GRID_HI[t]; }
     if (t < 32u) kstab[t] = KSIGNS[t];
     barrier();
     float accr[8];
@@ -217,8 +217,8 @@ void main() {
                     const uint j = h * 16u + jj;
                     const uint sub = j >> 3u, l = j & 7u;
                     const uint entry = (aux0 >> (sub * 8u)) & 0xFFu;
-                    const uvec2 g = grid2[entry];
-                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
+                    const uint gw = l < 4u ? gridLO[entry] : gridHI[entry];
+                    const uint mag = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
                     const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
                     const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);

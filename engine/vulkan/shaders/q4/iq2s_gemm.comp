@@ -533,7 +533,7 @@ const uint IQ2S_GRID_HI[1024] = uint[1024](
         0x2b2b2b2bu,0x2b2b2b2bu,0x2b2b2b2bu,0x2b2b2b2bu
 );
 
-shared uvec2 grid2[1024];
+shared uint gridLO[1024]; shared uint gridHI[1024];
 
 shared float dg[2][128];
 shared int32_t tmps[4096];
@@ -567,7 +567,7 @@ void main() {
     const uint gxmax = (pc.N + 127u) >> 7u;
     const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
     const uint wbase = grp_e * pc.N * nb * 82u;
-    for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);
+    for (uint i = t; i < 1024u; i += 256u) { gridLO[i] = IQ2S_GRID_LO[i]; gridHI[i] = IQ2S_GRID_HI[i]; }
     barrier();
     float accr[8];
     for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
@@ -593,8 +593,8 @@ void main() {
                     const uint sub = j >> 3u, l = j & 7u;
                     const uint gidx = ((qs4 >> (sub * 8u)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
                     const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
-                    const uvec2 g = grid2[gidx];
-                    const uint byte = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
+                    const uint gw = l < 4u ? gridLO[gidx] : gridHI[gidx];
+                    const uint byte = (gw >> ((l & 3u) * 8u)) & 0xFFu;
                     const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
                     bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
                     bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
