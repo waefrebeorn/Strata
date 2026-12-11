@@ -92,8 +92,8 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         d.args.push_back(vk::Arg::V(0u));                                // xstride
         d.args.push_back(vk::Arg::V(rows));                              // rows_per
     }
-    d.grid[0] = (type == 16 || type == 17) ? (rows + 15) / 16
-                    : (type == 12 || type == 22 || type == 18 || type == 14 || type == 8 || type == 0)
+    d.grid[0] = (type == 16 || type == 17 || type == 22) ? (rows + 15) / 16
+                    : (type == 12 || type == 18 || type == 14 || type == 8 || type == 0)
                         ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
     run1(d);
 }
@@ -112,7 +112,7 @@ void Runner::gemv_b(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& 
     const uint32_t rows = rows_per * KUSE;
     d.args = {vk::Arg::B(W), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows),
               vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per)};
-    d.grid[0] = (type == 16 || type == 17) ? (rows + 15) / 16 : (rows + 7) / 8; d.tg[0] = 256;
+    d.grid[0] = (type == 16 || type == 17 || type == 22) ? (rows + 15) / 16 : (rows + 7) / 8; d.tg[0] = 256;
     run1(d);
 }
 

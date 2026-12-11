@@ -1,4 +1,4 @@
-// iq2s_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ2_S matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
+// iq2s_mv.comp - canonical kernel (leg29 v2: 16 rows/WG, 16elem/thread, vec4 x, uvec2 grid - ggml MMV pattern); grid staged in shared - IQ2_S matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 // One thread per output row. Block = 82 bytes: d(fp16) + qs[64] (32 grid-low
 // bytes + 32 sign bytes) + qh[8] + scales[8]. Grid idx = qs[l] | ((qh[ib]<<
 // (8-2*l)) & 0x300), 1024 entries of SIGNED int8 magnitudes (iq2s_grid.inc).
@@ -10,7 +10,7 @@
 layout(local_size_x = 256) in;
 
 layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
-layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
@@ -551,59 +551,63 @@ float grid_byte_signed(uint entry, uint j) {
     return b >= 128u ? float(int(b) - 256) : float(b);
 }
 
-shared uint grid_lo[1024];
-shared uint grid_hi[1024];
+shared uvec2 grid2[1024];
 shared float red[256];
 
-float grid_byte_signed_sh(uint entry, uint j) {
-    uint word = j < 4u ? grid_lo[entry] : grid_hi[entry];
-    uint b = (word >> ((j & 3u) * 8u)) & 0xFFu;
-    return b >= 128u ? float(int(b) - 256) : float(b);
-}
+float sbyte(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
 
 void main() {
     const uint t = gl_LocalInvocationID.x;
-    const uint warp = t >> 5u;
-    const uint lane = t & 31u;
-    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const uint grp = t >> 4u;
+    const uint itid = t & 15u;
+    const uint row = gl_WorkGroupID.x * 16u + grp;
     const bool live = row < pc.rows;
-    const uint nb = pc.n_in / 256u;
-    const uint sub = lane >> 3u;
-    const uint j = lane & 7u;
-    float acc = 0.0;
-    for (uint i = t; i < 1024u; i += 256u) { grid_lo[i] = IQ2S_GRID_LO[i]; grid_hi[i] = IQ2S_GRID_HI[i]; }
+    for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);
     barrier();
+    const uint nb = pc.n_in / 256u;
     const uint ex = row / pc.rows_per;
     const uint lrow = row % pc.rows_per;
     const uint base = live ? ex * pc.estr + lrow * nb * 82u : 0u;
+    const uint ib = itid >> 1u;
+    const uint sub0 = (itid & 1u) * 2u;
+    float acc = 0.0;
     if (live) {
         for (uint b = 0u; b < nb; ++b) {
             const uint blk = base + b * 82u;
             const float d = half_at(blk);
-            for (uint ib = 0u; ib < 8u; ++ib) {
-                const uint sb = byte_at(blk + 74u + ib);
-                const float db = d * (0.5 + float((sub < 2u) ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-                const uint qh = byte_at(blk + 66u + ib);
-                const uint qs4 = get32(blk + 2u + ib * 4u);
-                const uint signs4 = get32(blk + 34u + ib * 4u);
+            const uint sb = byte_at(blk + 74u + ib);
+            const float db = d * (0.5 + float(sub0 < 2u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
+            const uint qh = byte_at(blk + 66u + ib);
+            const uint qs4 = get32(blk + 2u + ib * 4u);
+            const uint signs4 = get32(blk + 34u + ib * 4u);
+            const uint xbase4 = ex * (pc.xstride >> 2u) + b * 64u + ib * 8u + sub0 * 2u;
+            for (uint h = 0u; h < 2u; ++h) {
+                const uint sub = sub0 + h;
                 const uint gidx = ((qs4 >> (sub * 8u)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
                 const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
-                float v = db * grid_byte_signed_sh(gidx, j);
-                if ((signs & (1u << j)) != 0u) v = -v;
-                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
+                const uvec2 g = grid2[gidx];
+                const vec4 xa = xv[xbase4 + h * 2u];
+                const vec4 xb = xv[xbase4 + h * 2u + 1u];
+                const vec4 ga = vec4(sbyte(g.x & 0xFFu), sbyte((g.x >> 8u) & 0xFFu),
+                                     sbyte((g.x >> 16u) & 0xFFu), sbyte(g.x >> 24u));
+                const vec4 gb = vec4(sbyte(g.y & 0xFFu), sbyte((g.y >> 8u) & 0xFFu),
+                                     sbyte((g.y >> 16u) & 0xFFu), sbyte(g.y >> 24u));
+                const vec4 sa = vec4((signs & 1u) != 0u ? -1.0 : 1.0, (signs & 2u) != 0u ? -1.0 : 1.0,
+                                     (signs & 4u) != 0u ? -1.0 : 1.0, (signs & 8u) != 0u ? -1.0 : 1.0);
+                const vec4 sbv = vec4((signs & 16u) != 0u ? -1.0 : 1.0, (signs & 32u) != 0u ? -1.0 : 1.0,
+                                     (signs & 64u) != 0u ? -1.0 : 1.0, (signs & 128u) != 0u ? -1.0 : 1.0);
+                acc += db * dot(ga * sa, xa);
+                acc += db * dot(gb * sbv, xb);
             }
         }
     }
-
     red[t] = acc;
     barrier();
-    if (lane < 16u) red[t] += red[t + 16u];
+    if (itid < 8u) red[t] += red[t + 8u];
     barrier();
-    if (lane < 8u) red[t] += red[t + 8u];
+    if (itid < 4u) red[t] += red[t + 4u];
     barrier();
-    if (lane < 4u) red[t] += red[t + 4u];
+    if (itid < 2u) red[t] += red[t + 2u];
     barrier();
-    if (lane < 2u) red[t] += red[t + 2u];
-    barrier();
-    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
+    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
 }
