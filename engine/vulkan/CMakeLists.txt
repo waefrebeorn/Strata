@@ -47,6 +47,8 @@ add_executable(iq2xxs_mv_test tests/iq2xxs_mv_test.cpp)
 target_link_libraries(iq2xxs_mv_test PRIVATE vk_rt)
 add_executable(iq2xs_mv_test tests/iq2xs_mv_test.cpp)
 target_link_libraries(iq2xs_mv_test PRIVATE vk_rt)
+add_executable(iq2s_mv_test tests/iq2s_mv_test.cpp)
+target_link_libraries(iq2s_mv_test PRIVATE vk_rt)
 
 # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
 # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
