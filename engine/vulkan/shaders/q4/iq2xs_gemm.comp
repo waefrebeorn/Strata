@@ -375,8 +375,8 @@ void main() {
             barrier();
             const uint chunk = k0 >> 5u;
             for (uint e = 0u; e < 8u; ++e) {
-                const uint idx = t + e * 256u;
-                const uint m = idx >> 7u, n = idx & 127u;
+                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
+                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
                 accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
             }
             barrier();
@@ -392,8 +392,8 @@ void main() {
             barrier();
             const uint chunk = k0 >> 5u;
             for (uint e = 0u; e < 8u; ++e) {
-                const uint idx = t + e * 256u;
-                const uint m = idx >> 7u, n = idx & 127u;
+                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
+                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
                 accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
             }
             barrier();
@@ -401,8 +401,8 @@ void main() {
         barrier();
     }
     for (uint e = 0u; e < 8u; ++e) {
-        const uint idx = t + e * 256u;
-        const uint m = idx >> 7u, n = idx & 127u;
+        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
+        const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
         const uint gn = n0 + n;
         if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
     }

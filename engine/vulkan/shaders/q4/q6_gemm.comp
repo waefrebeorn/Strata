@@ -93,22 +93,20 @@ void main() {
             acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
             coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
             barrier();
-            for (uint e = 0u; e < 4u; ++e) {
-                const uint cn = ec0 + e;
-                const uint s20 = (er0 >> 4u) * 2u + (cn >> 4u);
-                const uint s21 = (er1 >> 4u) * 2u + (cn >> 4u);
-                const float tv0 = float(tmps[s20 * 256u + (er0 & 15u) * 16u + (cn & 15u)]);
-                const float tv1 = float(tmps[s21 * 256u + (er1 & 15u) * 16u + (cn & 15u)]);
-                accr[e]      += sx0 * dg[hf][cn] * tv0;
-                accr[4u + e] += sx1 * dg[hf][cn] * tv1;
+            for (uint a = 0u; a < 8u; ++a) {
+            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
+            const uint col = (t & 15u) | ((a & 1u) << 4u);
+                const uint s2 = (row >> 4u) * 2u + (col >> 4u);
+                const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
+                accr[a] += sx[(m0 + row) * ng + chunk] * dg[hf][col] * tv;
             }
             barrier();
         }
         barrier();
     }
-    for (uint e = 0u; e < 4u; ++e) {
-        const uint cn = ec0 + e;
-        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e];
-        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e];
+    for (uint a = 0u; a < 8u; ++a) {
+            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
+            const uint col = (t & 15u) | ((a & 1u) << 4u);
+        if (m0 + row < pc.Mg && n0 + col < pc.N) y[(m0 + row) * pc.ys + n0 + col] = accr[a];
     }
 }
