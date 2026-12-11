@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -55,15 +56,27 @@ private:
     void run1(vk::Dispatch& d) { tape.push_back(d); }
     void flush() {
         if (tape.empty()) return;
-        if (std::getenv("Q4RUN_PROFILE")) {
-            auto t0 = std::chrono::steady_clock::now();
-            ctx.run_graph(tape);
-            prof_run_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            prof_nd += tape.size();
-        } else ctx.run_graph(tape);
+        vk::Context::Recorded r = ctx.record_graph(tape);
+        ctx.submit(r);
+        pending.push_back({r, cur_seg.empty() ? "other" : cur_seg, (uint64_t)tape.size()});
         tape.clear();
     }
+    void sync() {
+        for (auto& pe : pending) {
+            double s = ctx.wait(pe.r);
+            if (std::getenv("Q4RUN_PROFILE")) {
+                auto& e = prof_seg[pe.label];
+                e.first += s * 1000.0; e.second += pe.nd;
+            }
+        }
+        pending.clear();
+    }
+    void flushsync() { flush(); sync(); }
+    struct Pend { vk::Context::Recorded r; std::string label; uint64_t nd; };
+    std::vector<Pend> pending;
     std::vector<vk::Dispatch> tape;
+    std::string cur_seg;
+    std::map<std::string, std::pair<double, uint64_t>> prof_seg;
     double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
 };
 

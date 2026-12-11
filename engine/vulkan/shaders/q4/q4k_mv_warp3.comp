@@ -1,0 +1,97 @@
+// q4k_mv_warp3.comp - Q4_K matvec v4: warp (32 lanes) per output row,
+// workgroup 256 = 8 rows. No barriers in the block loop.
+// Per block each lane: loads header words 0..3 ONCE (broadcast/uniform),
+// caches the 12 scale bytes in registers, then per 64-group loads ONE qs
+// byte (warp lanes read 32 consecutive bytes = coalesced) and uses both
+// nibbles for elems (lane) and (32+lane) of the group. x reads coalesced.
+// Warp reduction via shared at the end only.
+// Grid (ceil(rows/8),1,1), local 256. Push {n_in, rows}. Semantics = q4k_mv.comp.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+
+shared float red[256];
+
+void scale_min(uint j, uint sc0, uint sc1, uint sc2, uint sc3, uint sc4, uint sc5,
+               uint sc6, uint sc7, uint sc8, uint sc9, uint sc10, uint sc11,
+               out uint d, out uint m) {
+    uint qq0 = sc0, qq1 = sc1, qq2 = sc2, qq3 = sc3, qq4 = sc4, qq5 = sc5;
+    uint qq6 = sc6, qq7 = sc7, qq8 = sc8, qq9 = sc9, qq10 = sc10, qq11 = sc11;
+    if (j < 4u) {
+        d = j == 0u ? qq0 : j == 1u ? qq1 : j == 2u ? qq2 : qq3;
+        d &= 63u;
+        m = j == 0u ? qq4 : j == 1u ? qq5 : j == 2u ? qq6 : qq7;
+        m &= 63u;
+    } else if (j == 4u) {
+        d = (qq8 & 0xFu) | ((qq0 >> 6u) << 4u);
+        m = (qq8 >> 4u) | ((qq4 >> 6u) << 4u);
+    } else if (j == 5u) {
+        d = (qq9 & 0xFu) | ((qq1 >> 6u) << 4u);
+        m = (qq9 >> 4u) | ((qq5 >> 6u) << 4u);
+    } else if (j == 6u) {
+        d = (qq10 & 0xFu) | ((qq2 >> 6u) << 4u);
+        m = (qq10 >> 4u) | ((qq6 >> 6u) << 4u);
+    } else {
+        d = (qq11 & 0xFu) | ((qq3 >> 6u) << 4u);
+        m = (qq11 >> 4u) | ((qq7 >> 6u) << 4u);
+    }
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;       // 0..255
+    const uint warp = t >> 5u;                    // 0..7 rows per WG
+    const uint lane = t & 31u;
+    const uint row = gl_WorkGroupID.x * 8u + warp;
+    const bool live = row < pc.rows;
+    const uint nb = pc.n_in / 256u;
+    const uint row_bytes = nb * 144u;
+    const uint base = live ? row * row_bytes : 0u;
+    float acc = 0.0;
+    if (live) {
+        for (uint b = 0u; b < nb; ++b) {
+            const uint blk = base + b * 144u;
+            const uvec4 hv = w4[blk >> 4u];
+            const uint hw0 = hv.x, hw1 = hv.y, hw2 = hv.z, hw3 = hv.w;
+            const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
+            const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
+            const uint s0 = (hw1 >> 0u) & 0xFFu, s1 = (hw1 >> 8u) & 0xFFu;
+            const uint s2 = (hw1 >> 16u) & 0xFFu, s3 = (hw1 >> 24u) & 0xFFu;
+            const uint s4 = (hw2 >> 0u) & 0xFFu, s5 = (hw2 >> 8u) & 0xFFu;
+            const uint s6 = (hw2 >> 16u) & 0xFFu, s7 = (hw2 >> 24u) & 0xFFu;
+            const uint s8 = (hw3 >> 0u) & 0xFFu, s9 = (hw3 >> 8u) & 0xFFu;
+            const uint s10 = (hw3 >> 16u) & 0xFFu, s11 = (hw3 >> 24u) & 0xFFu;
+            uint is = 0u;
+            for (uint g = 0u; g < 4u; ++g) {
+                uint u1, v1, u2, v2;
+                scale_min(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u1, v1);
+                scale_min(is + 1u, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u2, v2);
+                const float d1 = d * float(u1), m1v = dmin * float(v1);
+                const float d2 = d * float(u2), m2v = dmin * float(v2);
+                const uint bq = blk + 16u + g * 32u + lane;
+                const uint byte = (w4[bq >> 4u][(bq >> 2u) & 3u] >> ((bq & 3u) * 8u)) & 0xFFu;
+                const uint xb = b * 256u + g * 64u + lane;
+                acc += (d1 * float(byte & 0xFu) - m1v) * x[xb];
+                acc += (d2 * float(byte >> 4u) - m2v) * x[xb + 32u];
+                is += 2u;
+            }
+        }
+    }
+    red[t] = acc;
+    barrier();
+    // reduce within each warp (8 groups of 32 in shared)
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
+}

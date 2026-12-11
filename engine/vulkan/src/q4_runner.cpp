@@ -71,7 +71,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
                   uint32_t type, uint32_t n_in, uint32_t rows, float scale, size_t woff) {
     const char* nm = nullptr;
     switch (type) {
-        case 12: nm = "q4k_mv"; break;
+        case 12: nm = "q4k_mv_warp3"; break;
         case 16: nm = "iq2xxs_mv"; break;
         case 17: nm = "iq2xs_mv"; break;
         case 22: nm = "iq2s_mv"; break;
@@ -85,7 +85,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     vk::Dispatch d; d.p = &pipe[nm];
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows)};
     if (type == 8) d.args.push_back(vk::Arg::V(scale));
-    d.grid[0] = (rows + 255) / 256; d.tg[0] = 256;
+    d.grid[0] = (type == 12) ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
     run1(d);
 }
 
@@ -116,7 +116,7 @@ void Runner::hc_mix(const std::string& norm, const std::string& down, const std:
         d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d);
     }
     if (std::getenv("Q4RUN_TRACE")) {
-        flush();
+        flushsync();
         const float* m = mixed.as<float>(); const float* g8 = gatebuf.as<float>(); const float* x8 = xn.as<float>();
         std::fprintf(stderr, "trace mix(%s): xn0=%g gate0=%g mixed0=%g mixed1=%g\n", norm.c_str(), x8[0], g8[0], m[0], m[1]);
     }
@@ -135,14 +135,14 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         shard_base.push_back(m);
     }
     ctx.kernel_dir = "shaders/q4";
-    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
+    int lib = ctx.compile({"q4k_mv.comp", "q4k_mv_warp3.comp", "q6k_mv.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
                            "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp",
                            "q5k_logits.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp"});
-    const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
+    const char* names[] = {"q4k_mv", "q4k_mv_warp3", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
@@ -221,7 +221,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
 }
 
 void Runner::reset_state() {
-    flush();
+    flushsync();
     pos = 0;
     for (auto& b : conv_state) std::memset(b.ptr, 0, b.bytes);
     for (auto& b : delta_state) std::memset(b.ptr, 0, b.bytes);
@@ -231,6 +231,7 @@ void Runner::reset_state() {
 }
 
 int Runner::step(int32_t tok) {
+    cur_seg = "embed";
     // embed broadcast
     {
         uint32_t* id = idbuf.as<uint32_t>(); *id = (uint32_t)tok;
@@ -239,7 +240,7 @@ int Runner::step(int32_t tok) {
         d.args = {vk::Arg::B(DW("token_embd.weight")), vk::Arg::B(idbuf), vk::Arg::B(emb1),
                   vk::Arg::V(NE), vk::Arg::V((uint32_t)(te->nbytes / te->dims[1]))};
         d.grid[0] = 1; d.tg[0] = 256; run1(d);
-        flush();  // host reads emb1 below
+        flushsync();  // host reads emb1 below
         float* st = streams.as<float>(); const float* e = emb1.as<float>();
         for (uint32_t s = 0; s < HC; ++s) std::memcpy(st + (size_t)s * NE, e, NE * 4);
         if (std::getenv("Q4RUN_TRACE"))
@@ -247,6 +248,7 @@ int Runner::step(int32_t tok) {
     }
 
     for (int il = 0; il < nlay; ++il) {
+        cur_seg = "dense";
         const bool is_attn = (il % 4 == 3);
         if (il == 1 && !std::getenv("Q4RUN_NOPLE")) {
             // PLE (CPU-tool semantics: empty predecessor history)
@@ -299,7 +301,7 @@ int Runner::step(int32_t tok) {
                           vk::Arg::B(ple_gated), vk::Arg::B(streams), vk::Arg::V(HID), vk::Arg::V(4u),
                           vk::Arg::V(3u), vk::Arg::V(9u)};
                 d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
-            flush();  // ple_conv (in tape) reads ple_hist; host shifts it below
+            flushsync();  // ple_conv (in tape) reads ple_hist; host shifts it below
             float* hist = ple_hist.as<float>();
             std::memmove(hist, hist + HID, 8 * HID * 4);
             std::memcpy(hist + 8 * HID, ple_nrm.as<float>(), HID * 4);
@@ -396,7 +398,8 @@ int Runner::step(int32_t tok) {
         {   vk::Dispatch d; d.p = &pipe["moe_route"];
             d.args = {vk::Arg::B(logits), vk::Arg::B(idxbuf), vk::Arg::B(wselbuf), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
             d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-        flush();  // host reads idx/wsel below; experts staged before more tape
+        flushsync();  // host reads idx/wsel below; experts staged before more tape
+        cur_seg = "expert";
         std::memset(block.ptr, 0, NE * 4);
         const uint32_t* eidx = idxbuf.as<uint32_t>();
         {
@@ -450,13 +453,19 @@ int Runner::step(int32_t tok) {
         {   vk::Dispatch d; d.p = &pipe["hc_combine"];
             d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC)};
             d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
+        flush();  // segment boundary: experts of this layer done (profile splits dense/expert)
     }
 
-    flush();  // caller reads streams / argmax after step()
+    cur_seg = "tail";
+    flushsync();  // caller reads streams / argmax after step()
     ++pos;
-    if (std::getenv("Q4RUN_PROFILE") && pos % 8 == 0)
-        std::fprintf(stderr, "profile @pos %u: run=%.2fs (%llu disp) stage=%.2fs\n", pos, prof_run_s,
-                     (unsigned long long)prof_nd, prof_stage_s);
+    if (std::getenv("Q4RUN_PROFILE") && pos % 8 == 0) {
+        std::fprintf(stderr, "profile @pos %u segments:\n", pos);
+        for (auto& kv : prof_seg)
+            std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
+                         (unsigned long long)kv.second.second);
+        std::fprintf(stderr, "  stage=%.2fs\n", prof_stage_s);
+    }
     if (nlay != 40) return -1;
     // head
     hc_mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true);
@@ -469,7 +478,7 @@ int Runner::step(int32_t tok) {
     {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
         d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
         d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-    flush();  // argmax result read below
+    flushsync();  // argmax result read below
     return (int)outidx.as<uint32_t>()[0];
 }
 

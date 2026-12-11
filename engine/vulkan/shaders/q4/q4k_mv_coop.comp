@@ -1,0 +1,81 @@
+// q4k_mv_coop.comp - Q4_K matvec v3: one workgroup (128 threads) per row.
+// Per block: scales/d/dmin loaded cooperatively into shared ONCE (the v2
+// failure was re-reading them per thread); qs nibbles read coalesced from
+// global (warp lanes -> consecutive bytes); x coalesced likewise.
+// Thread t: group g=t>>5 (4 groups of 64), lane=t&31 owns elems
+// (g*64+lane) and (g*64+32+lane) of each block.
+// Grid (rows,1,1), local 128. Push {n_in, rows}. Semantics = q4k_mv.comp.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+
+shared uint sc[12];
+shared float shd, shm;
+shared float red[128];
+
+void scale_min(uint j, out uint d, out uint m) {
+    if (j < 4u) {
+        d = sc[j] & 63u;
+        m = sc[j + 4u] & 63u;
+    } else {
+        d = (sc[j + 4u] & 0xFu) | ((sc[j - 4u] >> 6u) << 4u);
+        m = (sc[j + 4u] >> 4u) | ((sc[j] >> 6u) << 4u);
+    }
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint t = gl_LocalInvocationID.x;
+    if (row >= pc.rows) return;
+    const uint nb = pc.n_in / 256u;
+    const uint row_bytes = nb * 144u;
+    const uint base = row * row_bytes;
+    const uint g = t >> 5u;        // 0..3
+    const uint lane = t & 31u;
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; ++b) {
+        const uint blk = base + b * 144u;
+        if (t < 12u) {
+            const uint bi = blk + 4u + t;
+            sc[t] = (w[bi >> 2u] >> ((bi & 3u) * 8u)) & 0xFFu;
+        }
+        if (t == 0u) {
+            const uint w0 = w[blk >> 2u];
+            shd = unpackHalf2x16(w0 & 0xFFFFu).x;
+            shm = unpackHalf2x16((w0 >> 16u) & 0xFFFFu).x;
+        }
+        barrier();
+        uint s1, m1, s2, m2;
+        scale_min(2u * g, s1, m1);
+        scale_min(2u * g + 1u, s2, m2);
+        const float d1 = shd * float(s1), m1v = shm * float(m1);
+        const float d2 = shd * float(s2), m2v = shm * float(m2);
+        const uint bq = blk + 16u + g * 32u + lane;   // qs byte for this lane
+        const uint byte = (w[bq >> 2u] >> ((bq & 3u) * 8u)) & 0xFFu;
+        const uint xb = b * 256u + g * 64u + lane;
+        acc += (d1 * float(byte & 0xFu) - m1v) * x[xb];
+        acc += (d2 * float(byte >> 4u) - m2v) * x[xb + 32u];
+        barrier();  // protect sc/DHW reuse next block
+    }
+    red[t] = acc;
+    barrier();
+    if (t < 64u) red[t] += red[t + 64u];
+    barrier();
+    if (t < 32u) red[t] += red[t + 32u];
+    barrier();
+    if (t < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (t < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (t < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (t < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (t == 0u) y[row] = red[0] + red[1];
+}
