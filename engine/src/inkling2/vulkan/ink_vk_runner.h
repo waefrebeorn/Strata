@@ -463,8 +463,10 @@ struct InkVulkanRunner {
         use_dspark = enable_dspark && !want_df2 && m.man.c.has_dspark;
         use_dflash2 = false;
 
+        const double _rt0 = vk::now_s();
         // Compile Vulkan shader libraries
-        if (!compile_shaders(kernel_dir, err)) return false;
+        if (!compile_shaders(kernel_dir, err)) return false;        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: compile_shaders %.2fs\n", _rt0 ? vk::now_s() - _rt0 : 0.0);
+
 
         // Create pipelines
         p_lin_bf16_mv1 = cx->pipeline(lib_codecs, "ink_linear_bf16_mv1");
@@ -778,7 +780,7 @@ struct InkVulkanRunner {
             const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
             visit_kv_stride[v] = stride;
             const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * kv_elem_bytes;
-            kv_k[v] = cx->alloc_device(kvb);
+                    kv_k[v] = cx->alloc_device(kvb);
             kv_v[v] = cx->alloc_device(kvb);
             kv_bytes_tot += 2 * kvb;
             const size_t tkvb = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
@@ -1338,6 +1340,7 @@ struct InkVulkanRunner {
                 m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",
                 kv_bytes_tot / (1024.0 * 1024.0), sc_bytes_tot / (1024.0 * 1024.0),
                 cx->allocated() / (1024.0 * 1024.0 * 1024.0));
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: init-total %.2fs\n", vk::now_s() - _rt0);
         return true;
     }
 
