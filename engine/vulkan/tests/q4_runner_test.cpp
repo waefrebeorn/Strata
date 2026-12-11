@@ -79,16 +79,18 @@ int main(int argc, char** argv) {
         const float* pf = r.pf_streams_ptr();
         int exact_arg_bad = 0;
         for (int t = 0; t < M; ++t) {
-            double sd = 0; int nf = 0;
+            double sa = 0, sb = 0, sd = 0; int nf = 0;
             for (int i = 0; i < HID; ++i) {
                 double g = pf[(size_t)t * HID + i], w = snap[(size_t)t * HID + i];
                 if (!std::isfinite(g)) ++nf;
-                double d = g - w; sd += d * d;
+                sa += g * g; sb += w * w; double d = g - w; sd += d * d;
             }
+            double relrms = sb > 0 ? std::sqrt(sd / sb) : 0.0;
             int pa = (t < (int)r.pf_argmax.size()) ? r.pf_argmax[t] : -999;
             std::fprintf(stderr, "tok%d[gemv]: relRMS=%.3g nonfinite=%d argmax pf=%d dec=%d\n",
-                         t, std::sqrt(sd / (double)HID), nf, pa, dec_arg[t]);
-            if (sd != 0.0 || nf || pa != dec_arg[t]) ++exact_arg_bad;
+                         t, relrms, nf, pa, dec_arg[t]);
+            // grouped-expert atomic epilogue reorders the 8-pick sum: ~1e-6 class.
+            if (!(relrms <= 1e-4) || nf || pa != dec_arg[t]) ++exact_arg_bad;
         }
         // Pass 2 (coopmat GEMM): int8 activation quant noise is inherent;
         // bound it and require argmax agreement on all but at most one token.

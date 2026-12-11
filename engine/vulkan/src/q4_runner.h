@@ -76,12 +76,19 @@ private:
                 uint32_t K, uint32_t N, float scale = 1.0f, size_t xoff = 0, size_t yoff = 0,
                 size_t woff = 0, uint32_t M = 0, uint32_t xstride = 0, uint32_t ystride = 0);
     void hc_mix_b(const std::string& norm, const std::string& down, const std::string& up, bool head, uint32_t M);
+    // Grouped-expert batched MMV (IQ types): one expert, ntok gathered token rows.
+    // IDX non-null -> segmented picks: group g reads expert IDX[g], X row g.
+    void gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
+                uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr, uint32_t xstride,
+                size_t yoff = 0, size_t xoff = 0, const vk::Buffer* IDX = nullptr);
     // Prefill [M] token-major buffers (allocated lazily, grown to fit).
     vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
+    vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
+    vk::Buffer pf_expg, pf_expu, pf_expd;  // whole-tensor expert staging (leg47)
     vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba;
     vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
     vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
-    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR, pf_scratch_g, pf_scratch_u, pf_scratch_dn;
+    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
     uint32_t pf_M = 0; size_t pf_bscr_cap = 0;
     void run1(vk::Dispatch& d) { tape.push_back(d); }
     void flush() {

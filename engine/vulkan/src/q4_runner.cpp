@@ -91,6 +91,8 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         d.args.push_back(vk::Arg::V(rows * (n_in / 256) * iqbs));  // estr (single expert)
         d.args.push_back(vk::Arg::V(0u));                                // xstride
         d.args.push_back(vk::Arg::V(rows));                              // rows_per
+        d.args.push_back(vk::Arg::B(X, xoff));                           // IDX dummy (use_idx=0)
+        d.args.push_back(vk::Arg::V(0u));                                // use_idx
     }
     d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18 || type == 12) ? (rows + 15) / 16
                     : (type == 14 || type == 8 || type == 0)
@@ -614,6 +616,25 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
     d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d);
 }
 
+void Runner::gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
+                    uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr, uint32_t xstride,
+                    size_t yoff, size_t xoff, const vk::Buffer* IDX) {
+    const char* nm = nullptr;
+    switch (type) {
+        case 16: nm = "iq2xxs_mv"; break;
+        case 17: nm = "iq2xs_mv"; break;
+        case 22: nm = "iq2s_mv"; break;
+        case 18: nm = "iq3xxs_mv"; break;
+        default: std::fprintf(stderr, "runner: gemv_x unsupported type %u\n", type); return;
+    }
+    const uint32_t rows = rows_per * ntok;
+    vk::Dispatch d; d.p = &pipe[nm];
+    d.args = {vk::Arg::B(W), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows),
+              vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per),
+              vk::Arg::B(IDX ? *IDX : X), vk::Arg::V(IDX ? 1u : 0u)};
+    d.grid[0] = (rows + 15) / 16; d.tg[0] = 256; run1(d);
+}
+
 void Runner::hc_mix_b(const std::string& norm, const std::string& down, const std::string& up, bool head, uint32_t M) {
     {   vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
         d.args = {vk::Arg::B(pf_streams), vk::Arg::B(DW(norm)), vk::Arg::B(pf_xn),
@@ -651,13 +672,12 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_logits = A((size_t)M * NEXP); pf_idx = A((size_t)M * KUSE); pf_wsel = A((size_t)M * KUSE);
         pf_ednall = A((size_t)M * KUSE * NE); pf_egu = A((size_t)M * KUSE * FF); pf_euu = A((size_t)M * KUSE * FF);
         pf_edns = A((size_t)M * NE); pf_sg = A(M); pf_ids = A(M); pf_emb = A((size_t)M * NE); pf_egs = A((size_t)M * FF);
+        pf_gx = A((size_t)M * KUSE * NE);  // gathered pick rows [M*KUSE][NE] (leg47)
         pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
         std::memset(pf_A.ptr, 0, pf_A.bytes);
         std::memset(pf_SX.ptr, 0, pf_SX.bytes);
         std::memset(pf_SUM.ptr, 0, pf_SUM.bytes);
-        pf_scratch_g = ctx.alloc(2 << 20);
-        pf_scratch_u = ctx.alloc(2 << 20);
-        pf_scratch_dn = ctx.alloc(2 << 20);
+        pf_expg = ctx.alloc(1); pf_expu = ctx.alloc(1); pf_expd = ctx.alloc(1);
         pf_BSCR = ctx.alloc((size_t)384 * ((Mp + 63) / 64) * 2048);  // max gx (12288-wide qkvz) pre-sized
         pf_bscr_cap = pf_BSCR.bytes;
         pf_M = M;
@@ -864,35 +884,32 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const size_t ebg = (size_t)tg_all->nbytes / NEXP, ebu = (size_t)tu_all->nbytes / NEXP,
                          ebd = (size_t)td_all->nbytes / NEXP;
             auto stage = [&](vk::Buffer& dst, const q4gguf::Tensor* t, size_t rowb, uint32_t e) {
-                if (dst.bytes < rowb) { /* grow once */ }
                 std::memcpy(dst.ptr, (const uint8_t*)shard_base[t->shard] + t->file_off + (size_t)e * rowb, rowb);
             };
-            for (uint32_t t = 0; t < M; ++t) {
-                // gate/up for all 8 picks (sync per stage: scratch reuse — skeleton)
-                for (uint32_t s = 0; s < KUSE; ++s) {
-                    const uint32_t e = eidx[(size_t)t * KUSE + s] % NEXP;
-                    flushsync();
-                    stage(pf_scratch_g, tg_all, ebg, e);
-                    gemv(pf_scratch_g, pf_mixed, pf_egu, tg_all->type, NE, FF, 1.0f, 0,
-                         (size_t)t * NE * 4, ((size_t)t * KUSE + s) * FF * 4);
-                    flushsync();
-                    stage(pf_scratch_u, tu_all, ebu, e);
-                    gemv(pf_scratch_u, pf_mixed, pf_euu, tu_all->type, NE, FF, 1.0f, 0,
-                         (size_t)t * NE * 4, ((size_t)t * KUSE + s) * FF * 4);
-                }
-                {   vk::Dispatch d; d.p = &pipe["silu_mul"];
-                    d.args = {vk::Arg::B(pf_egu, (size_t)t * KUSE * FF * 4), vk::Arg::B(pf_euu, (size_t)t * KUSE * FF * 4),
-                              vk::Arg::V(FF * KUSE)};
-                    d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
-                for (uint32_t s = 0; s < KUSE; ++s) {
-                    const uint32_t e = eidx[(size_t)t * KUSE + s] % NEXP;
-                    flushsync();
-                    stage(pf_scratch_dn, td_all, ebd, e);
-                    gemv(pf_scratch_dn, pf_egu, pf_ednall, td_all->type, FF, NE, 1.0f, 0,
-                         ((size_t)t * KUSE + s) * FF * 4, ((size_t)t * KUSE + s) * NE * 4);
-                }
-            }
-            flush();
+            // Grouped experts (leg45): one batched MMV per expert over its
+            // gathered token rows; dn scattered into pf_ednall for batched wacc.
+            // Segmented experts (leg47): stage whole expert tensors once per
+            // layer, gather pick rows, ONE batched MMV per matmul (IDX segmented).
+            if (pf_expg.bytes < tg_all->nbytes) { pf_expg = ctx.alloc(tg_all->nbytes); }
+            if (pf_expu.bytes < tu_all->nbytes) { pf_expu = ctx.alloc(tu_all->nbytes); }
+            if (pf_expd.bytes < td_all->nbytes) { pf_expd = ctx.alloc(td_all->nbytes); }
+            auto stage_all = [&](vk::Buffer& dst, const q4gguf::Tensor* t) {
+                std::memcpy(dst.ptr, (const uint8_t*)shard_base[t->shard] + t->file_off, t->nbytes);
+            };
+            stage_all(pf_expg, tg_all);
+            stage_all(pf_expu, tu_all);
+            stage_all(pf_expd, td_all);
+            float* gx = pf_gx.as<float>();
+            const float* mx = pf_mixed.as<float>();
+            for (uint32_t pp = 0; pp < M * KUSE; ++pp)
+                std::memcpy(gx + (size_t)pp * NE, mx + (size_t)(pp / KUSE) * NE, NE * 4);
+            const uint32_t NP = M * KUSE;
+            gemv_x(pf_expg, pf_gx, pf_egu, tg_all->type, NE, FF, NP, (uint32_t)ebg, NE, 0, 0, &pf_idx);
+            gemv_x(pf_expu, pf_gx, pf_euu, tu_all->type, NE, FF, NP, (uint32_t)ebu, NE, 0, 0, &pf_idx);
+            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
+                d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NP)};
+                d.grid[0] = (FF * NP + 255) / 256; d.tg[0] = 256; run1(d); }
+            gemv_x(pf_expd, pf_egu, pf_ednall, td_all->type, FF, NE, NP, (uint32_t)ebd, FF, 0, 0, &pf_idx);
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(pf_block), vk::Arg::B(pf_ednall), vk::Arg::B(pf_wsel), vk::Arg::V(NE), vk::Arg::V(KUSE)};
                 d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }

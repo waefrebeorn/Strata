@@ -174,11 +174,13 @@ int main() {
         d.args.push_back(vk::Arg::B(bw));
         d.args.push_back(vk::Arg::B(bx));
         d.args.push_back(vk::Arg::B(by));
+        d.args.push_back(vk::Arg::B(bx));  // IDX dummy (use_idx=0)
         d.args.push_back(vk::Arg::V(n_in));
         d.args.push_back(vk::Arg::V(r));
         d.args.push_back(vk::Arg::V(r * nb * 66));
         d.args.push_back(vk::Arg::V(0u));
         d.args.push_back(vk::Arg::V(r));
+        d.args.push_back(vk::Arg::V(0u));  // use_idx
         d.grid[0] = (r + 15) / 16;
         d.tg[0] = 256;
         return ctx.run({d});
@@ -215,11 +217,13 @@ int main() {
     d.args.push_back(vk::Arg::B(tw));
     d.args.push_back(vk::Arg::B(bx));
     d.args.push_back(vk::Arg::B(ty));
+        d.args.push_back(vk::Arg::B(bx));  // IDX dummy (use_idx=0)
     d.args.push_back(vk::Arg::V(n_in));
     d.args.push_back(vk::Arg::V(ttrows));
     d.args.push_back(vk::Arg::V(trows * nb * 66));
     d.args.push_back(vk::Arg::V(0u));
     d.args.push_back(vk::Arg::V(trows));
+        d.args.push_back(vk::Arg::V(0u));  // use_idx
     d.grid[0] = (ttrows + 15) / 16;
     d.tg[0] = 256;
     std::vector<vk::Dispatch> tape(100, d);

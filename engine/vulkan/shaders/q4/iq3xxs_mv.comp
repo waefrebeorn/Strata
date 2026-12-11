@@ -13,8 +13,9 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer IDX { uint idx[]; };  // group->expert (use_idx)
 
-layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
+layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; uint use_idx; } pc;
 
 const uint IQ3XXS_GRID[256] = uint[256](
         0x04040404u,0x04040414u,0x04040424u,0x04040c0cu,
@@ -126,8 +127,9 @@ void main() {
     barrier();
     const uint nb = pc.n_in / 256u;
     const uint ex = row / pc.rows_per;
+    const uint wx = pc.use_idx != 0u ? idx[ex] : ex;
     const uint lrow = row % pc.rows_per;
-    const uint base = live ? ex * pc.estr + lrow * nb * 98u : 0u;
+    const uint base = live ? wx * pc.estr + lrow * nb * 98u : 0u;
     const uint ib = itid >> 1u;
     const uint sub0 = (itid & 1u) * 2u;
     float acc = 0.0;
