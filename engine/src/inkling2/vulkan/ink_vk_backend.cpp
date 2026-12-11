@@ -375,6 +375,7 @@ public:
             fprintf(stderr, "%s\n", line.c_str());
         }
         if (ink_vk::vk_timing()) fprintf(stderr, "[ink_vk timing] runner init %.2fs (total %.2fs)\n", ink_vk::vk_now_s() - vk_t_model, ink_vk::vk_now_s() - vk_t0);
+        mod_.wait_pool_xfer(cx_);  // wakeup #70: D2D overlapped runner init
         if (ink_vk::vk_timing()) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] init done mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
         snaps_.resize((size_t)par);
         frnn_snaps_.resize((size_t)par);

@@ -488,7 +488,6 @@ struct InkVulkanModel {
 
         prepare_preoriented_tables(cx);
 
-        wait_pool_xfer(cx, t0);
 
         const size_t max_buf = cx.max_buffer_length();
         t_load = vk::now_s() - t0;
@@ -506,14 +505,16 @@ struct InkVulkanModel {
     // Sec1 wrap on a side thread (wakeup #63): identical math to do_wraps
     // step 1. Runs while the main thread does the expert-plan CPU phase
     // (no Vulkan calls there), so Impl has a single writer at all times.
-    // Poll the async pool D2D fill (slot 7) to completion. Called at the
-    // end of BOTH load paths (wakeup #65 fix: first cut landed in load()
-    // only -- the GGUF path never polled).
-    void wait_pool_xfer(vk::Context& cx, double t0) {
+    // Poll the async pool D2D fill (slot 7) to completion. Called by the
+    // backend after runner init (wakeup #70): D2D overlaps load-tail +
+    // runner-init CPU work; nothing reads the pool before first forward.
+    // (wakeup #65 fix: first cut polled only in load(), missing GGUF path.)
+    void wait_pool_xfer(vk::Context& cx) {
         if (!pool_xfer_pending_) return;
+        const double w0 = vk::now_s();
         while (!cx.xfer_event_set(7)) std::this_thread::yield();
         pool_xfer_pending_ = false;
-        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: pool D2D complete %.2fs\n", vk::now_s() - t0);
+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: pool D2D waited %.3fs\n", vk::now_s() - w0);
     }
 
     void early_sec1_wrap(vk::Context& cx) {
@@ -1301,7 +1302,6 @@ struct InkVulkanModel {
         expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
         cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});
         prepare_preoriented_tables(cx);
-        wait_pool_xfer(cx, t0);
 
         const size_t max_buf = cx.max_buffer_length();
         t_load = vk::now_s() - t0;
