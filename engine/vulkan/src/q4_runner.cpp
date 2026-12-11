@@ -68,7 +68,8 @@ const uint8_t* Runner::bytes(const std::string& name) const {
 vk::Buffer& Runner::DW(const std::string& name) { return dev[name]; }
 
 void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
-                  uint32_t type, uint32_t n_in, uint32_t rows, float scale, size_t woff) {
+                  uint32_t type, uint32_t n_in, uint32_t rows, float scale, size_t woff,
+                  size_t xoff, size_t yoff) {
     const char* nm = nullptr;
     switch (type) {
         case 12: nm = "q4k_mv"; break;
@@ -83,7 +84,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         default: std::fprintf(stderr, "runner: no GEMV for type %u\n", type); return;
     }
     vk::Dispatch d; d.p = &pipe[nm];
-    d.args = {vk::Arg::B(W, woff), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows)};
+    d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
     if (type == 8) d.args.push_back(vk::Arg::V(scale));
     if (type == 16 || type == 17 || type == 22 || type == 18) {
         const uint32_t iqbs = type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : 98;
@@ -211,6 +212,28 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             if (td) need_d = std::max(need_d, (size_t)KUSE * td->nbytes / NEXP);
         }
         exp_g = ctx.alloc(need_g); exp_u = ctx.alloc(need_u); exp_dnb = ctx.alloc(need_d);
+    }
+    {   // resident expert pool: default 2048 MiB, Q4RUN_POOL_MIB=0 disables
+        const char* pm = std::getenv("Q4RUN_POOL_MIB");
+        size_t budget = pm ? ((size_t)std::atoll(pm) << 20) : ((size_t)2048 << 20);
+        if (budget) {
+            size_t mg = 0, mu = 0, md = 0;
+            for (int il = 0; il < nlay; ++il) {
+                const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
+                const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
+                const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
+                if (tg) mg = std::max(mg, (size_t)tg->nbytes / NEXP);
+                if (tu) mu = std::max(mu, (size_t)tu->nbytes / NEXP);
+                if (td) md = std::max(md, (size_t)td->nbytes / NEXP);
+            }
+            pool_ebg = mg; pool_ebu = mu; pool_ebd = md;
+            pool_cap = budget / (mg + mu + md);
+            pool_g = ctx.alloc(pool_cap * mg);
+            pool_u = ctx.alloc(pool_cap * mu);
+            pool_dn = ctx.alloc(pool_cap * md);
+            std::fprintf(stderr, "runner: expert pool cap=%zu slots (%.2f GiB budget)\n",
+                         pool_cap, budget / 1073741824.0);
+        }
     }
 
     // dense uploads (skip experts + PLE table tensor)
@@ -434,22 +457,66 @@ int Runner::step(int32_t tok) {
             const size_t ebg = (size_t)tg_all->nbytes / NEXP, ebu = (size_t)tu_all->nbytes / NEXP,
                          ebd = (size_t)td_all->nbytes / NEXP;
             auto t0 = std::chrono::steady_clock::now();
-            for (uint32_t s = 0; s < KUSE; ++s) {
-                const uint32_t e = eidx[s] % NEXP;
-                std::memcpy((uint8_t*)exp_g.ptr + (size_t)s * ebg,
-                            (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
-                std::memcpy((uint8_t*)exp_u.ptr + (size_t)s * ebu,
-                            (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
-                std::memcpy((uint8_t*)exp_dnb.ptr + (size_t)s * ebd,
-                            (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
+            uint32_t slots[KUSE];
+            if (pool_cap) {
+                // Resident pool: per-expert GEMV with slot offset binds.
+                // Route sync above drained the GPU, so slot reuse is safe.
+                // Two passes: gu/up first (dn must wait for batched silu_mul).
+                for (uint32_t s = 0; s < KUSE; ++s) {
+                    const uint32_t e = eidx[s] % NEXP;
+                    const uint32_t key = (uint32_t)il * NEXP + e;
+                    auto it = pool_map.find(key);
+                    uint32_t slot;
+                    if (it != pool_map.end()) {
+                        ++pool_hits;
+                        slot = it->second.first;
+                        pool_lru.erase(it->second.second);
+                        it->second.second = pool_lru.insert(pool_lru.begin(), key);
+                    } else {
+                        ++pool_miss;
+                        if (pool_map.size() >= pool_cap) {
+                            uint32_t victim = pool_lru.back(); pool_lru.pop_back();
+                            slot = pool_map[victim].first;
+                            pool_map.erase(victim);
+                        } else {
+                            slot = (uint32_t)pool_map.size();
+                        }
+                        std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
+                                    (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
+                        std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
+                                    (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
+                        std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
+                                    (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
+                        pool_map[key] = {slot, pool_lru.insert(pool_lru.begin(), key)};
+                    }
+                    slots[s] = slot;
+                    gemv(pool_g, mixed, eg, tg_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebg, 0, (size_t)s * FF * 4);
+                    gemv(pool_u, mixed, eu, tu_all->type, NE, FF, 1.0f, (size_t)slot * pool_ebu, 0, (size_t)s * FF * 4);
+                }
+            } else {
+                for (uint32_t s = 0; s < KUSE; ++s) {
+                    const uint32_t e = eidx[s] % NEXP;
+                    std::memcpy((uint8_t*)exp_g.ptr + (size_t)s * ebg,
+                                (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
+                    std::memcpy((uint8_t*)exp_u.ptr + (size_t)s * ebu,
+                                (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
+                    std::memcpy((uint8_t*)exp_dnb.ptr + (size_t)s * ebd,
+                                (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
+                }
             }
             if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            gemv_b(exp_g, mixed, eg, tg_all->type, NE, FF, (uint32_t)ebg, 0);
-            gemv_b(exp_u, mixed, eu, tu_all->type, NE, FF, (uint32_t)ebu, 0);
+            if (!pool_cap) {
+                gemv_b(exp_g, mixed, eg, tg_all->type, NE, FF, (uint32_t)ebg, 0);
+                gemv_b(exp_u, mixed, eu, tu_all->type, NE, FF, (uint32_t)ebu, 0);
+            }
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
                 d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
-            gemv_b(exp_dnb, eg, edn, td_all->type, FF, NE, (uint32_t)ebd, FF);
+            if (!pool_cap) gemv_b(exp_dnb, eg, edn, td_all->type, FF, NE, (uint32_t)ebd, FF);
+            else {
+                for (uint32_t s = 0; s < KUSE; ++s)
+                    gemv(pool_dn, eg, edn, td_all->type, FF, NE, 1.0f, (size_t)slots[s] * pool_ebd, (size_t)s * FF * 4, (size_t)s * NE * 4);
+            }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
                 d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
@@ -486,7 +553,9 @@ int Runner::step(int32_t tok) {
         for (auto& kv : prof_seg)
             std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
                          (unsigned long long)kv.second.second);
-        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs wait=%.2fs\n", prof_stage_s, prof_rec_s, prof_wait_s);
+        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs wait=%.2fs pool hits=%llu miss=%llu\n",
+                     prof_stage_s, prof_rec_s, prof_wait_s,
+                     (unsigned long long)pool_hits, (unsigned long long)pool_miss);
     }
     if (nlay != 40) return -1;
     // head
