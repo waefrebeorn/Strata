@@ -1785,7 +1785,9 @@ staged:
             r.chunks = std::make_shared<std::vector<void*>>();
             r.stride = cap;
 
-            const VkDeviceSize stage = std::min<VkDeviceSize>(64ull << 20, (VkDeviceSize)cap);
+            VkDeviceSize stage = std::min<VkDeviceSize>(64ull << 20, (VkDeviceSize)cap);
+            if (const char* e = std::getenv("STRATA_VK_STAGE_MB"))
+                stage = std::min<VkDeviceSize>(((VkDeviceSize)std::max(1, std::atoi(e))) << 20, (VkDeviceSize)cap);
             Buffer staging{};
             VkCommandBuffer ucb = VK_NULL_HANDLE;
             VkFence ufence = VK_NULL_HANDLE;
