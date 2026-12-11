@@ -3330,7 +3330,20 @@ double Context::wait(Recorded& r) {    if (!r.cb) return 0;
             // fall through to the normal blocking wait below (will hang; timeout kills us)
         }
     }
-    vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    {   // spin-poll up to 1ms before blocking: fence wakeup latency on the
+        // blocking wait measured ~100us+ (40 route syncs/token); polling
+        // vkGetFenceStatus is the low-latency pattern (Samsung/Khronos guides).
+        bool sig = vkGetFenceStatus(i.dev, fence) == VK_SUCCESS;
+        if (!sig) {
+            const double t0w = now_s();
+            uint32_t spins = 0;
+            while (!sig) {
+                if (vkGetFenceStatus(i.dev, fence) == VK_SUCCESS) sig = true;
+                else if ((++spins & 63u) == 0u && now_s() - t0w > 1e-3) break;
+            }
+        }
+        if (!sig) vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
     --i.tapes_in_flight;
     const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
     if (r.qpool) {
@@ -3360,7 +3373,20 @@ double Context::wait_keep(Recorded& r) {
     if (!r.cb || !r.fence) return 0;
     Impl& i = *impl_;
     VkFence fence = (VkFence)r.fence;
-    vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    {   // spin-poll up to 1ms before blocking: fence wakeup latency on the
+        // blocking wait measured ~100us+ (40 route syncs/token); polling
+        // vkGetFenceStatus is the low-latency pattern (Samsung/Khronos guides).
+        bool sig = vkGetFenceStatus(i.dev, fence) == VK_SUCCESS;
+        if (!sig) {
+            const double t0w = now_s();
+            uint32_t spins = 0;
+            while (!sig) {
+                if (vkGetFenceStatus(i.dev, fence) == VK_SUCCESS) sig = true;
+                else if ((++spins & 63u) == 0u && now_s() - t0w > 1e-3) break;
+            }
+        }
+        if (!sig) vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
     --i.tapes_in_flight;
     const double gpu = now_s() - r.t_submit;
     if (r.qpool) {  // TIME_GRAPH harvest (WuBu): doorbell replays also accumulate
