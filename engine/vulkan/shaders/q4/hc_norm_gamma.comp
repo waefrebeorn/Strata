@@ -1,8 +1,7 @@
-// hc_norm_gamma.comp - HC pre-mix step 1: per-stream RMSNorm x gamma.
-// One workgroup (256 threads) per stream; stride-256 reduction over D.
-// gamma layout is [s][i] contiguous per stream (GGUF ne0=n_embd), unlike
-// q4_rms_norm's shared w[d]. Buffers: X f32 [hc][D], GAMMA f32 [hc][D],
-// OUT f32 [hc][D]. Push {D, eps}.
+// hc_norm_gamma.comp - HC pre-mix step 1: per-stream RMSNorm x gamma. leg160: vec4 + register cache.
+// One workgroup (256 threads) per stream. Fast path D<=2048 (two vec4 chunks/thread, cached in
+// registers across the reduction); scalar loops cover D>2048 and the D%4 tail exactly.
+// Push {D, eps, tstride}.
 #version 450
 
 layout(local_size_x = 256) in;
@@ -19,19 +18,35 @@ void main() {
     const uint s = gl_WorkGroupID.x;
     const uint tid = gl_LocalInvocationIndex;
     const uint off = gl_WorkGroupID.z * pc.tstride + s * pc.D;
+    const uint d0 = tid * 4u;
+    const uint d1 = d0 + 1024u;
+    const bool full0 = d0 + 3u < pc.D;
+    const bool full1 = d1 + 3u < pc.D;
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0);
     float ss = 0.0;
-    for (uint d = tid; d < pc.D; d += 256u) {
-        float v = x[off + d];
-        ss += v * v;
-    }
+    if (full0) { c0 = vec4(x[off + d0], x[off + d0 + 1u], x[off + d0 + 2u], x[off + d0 + 3u]); ss += dot(c0, c0); }
+    if (full1) { c1 = vec4(x[off + d1], x[off + d1 + 1u], x[off + d1 + 2u], x[off + d1 + 3u]); ss += dot(c1, c1); }
+    for (uint d = 2048u + tid; d < pc.D; d += 256u) { float v = x[off + d]; ss += v * v; }  // D>2048 region
     red[tid] = ss;
     barrier();
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (tid < stride) red[tid] += red[tid + stride];
         barrier();
     }
-    const float inv = inversesqrt(red[0] / float(pc.D) + pc.eps);
-    for (uint d = tid; d < pc.D; d += 256u) {
-        o[off + d] = x[off + d] * inv * g[s * pc.D + d];
+    if (tid == 0u) {  // D%4 tail comps below 2048 (never in a full vec4 chunk; >=2048 handled above)
+        for (uint d = pc.D & ~3u, de = min(pc.D, 2048u); d < de; ++d) { float v = x[off + d]; red[0] += v * v; }
     }
+    barrier();
+    const float inv = inversesqrt(red[0] / float(pc.D) + pc.eps);
+    const uint go = s * pc.D;
+    if (full0) {
+        o[off + d0] = c0.x * inv * g[go + d0]; o[off + d0 + 1u] = c0.y * inv * g[go + d0 + 1u];
+        o[off + d0 + 2u] = c0.z * inv * g[go + d0 + 2u]; o[off + d0 + 3u] = c0.w * inv * g[go + d0 + 3u];
+    }
+    if (full1) {
+        o[off + d1] = c1.x * inv * g[go + d1]; o[off + d1 + 1u] = c1.y * inv * g[go + d1 + 1u];
+        o[off + d1 + 2u] = c1.z * inv * g[go + d1 + 2u]; o[off + d1 + 3u] = c1.w * inv * g[go + d1 + 3u];
+    }
+    for (uint d = 2048u + tid; d < pc.D; d += 256u) o[off + d] = x[off + d] * inv * g[go + d];
+    if (tid == 0u) for (uint d = pc.D & ~3u, de = min(pc.D, 2048u); d < de; ++d) o[off + d] = x[off + d] * inv * g[go + d];
 }
