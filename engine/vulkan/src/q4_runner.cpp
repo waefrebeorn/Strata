@@ -1092,7 +1092,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             auto rnd = [](size_t v) { return (v + (1 << 20) - 1) & ~((size_t)(1 << 20) - 1); };
             if (std::getenv("PFSETS_DBG")) std::fprintf(stderr, "pfsets sizes g=%zu u=%zu d=%zu (x%d)\n", mxg, mxu, mxd, pfsets);
             for (int i = 0; i < pfsets; ++i) {  // rotating expert staging sets (leg51; leg155: 3 default)
-                if (std::getenv("Q4PF_DMA")) {  // leg142: DMA staging needs unmapped device-local dst
+                if (std::getenv("Q4PF_DMA") || std::getenv("Q4PF_DMA2")) {  // leg142: DMA staging needs unmapped device-local dst; leg157 DMA2
                     pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd));
                 } else if (std::getenv("Q4PF_STAGING")) {  // leg149 REJECTED (102 vs 458 tok/s): staging-heap memcpy 2x faster (22 vs 11 GB/s) but GEMM reads over PCIe collapse; aperture stays
                     pf_expg[i] = ctx.alloc_staging(rnd(mxg)); pf_expu[i] = ctx.alloc_staging(rnd(mxu)); pf_expd[i] = ctx.alloc_staging(rnd(mxd));
@@ -1133,9 +1133,10 @@ int Runner::prefill(const int32_t* toks, int M_) {
     // Reuse safety: per-layer route flushsync drains GPU before experts of
     // layer il read set[il%2]; staging set[(il+1)%2] touches only the set
     // last read by layer il-1 (already drained).
-    const bool pf_dma = std::getenv("Q4PF_DMA") != nullptr;  // leg142
+    const bool pf_dma2 = std::getenv("Q4PF_DMA2") != nullptr;  // leg157: async DMA + tape pre_wait (no host spin)
+    const bool pf_dma = pf_dma2 || std::getenv("Q4PF_DMA") != nullptr;  // leg142
     auto pf_wait_dma = [&](int set) {  // leg142: host-join DMA before GEMM submit reads staged set
-        if (!pf_dma) return;
+        if (!pf_dma || pf_dma2) return;  // leg157: dma2 waits via tape-head events instead
         while (!ctx.xfer_event_set(set)) sched_yield();
     };
     auto stage_gu = [&](int lay, int set) {
@@ -1159,7 +1160,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         if (pf_dma) {
             std::vector<vk::Context::Transfer> ops;
             ops.push_back(vk::Context::write(pf_expd[set], 0, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes));
-            ctx.transfer_async_slot(ops, set);
+            ctx.transfer_async_slot(ops, pf_dma2 ? pfsets + set : set);  // leg157: DN on own xslot/event
         } else std::memcpy(pf_expd[set].ptr, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes);
         if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
@@ -1172,7 +1173,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             if (tg2 && tu2) mx = std::max(mx, tg2->nbytes + tu2->nbytes);
         }
         vk::Buffer scratch = ctx.alloc_device(mx);
-        for (int set = 0; set < pfsets; ++set) {  // leg155
+        for (int set = 0; set < (pf_dma2 ? 2 * pfsets : pfsets); ++set) {  // leg155/157
             std::vector<vk::Context::Transfer> ops;
             ops.push_back(vk::Context::write(scratch, 0, shard_base[0], mx));
             ctx.transfer_async_slot(ops, set);
@@ -1442,6 +1443,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NPpad)};
                 d.grid[0] = (FF * NPpad + 255) / 256; d.tg[0] = 256; run1(d); }
+            if (pf_dma2) { ctx.set_pre_wait(ctx.xfer_event(il % pfsets)); flush(); }  // leg157: segment A (GU+silu) waits GU DMA at tape head
             if (il + 1 < nlay) { if (!pf_nodrain) wait_set((il + 1) % pfsets); stage_dn(il + 1, (il + 1) % pfsets); }  // leg79: overlaps attn/mix/gu GPU work; leg155 per-set wait
             pf_wait_dma(il % pfsets);  // leg142
             if (pf_exact) {
@@ -1482,6 +1484,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                       vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
             d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_exp_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
+        if (pf_dma2) ctx.set_pre_wait(ctx.xfer_event(pfsets + (il % pfsets)));  // leg157: segment B (DN...) waits DN DMA
         flush();
         if (!pending.empty()) set_seg_seq[il % pfsets] = (int64_t)pending.back().seq;  // leg155: this segment consumed set[il]
         // Leg77c: stage next layer NOW. ffn(il) tape is newest pending and
