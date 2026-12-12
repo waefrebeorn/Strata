@@ -685,6 +685,8 @@ int Runner::step(int32_t tok) {
                 if (nmiss) {
                     flush();  // hit GEMVs executing on GPU during miss staging below
                     static const bool dma_stage = std::getenv("Q4STAGE_DMA") != nullptr;
+                    static const bool stage_split = std::getenv("Q4NO_SPLIT") == nullptr;  // leg143: default on (Q4NO_SPLIT opts out) +1.3% interleaved
+                    bool split_done = false;
                     if (dma_stage && !pool_mapped) {
                         // leg128: pinned/staged DMA instead of BAR memcpy into the
                         // host-visible pool (measured ~2.7 GB/s). One async transfer
@@ -708,6 +710,24 @@ int Runner::step(int32_t tok) {
                         // inside transfer_async_slot).
                         void* xev = ctx.transfer_async_slot(ops, (int)(il & 7u));
                         if (xev) ctx.set_pre_wait(xev);
+                    } else if (stage_split) {
+                        // leg143: stage GU only, record missGU, THEN stage DN (host memcpy
+                        // overlaps GPU missGU+silu instead of preceding them)
+                        for (uint32_t m = 0; m < nmiss; ++m) {
+                            const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
+                            std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
+                                        (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
+                            std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
+                                        (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
+                        }
+                        if (gu_batch && !gpu_route) batch_gu(miss_s, nmiss, slotidx, yofftab);
+                        else if (!gpu_route) for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
+                        split_done = true;
+                        for (uint32_t m = 0; m < nmiss; ++m) {
+                            const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
+                            std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
+                                        (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
+                        }
                     } else for (uint32_t m = 0; m < nmiss; ++m) {
                         const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
                         std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
@@ -717,8 +737,10 @@ int Runner::step(int32_t tok) {
                         std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
                                     (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
                     }
-                    if (gu_batch && !gpu_route) batch_gu(miss_s, nmiss, slotidx, yofftab);
-                    else if (!gpu_route) for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
+                    if (!split_done) {
+                        if (gu_batch && !gpu_route) batch_gu(miss_s, nmiss, slotidx, yofftab);
+                        else if (!gpu_route) for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
+                    }
                 }
                 if (gpu_route && !async_route) {  // leg134 Slice A: device-resolved full-KUSE grouped GU
                     vk::Dispatch d; d.p = &pipe["route_slots"];
