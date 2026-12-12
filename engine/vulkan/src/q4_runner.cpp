@@ -84,7 +84,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
                   size_t xoff, size_t yoff, bool packed) {  // leg144: packed selects pk kernel
     const char* nm = nullptr;
     switch (type) {
-        case 12: nm = "q4k_mv"; break;
+        case 12: nm = q4idot ? "q4k_mv_idot" : "q4k_mv"; break;  // leg147
         case 16: nm = "iq2xxs_mv"; break;
         case 17: nm = "iq2xs_mv"; break;
         case 22: nm = "iq2s_mv"; break;
@@ -96,6 +96,12 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         default: std::fprintf(stderr, "runner: no GEMV for type %u\n", type); return;
     }
     vk::Dispatch d; d.p = &pipe[nm];
+    if (type == 12 && q4idot) {  // leg147: quantize activations, then packed-idot MV
+        vk::Dispatch qd; qd.p = &pipe["q8_act32"];
+        qd.args = {vk::Arg::B(X, xoff), vk::Arg::B(xq_scratch), vk::Arg::B(xs_scratch), vk::Arg::V(n_in)};
+        qd.grid[0] = (n_in / 32u + 255u) / 256u; qd.tg[0] = 256; run1(qd);
+        d.args = {vk::Arg::B(W, woff), vk::Arg::B(xq_scratch), vk::Arg::B(xs_scratch), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
+    } else
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
     if (type == 8) d.args.push_back(vk::Arg::V(scale));
     if (type == 0) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // f32 xstride/ystride (decode M=1)
@@ -170,7 +176,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         shard_base.push_back(m);
     }
     ctx.kernel_dir = "shaders/q4";
-    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
+    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
                            "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp",
                            "q5k_logits.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
@@ -178,7 +184,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
                            "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp"});
-    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
+    const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
@@ -260,6 +266,8 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                 for (int i = 0; i < 64 * 256; ++i) st[i] = -1;
             }
             q6k_pk = std::getenv("Q6K_PACKED") != nullptr;  // leg144
+    q4idot = std::getenv("Q4IDOT") != nullptr;  // leg147
+    if (q4idot) { xq_scratch = ctx.alloc(1 << 16); xs_scratch = ctx.alloc((1 << 16) / 32 * 4); }
     const char* arena_env = std::getenv("Q4ARENA");  // leg135/136: 1=full arena, 2=hybrid pool+arena
             if (arena_env && arena_env[0] != '0') {
                 arena_g.assign(nlay, vk::Buffer{}); arena_u.assign(nlay, vk::Buffer{}); arena_dn.assign(nlay, vk::Buffer{});

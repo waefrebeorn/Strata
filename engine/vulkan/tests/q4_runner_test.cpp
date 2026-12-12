@@ -99,7 +99,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "tok%d[gemv]: relRMS=%.3g nonfinite=%d argmax pf=%d dec=%d\n",
                          t, relrms, nf, pa, dec_arg[t]);
             // grouped-expert atomic epilogue reorders the 8-pick sum: ~1e-6 class.
-            if (!(relrms <= 1e-4) || nf || pa != dec_arg[t]) ++exact_arg_bad;
+            const double tol1 = std::getenv("Q4IDOT") ? 0.05 : 1e-4;  // leg147: idot act-quant noise (argmax still required exact)
+            if (!(relrms <= tol1) || nf || pa != dec_arg[t]) ++exact_arg_bad;
         }
         // Pass 2 (coopmat GEMM): int8 activation quant noise is inherent;
         // bound it and require argmax agreement on all but at most one token.

@@ -1,0 +1,28 @@
+// q8_act32.comp - leg147: int8-quantize float activations per 32-group for
+// q4k_mv_idot. One thread per group: load 32 floats, amax/127 scale, pack
+// 8 uint32 LE words. Bindings: X float[], XQ uint[], XS float[]. Push {n_in}.
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer XQ { uint xq[]; };
+layout(set = 0, binding = 2) writeonly buffer XS { float xs[]; };
+layout(push_constant) uniform PC { uint n_in; } pc;
+void main() {
+    const uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.n_in / 32u) return;
+    const uint b0 = g * 32u;
+    float amax = 0.0;
+    for (uint j = 0u; j < 32u; ++j) amax = max(amax, abs(x[b0 + j]));
+    const float d = amax / 127.0;
+    xs[g] = d;
+    const float inv = d > 0.0 ? 1.0 / d : 0.0;
+    for (uint w = 0u; w < 8u; ++w) {
+        uint packed = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            int v = int(round(x[b0 + w * 4u + j] * inv));
+            v = clamp(v, -127, 127);
+            packed |= uint(v & 0xFF) << (j * 8u);
+        }
+        xq[g * 8u + w] = packed;
+    }
+}
