@@ -1,0 +1,14 @@
+#version 450
+// gather_pickrows.comp - out[i*cols + j] = x[tab[i]*cols + j] (leg136 fix:
+// compact scattered pick rows for subset-expert DN whose kernel indexes X by ex*xstride).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer bufX { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer bufO { float o[]; };
+layout(set = 0, binding = 2) readonly buffer bufT { uint tab[]; };
+layout(push_constant) uniform PC { uint cols; uint n; } pc;
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.n * pc.cols) return;
+    uint i = g / pc.cols, j = g % pc.cols;
+    o[g] = x[tab[i] * pc.cols + j];
+}

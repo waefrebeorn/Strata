@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
         r.reset_state();
         for (int t = 0; t < M; ++t) {
             dec_arg.push_back(r.step(toks[t]));
+            if (std::getenv("Q4DBGTOK")) std::fprintf(stderr, "dbgstep t=%d arg=%d streams0=%g\n", t, dec_arg.back(), r.streams_ptr()[0]);
             std::memcpy(&snap[(size_t)t * HID], r.streams_ptr(), HID * 4);
         }
         r.reset_state();
@@ -134,7 +135,7 @@ int main(int argc, char** argv) {
         const int NT = 32;
         auto t0 = std::chrono::steady_clock::now();
         int cur = nxt;
-        for (int i = 1; i < NT; ++i) cur = r.step(cur);
+        for (int i = 1; i < NT; ++i) { cur = r.step(cur); if (std::getenv("Q4DBGTOK")) std::fprintf(stderr, "dbgfull i=%d cur=%d streams0=%g\n", i, cur, r.streams_ptr()[0]); }
         auto t1 = std::chrono::steady_clock::now();
         double s = std::chrono::duration<double>(t1 - t0).count();
         std::fprintf(stderr, "decode: %d tok in %.3fs = %.1f tok/s (last=%d)\n", NT - 1, s, (NT - 1) / s, cur);

@@ -46,6 +46,9 @@ struct Runner {
     bool arena_on = false;
     bool arena_hybrid = false;  // leg136: pool hits from VRAM tier, cold misses read arena (admit on 2nd sight)
     vk::Buffer cold_stab, cold_ytab;  // leg136: cold subset tables (dedicated - tape races)
+    vk::Buffer cold_ytab_dn;  // leg136 fix: DN YOFF is element offset -> s*NE (GU tab is s*FF; sharing it corrupted DN rows)
+    vk::Buffer eg_compact;  // leg136 fix: gathered eg rows (subset DN X must be consecutive ex rows)
+    vk::Buffer cold_ptab;  // leg136 fix: pick-row table for gather_rows
     uint8_t arena_cnt[64][256] = {};  // leg136: per-expert sight counts for hybrid admission
     size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
     bool pool_mapped = true;  // leg128: false when pool buffers are device-local (DMA staging)

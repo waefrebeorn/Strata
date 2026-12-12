@@ -166,13 +166,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -238,10 +238,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             slotidx2 = ctx.alloc(64);
             yofftab2 = ctx.alloc(64);
             slotidx3 = ctx.alloc(64);
+            eg_compact = ctx.alloc(2048 * 64);  // leg136 fix: gathered eg rows for subset DN (FF*KUSE floats max)
+            cold_ptab = ctx.alloc(64);  // leg136 fix: pick-row table for gather
             if (std::getenv("Q4ROUTE_GPU")) {  // leg134 device-side routing tables
                 slot_table = ctx.alloc(64 * 256 * 4);
                 gpu_slotidx = ctx.alloc(64);
                 gpu_yofftab = ctx.alloc(64);
+                if (!cold_ytab_dn.handle) cold_ytab_dn = ctx.alloc(64);  // Slice B missDN ytab (s*NE)
                 int32_t* st = slot_table.as<int32_t>();
                 for (int i = 0; i < 64 * 256; ++i) st[i] = -1;
             }
@@ -267,7 +270,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                 }
                 arena_on = ok && arena_env[0] != '2';
                 arena_hybrid = ok && arena_env[0] == '2';
-                if (arena_hybrid) { cold_stab = ctx.alloc(64); cold_ytab = ctx.alloc(64); }
+                if (arena_hybrid) { cold_stab = ctx.alloc(64); cold_ytab = ctx.alloc(64); cold_ytab_dn = ctx.alloc(64); }
                 if (!ok) {  // leg135: free partial arena (quota exhaustion must not poison pool tiers)
                     for (int il2 = 0; il2 < nlay; ++il2) {
                         if (arena_g[il2].handle) ctx.free(arena_g[il2]);
@@ -542,7 +545,7 @@ int Runner::step(int32_t tok) {
         // clamped to 0, garbage overwritten by missGU/missDN in seg3).
         // Host waits ONLY seg1's fence to read idx + stage misses while
         // GU_full executes - no full drain between route and experts.
-        const bool async_route = !arena_on && slot_table.handle && std::getenv("Q4ROUTE_ASYNC") &&
+        const bool async_route = !arena_on && !arena_hybrid && slot_table.handle && std::getenv("Q4ROUTE_ASYNC") &&
             T(blk(il, "ffn_gate_exps.weight"))->type == 16 && T(blk(il, "ffn_up_exps.weight"))->type == 16;
         if (async_route) {
             cur_seg = "expert";
@@ -669,7 +672,9 @@ int Runner::step(int32_t tok) {
                 if (gu_batch && !gpu_route) batch_gu(hit_s, nhit, slotidx2, yofftab2);  // own tables: miss writes below can't race (leg87)
                 if (arena_hybrid && ncold) {  // leg136: cold GU read straight from arena (expert-id tables, no staging)
                     uint32_t* sp = cold_stab.as<uint32_t>(); uint32_t* yp = cold_ytab.as<uint32_t>();
-                    for (uint32_t i = 0; i < ncold; ++i) { sp[i] = cold_e[i]; yp[i] = cold_s[i] * FF; }
+                    uint32_t* yd = cold_ytab_dn.as<uint32_t>();
+                    uint32_t* pt = cold_ptab.as<uint32_t>();
+                    for (uint32_t i = 0; i < ncold; ++i) { sp[i] = cold_e[i]; yp[i] = cold_s[i] * FF; yd[i] = cold_s[i] * NE; pt[i] = cold_s[i]; }
                     gemv_x(arena_g[il], mixed, eg, tg_all->type, NE, FF, ncold, (uint32_t)ebg, 0, 0, 0, &cold_stab, &cold_ytab);
                     gemv_x(arena_u[il], mixed, eu, tu_all->type, NE, FF, ncold, (uint32_t)ebu, 0, 0, 0, &cold_stab, &cold_ytab);
                 }
@@ -722,7 +727,10 @@ int Runner::step(int32_t tok) {
                     gemv_x(pool_g, mixed, eg, tg_all->type, NE, FF, KUSE, (uint32_t)pool_ebg, 0, 0, 0, &gpu_slotidx, &gpu_yofftab);
                     gemv_x(pool_u, mixed, eu, tu_all->type, NE, FF, KUSE, (uint32_t)pool_ebu, 0, 0, 0, &gpu_slotidx, &gpu_yofftab);
                 }
-                if (async_route && nmiss) batch_gu(miss_s, nmiss, slotidx, yofftab);  // leg134 Slice B: missGU overwrites clamped rows
+                if (async_route && nmiss) { batch_gu(miss_s, nmiss, slotidx, yofftab);  // leg134 Slice B: missGU overwrites clamped rows
+                    uint32_t* yd = cold_ytab_dn.as<uint32_t>();
+                    uint32_t* pt = cold_ptab.as<uint32_t>();
+                    for (uint32_t i = 0; i < nmiss; ++i) { yd[i] = miss_s[i] * NE; pt[i] = miss_s[i]; } }
                 nmiss_live = nmiss;
                 ncold_live = ncold;
             }
@@ -746,10 +754,18 @@ int Runner::step(int32_t tok) {
                     for (uint32_t s = 0; s < KUSE; ++s) sp[s] = slots[s];
                 }
                 gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, dn_tab);
-                if (async_route && nmiss_live)  // leg134 Slice B: missDN overwrites clamped rows (slotidx/yofftab hold miss subset from batch_gu)
-                    gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, nmiss_live, (uint32_t)pool_ebd, FF, 0, 0, &slotidx, &yofftab);
-                if (arena_hybrid && ncold_live)  // leg136: cold DN from arena (cold tables still hold expert ids/yoffs)
-                    gemv_x(arena_dn[il], eg, edn, td_all->type, FF, NE, ncold_live, (uint32_t)ebd, FF, 0, 0, &cold_stab, &cold_ytab);
+                if (async_route && nmiss_live) {  // leg134 Slice B fix: gather + subset (same scattered-X issue)
+                    vk::Dispatch d; d.p = &pipe["gather_pickrows"];
+                    d.args = {vk::Arg::B(eg), vk::Arg::B(eg_compact), vk::Arg::B(cold_ptab), vk::Arg::V(FF), vk::Arg::V(nmiss_live)};
+                    d.grid[0] = (nmiss_live * FF + 255) / 256; d.tg[0] = 256; run1(d);
+                    gemv_x(pool_dn, eg_compact, edn, td_all->type, FF, NE, nmiss_live, (uint32_t)pool_ebd, FF, 0, 0, &slotidx, &cold_ytab_dn);
+                }
+                if (arena_hybrid && ncold_live) {  // leg136 fix: gather cold eg rows compact, then ONE subset DN (kernel X index = ex*xstride assumes consecutive pick rows)
+                    vk::Dispatch d; d.p = &pipe["gather_pickrows"];
+                    d.args = {vk::Arg::B(eg), vk::Arg::B(eg_compact), vk::Arg::B(cold_ptab), vk::Arg::V(FF), vk::Arg::V(ncold_live)};
+                    d.grid[0] = (ncold_live * FF + 255) / 256; d.tg[0] = 256; run1(d);
+                    gemv_x(arena_dn[il], eg_compact, edn, td_all->type, FF, NE, ncold_live, (uint32_t)ebd, FF, 0, 0, &cold_stab, &cold_ytab_dn);
+                }
                 }
             }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
