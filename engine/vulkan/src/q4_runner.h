@@ -41,6 +41,12 @@ struct Runner {
     // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
     vk::Buffer pool_g, pool_u, pool_dn, slotidx, yofftab, slotidx2, yofftab2, slotidx3;  // slotidx: decode batched-down slot table (leg76); yofftab: batched GU y-offsets (leg87); *2: hit-batch tables, separate so miss-batch host writes can't race GPU hit reads; *3: dn table (same-submission race with miss batch)
     vk::Buffer slot_table, gpu_slotidx, gpu_yofftab;  // leg134: device-side routing (slot_table[key]=slot or -1; route_slots kernel outputs)
+    std::vector<vk::Buffer> arena_g, arena_u, arena_dn;  // leg135: zero-copy host-RAM expert arena (per layer)
+    vk::Buffer yoff_const;  // leg135: constant s*FF y-offsets for arena GU
+    bool arena_on = false;
+    bool arena_hybrid = false;  // leg136: pool hits from VRAM tier, cold misses read arena (admit on 2nd sight)
+    vk::Buffer cold_stab, cold_ytab;  // leg136: cold subset tables (dedicated - tape races)
+    uint8_t arena_cnt[64][256] = {};  // leg136: per-expert sight counts for hybrid admission
     size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
     bool pool_mapped = true;  // leg128: false when pool buffers are device-local (DMA staging)
     std::list<uint32_t> pool_lru;  // front = MRU

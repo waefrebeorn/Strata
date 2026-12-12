@@ -245,6 +245,40 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                 int32_t* st = slot_table.as<int32_t>();
                 for (int i = 0; i < 64 * 256; ++i) st[i] = -1;
             }
+            const char* arena_env = std::getenv("Q4ARENA");  // leg135/136: 1=full arena, 2=hybrid pool+arena
+            if (arena_env && arena_env[0] != '0') {
+                arena_g.assign(nlay, vk::Buffer{}); arena_u.assign(nlay, vk::Buffer{}); arena_dn.assign(nlay, vk::Buffer{});
+                yoff_const = ctx.alloc(64);
+                { uint32_t* yp = yoff_const.as<uint32_t>(); for (uint32_t s = 0; s < 64; ++s) yp[s] = s * FF; }
+                bool ok = true;
+                auto t_ar0 = std::chrono::steady_clock::now();
+                for (int il2 = 0; il2 < nlay && ok; ++il2) {
+                    const q4gguf::Tensor* tg2 = T(blk(il2, "ffn_gate_exps.weight"));
+                    const q4gguf::Tensor* tu2 = T(blk(il2, "ffn_up_exps.weight"));
+                    const q4gguf::Tensor* td2 = T(blk(il2, "ffn_down_exps.weight"));
+                    if (!tg2 || !tu2 || !td2) { ok = false; break; }  // leg135: types vary per layer (16/17/22); same gemv_x kernels as pool path
+                    arena_g[il2] = ctx.alloc_staging(tg2->nbytes);  // leg135: host-RAM tier forced (alloc() aperture quota dies ~7GB)
+                    arena_u[il2] = ctx.alloc_staging(tu2->nbytes);
+                    arena_dn[il2] = ctx.alloc_staging(td2->nbytes);
+                    if (!arena_g[il2].handle || !arena_u[il2].handle || !arena_dn[il2].handle) { ok = false; break; }
+                    std::memcpy(arena_g[il2].ptr, (const uint8_t*)shard_base[tg2->shard] + tg2->file_off, tg2->nbytes);
+                    std::memcpy(arena_u[il2].ptr, (const uint8_t*)shard_base[tu2->shard] + tu2->file_off, tu2->nbytes);
+                    std::memcpy(arena_dn[il2].ptr, (const uint8_t*)shard_base[td2->shard] + td2->file_off, td2->nbytes);
+                }
+                arena_on = ok && arena_env[0] != '2';
+                arena_hybrid = ok && arena_env[0] == '2';
+                if (arena_hybrid) { cold_stab = ctx.alloc(64); cold_ytab = ctx.alloc(64); }
+                if (!ok) {  // leg135: free partial arena (quota exhaustion must not poison pool tiers)
+                    for (int il2 = 0; il2 < nlay; ++il2) {
+                        if (arena_g[il2].handle) ctx.free(arena_g[il2]);
+                        if (arena_u[il2].handle) ctx.free(arena_u[il2]);
+                        if (arena_dn[il2].handle) ctx.free(arena_dn[il2]);
+                        arena_g[il2] = {}; arena_u[il2] = {}; arena_dn[il2] = {};
+                    }
+                }
+                double ar_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ar0).count();
+                std::fprintf(stderr, "runner: arena %s (%d layers, %.2fs fill)\n", ok ? "on" : "FAILED", nlay, ar_s);
+            }
             std::fprintf(stderr, "runner: expert pool cap=%zu slots (%.2f GiB budget)\n",
                          pool_cap, budget / 1073741824.0);
         }
@@ -508,7 +542,7 @@ int Runner::step(int32_t tok) {
         // clamped to 0, garbage overwritten by missGU/missDN in seg3).
         // Host waits ONLY seg1's fence to read idx + stage misses while
         // GU_full executes - no full drain between route and experts.
-        const bool async_route = slot_table.handle && std::getenv("Q4ROUTE_ASYNC") &&
+        const bool async_route = !arena_on && slot_table.handle && std::getenv("Q4ROUTE_ASYNC") &&
             T(blk(il, "ffn_gate_exps.weight"))->type == 16 && T(blk(il, "ffn_up_exps.weight"))->type == 16;
         if (async_route) {
             cur_seg = "expert";
@@ -525,14 +559,14 @@ int Runner::step(int32_t tok) {
                 (void)ctx.wait(pending[seg1].r);
                 pending.erase(pending.begin(), pending.begin() + (ptrdiff_t)seg1 + 1);
             } else flushsync();
-        } else flushsync();  // host reads idx/wsel below; experts staged before more tape
+        } else if (!arena_on) flushsync();  // leg135 arena: no host read needed - tape flows through GU/DN
         const auto route_t0 = std::chrono::steady_clock::now();  // GPU queue drained here: host window below is pure bubble
         cur_seg = "expert";
         {   vk::Dispatch d; d.p = &pipe["fill_zero"];  // leg84: GPU zero (host BAR memset was 33us/layer)
             d.args = {vk::Arg::B(block), vk::Arg::V(NE / 4)};
             d.grid[0] = (NE / 4 + 255) / 256; d.tg[0] = 256; run1(d); }
         uint32_t eidx_buf[KUSE];
-        std::memcpy(eidx_buf, idxbuf.ptr, KUSE * 4);  // leg84: one wide BAR read vs 8 scalar loads
+        if (!arena_on) std::memcpy(eidx_buf, idxbuf.ptr, KUSE * 4);  // leg84: one wide BAR read vs 8 scalar loads (leg135: arena reads idx on-device)
         const uint32_t* eidx = eidx_buf;
         {
             const bool prof = std::getenv("Q4RUN_PROFILE") != nullptr;
@@ -543,9 +577,10 @@ int Runner::step(int32_t tok) {
                          ebd = (size_t)td_all->nbytes / NEXP;
             const bool gpu_route = slot_table.handle && tg_all->type == 16 && tu_all->type == 16;  // leg134 Slice A (Q4ROUTE_GPU)
             uint32_t nmiss_live = 0;  // leg134 Slice B: pool-block miss count for DN subset
+            uint32_t ncold_live = 0;  // leg136: cold count for arena DN subset
             auto t0 = std::chrono::steady_clock::now();
             uint32_t slots[KUSE];
-            {   // Resident pool (only expert path). Hit GEMVs are recorded and
+            if (!arena_on) {   // Resident pool (only expert path). Hit GEMVs are recorded and
                 // submitted FIRST (leg33) so the GPU runs them while miss slots
                 // are memcpy-staged; miss GEMVs follow in the same tape order
                 // before silu_mul. Eviction skips this layer's picks (a hit
@@ -563,6 +598,7 @@ int Runner::step(int32_t tok) {
                 // unless gate/up types are IQ2XXS/IQ2XS (YOFF-capable kernels).
                 const bool gu_batch = (tg_all->type == 16 && tu_all->type == 16);  // IQ2XXS gate+up in this model
                 uint32_t hit_s[KUSE]; uint32_t nhit = 0;
+                uint32_t cold_s[KUSE]; uint32_t cold_e[KUSE]; uint32_t ncold = 0;  // leg136 hybrid cold picks
                 auto batch_gu = [&](const uint32_t* ss, uint32_t n, vk::Buffer& stab, vk::Buffer& ytab) {
                     if (!n) return;
                     uint32_t* sp = stab.as<uint32_t>(); uint32_t* yp = ytab.as<uint32_t>();
@@ -581,6 +617,13 @@ int Runner::step(int32_t tok) {
                         it->second.second = pool_lru.insert(pool_lru.begin(), key);
                         if (gu_batch) hit_s[nhit++] = s;  // batched after loop (leg87)
                         else record_gu(s, slots[s]);
+                    } else if (arena_hybrid && gu_batch && td_all->type != 22 && arena_cnt[il][e] == 0) {
+                        // leg136 cold pick: served from zero-copy arena, no slot/stage.
+                        // 2nd sight admits to VRAM tier via the normal path below.
+                        ++pool_miss;
+                        arena_cnt[il][e] = 1;
+                        slots[s] = 0;  // safe dummy row; arena subset overwrites
+                        cold_s[ncold] = s; cold_e[ncold] = e; ++ncold;
                     } else {
                         ++pool_miss;
                         uint32_t slot;
@@ -624,6 +667,12 @@ int Runner::step(int32_t tok) {
                 }
                 if (prof) prof_route_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
                 if (gu_batch && !gpu_route) batch_gu(hit_s, nhit, slotidx2, yofftab2);  // own tables: miss writes below can't race (leg87)
+                if (arena_hybrid && ncold) {  // leg136: cold GU read straight from arena (expert-id tables, no staging)
+                    uint32_t* sp = cold_stab.as<uint32_t>(); uint32_t* yp = cold_ytab.as<uint32_t>();
+                    for (uint32_t i = 0; i < ncold; ++i) { sp[i] = cold_e[i]; yp[i] = cold_s[i] * FF; }
+                    gemv_x(arena_g[il], mixed, eg, tg_all->type, NE, FF, ncold, (uint32_t)ebg, 0, 0, 0, &cold_stab, &cold_ytab);
+                    gemv_x(arena_u[il], mixed, eu, tu_all->type, NE, FF, ncold, (uint32_t)ebu, 0, 0, 0, &cold_stab, &cold_ytab);
+                }
                 // leg134 Slice A: GPU-routed path replaces hit+miss batches with
                 // route_slots-resolved full-KUSE grouped GU, recorded after the
                 // miss-staging block below (slot_table complete by then).
@@ -675,14 +724,22 @@ int Runner::step(int32_t tok) {
                 }
                 if (async_route && nmiss) batch_gu(miss_s, nmiss, slotidx, yofftab);  // leg134 Slice B: missGU overwrites clamped rows
                 nmiss_live = nmiss;
+                ncold_live = ncold;
             }
             if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (arena_on) {  // leg135: zero-copy arena GU - IDX=idxbuf expert ids directly
+                gemv_x(arena_g[il], mixed, eg, tg_all->type, NE, FF, KUSE, (uint32_t)ebg, 0, 0, 0, &idxbuf, &yoff_const);
+                gemv_x(arena_u[il], mixed, eu, tu_all->type, NE, FF, KUSE, (uint32_t)ebu, 0, 0, 0, &idxbuf, &yoff_const);
+            }
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
                 d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
             {   // batched down-experts (leg76): one gemv_x dispatch for all
                 // KUSE slots via GPU slot table (was 8 single gemv dispatches).
                 vk::Buffer* dn_tab = &slotidx3;
+                if (arena_on) {  // leg135: arena DN reads idxbuf expert ids directly
+                    gemv_x(arena_dn[il], eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)ebd, FF, 0, 0, &idxbuf);
+                } else {
                 if (gpu_route) dn_tab = &gpu_slotidx;  // leg134 Slice A
                 else {
                     uint32_t* sp = slotidx3.as<uint32_t>();
@@ -691,6 +748,9 @@ int Runner::step(int32_t tok) {
                 gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, dn_tab);
                 if (async_route && nmiss_live)  // leg134 Slice B: missDN overwrites clamped rows (slotidx/yofftab hold miss subset from batch_gu)
                     gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, nmiss_live, (uint32_t)pool_ebd, FF, 0, 0, &slotidx, &yofftab);
+                if (arena_hybrid && ncold_live)  // leg136: cold DN from arena (cold tables still hold expert ids/yoffs)
+                    gemv_x(arena_dn[il], eg, edn, td_all->type, FF, NE, ncold_live, (uint32_t)ebd, FF, 0, 0, &cold_stab, &cold_ytab);
+                }
             }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
