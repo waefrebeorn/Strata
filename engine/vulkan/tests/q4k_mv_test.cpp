@@ -155,6 +155,24 @@ int main() {
     double gib = (double)trows * nb * 144 / (1024.0 * 1024 * 1024);
     std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
                  trows, n_in, tms * 1e3, gib / tms);
+    {   // leg145: cold-DRAM shape (70MB >> 32MB L2) - honest DRAM-bound rate
+        const uint32_t crows = 65536;
+        vk::Buffer cw = ctx.alloc_device((size_t)crows * nb * 144);
+        if (cw.ptr) std::memset(cw.ptr, 0x5a, (size_t)crows * nb * 144);
+        else ctx.transfer({vk::Context::write(cw, 0, W.data(), W.size())});
+        vk::Buffer cy = ctx.alloc(crows * 4);
+        vk::Dispatch cd; cd.p = &p;
+        cd.args.push_back(vk::Arg::B(cw)); cd.args.push_back(vk::Arg::B(bx)); cd.args.push_back(vk::Arg::B(cy));
+        cd.args.push_back(vk::Arg::V(n_in)); cd.args.push_back(vk::Arg::V(crows));
+        cd.grid[0] = (crows + 15) / 16; cd.tg[0] = 256;
+        { std::vector<vk::Dispatch> warm(3, cd); ctx.run_graph(warm); }
+        const int REP = 30;
+        std::vector<vk::Dispatch> tape(REP, cd);
+        double ct = ctx.run_graph(tape) / REP;
+        double cg = (double)crows * nb * 144 / (1024.0 * 1024 * 1024);
+        std::fprintf(stderr, "cold-timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n", crows, n_in, ct * 1e3, cg / ct);
+        ctx.free(cw); ctx.free(cy);
+    }
     std::fprintf(stderr, "PASS q4k_mv\n");
     return 0;
 }
