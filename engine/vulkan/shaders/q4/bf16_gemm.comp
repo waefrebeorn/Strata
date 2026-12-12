@@ -14,7 +14,7 @@ layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
 layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
-shared int8_t bscr[1152];  // leg95: padded stride 36  // per-WG dequant tile in shared (leg72)
+shared int8_t bscr[1536];  // leg95: padded stride 36  // per-WG dequant tile in shared (leg72)
 layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; float oscale; uint ys; } pc;
 
 shared float dg[32];
@@ -78,14 +78,14 @@ void main() {
                 const uint hw = (e & 1u) == 0u ? ((e == 0u ? w0 : w1) & 0xFFFFu) : ((e == 1u ? w0 : w1) >> 16u);
                 const float f = uintBitsToFloat(hw << 16u) * sgi[n];
                 const int32_t sv = (gn < pc.N) ? int32_t(f + (f >= 0.0 ? 0.5 : -0.5)) : 0;
-                bscr[(kk + e) * 36u + n] = int8_t(sv);
+                bscr[(kk + e) * 48u + n] = int8_t(sv);
             }
         }
         barrier();
         coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
         coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
         coopMatLoad(fa, a, (m0 + sg_m * 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(fb, bscr, sg_n * 16u, 36u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(fb, bscr, sg_n * 16u, 48u, gl_CooperativeMatrixLayoutRowMajor);
         coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
         acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
         coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
