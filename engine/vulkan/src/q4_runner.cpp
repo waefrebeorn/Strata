@@ -8,7 +8,8 @@
 #include "q4_runner.h"
 
 #include <sys/mman.h>
-#include <sched.h>  // leg142: DMA event spin-wait
+#include <sched.h>
+#include <thread>  // leg156  // leg142: DMA event spin-wait
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -174,6 +175,42 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         ::close(fd);
         if (m == MAP_FAILED) { *err = "mmap " + p; return false; }
         shard_base.push_back(m);
+    }
+    if (const char* adv_env = std::getenv("Q4FADVISE")) {  // leg156: prefetch expert ranges (cold skeleton 13.6s fault-bound vs 3.1s warm)
+        auto adv_t0 = std::chrono::steady_clock::now();
+        if (adv_env[0] == '2') {  // parallel prefetch threads (madvise WILLNEED + readahead(2) measured inert; mode3=explicit reads)
+            const int NT = 4;
+            std::vector<std::thread> ths;
+            for (int tid = 0; tid < NT; ++tid) ths.emplace_back([&, tid]() {
+                std::vector<int> fds;
+                for (auto& sp : shards) fds.push_back(::open(sp.c_str(), O_RDONLY));
+                int idx = 0;
+                std::vector<char> buf(1 << 20);
+                for (auto& t : model.tensors) {
+                    if (t.name.find("_exps.") == std::string::npos || (idx++ % NT) != tid) continue;
+                    if (adv_env[1] == '3') {  // leg156 mode3: explicit parallel reads (populate cache deterministically)
+                        size_t done = 0;
+                        while (done < t.nbytes) {
+                            size_t want = std::min(buf.size(), (size_t)t.nbytes - done);
+                            ssize_t r = ::pread(fds[t.shard], buf.data(), want, (off_t)(t.file_off + done));
+                            if (r <= 0) break;
+                            done += (size_t)r;
+                        }
+                    } else ::readahead(fds[t.shard], (off_t)t.file_off, (size_t)t.nbytes);
+                }
+                for (int fd : fds) if (fd >= 0) ::close(fd);
+            });
+            for (auto& th : ths) th.join();
+        } else {
+            long ps = ::sysconf(_SC_PAGESIZE);
+            for (auto& t : model.tensors) {
+                if (t.name.find("_exps.") == std::string::npos) continue;
+                size_t off = (size_t)t.file_off & ~(size_t)(ps - 1);
+                size_t len = (size_t)t.file_off + t.nbytes - off;
+                ::madvise((char*)shard_base[t.shard] + off, len, MADV_WILLNEED);
+            }
+        }
+        if (std::getenv("Q4FADVISE_DBG")) std::fprintf(stderr, "fadvise block: %.3fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - adv_t0).count());
     }
     ctx.kernel_dir = "shaders/q4";
     int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
