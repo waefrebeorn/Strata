@@ -1025,7 +1025,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         for (int i = 0; i < 2; ++i) {  // double-buffered expert staging (leg51): max tensor sizes
             if (std::getenv("Q4PF_DMA")) {  // leg142: DMA staging needs unmapped device-local dst
                 pf_expg[i] = ctx.alloc_device(192 << 20); pf_expu[i] = ctx.alloc_device(192 << 20); pf_expd[i] = ctx.alloc_device(128 << 20);
-            } else if (std::getenv("Q4PF_STAGING")) {  // leg149: host-RAM staging heap = 2x memcpy (22 vs 11 GB/s probe); GPU reads cross PCIe (GEMM amortizes)
+            } else if (std::getenv("Q4PF_STAGING")) {  // leg149 REJECTED (102 vs 458 tok/s): staging-heap memcpy 2x faster (22 vs 11 GB/s) but GEMM reads over PCIe collapse; aperture stays
                 pf_expg[i] = ctx.alloc_staging(192 << 20); pf_expu[i] = ctx.alloc_staging(192 << 20); pf_expd[i] = ctx.alloc_staging(128 << 20);
             } else { pf_expg[i] = ctx.alloc(192 << 20); pf_expu[i] = ctx.alloc(192 << 20); pf_expd[i] = ctx.alloc(128 << 20); }
         }
