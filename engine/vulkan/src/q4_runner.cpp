@@ -166,13 +166,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -217,23 +217,34 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             }
             pool_ebg = mg; pool_ebu = mu; pool_ebd = md;
             pool_cap = budget / (mg + mu + md);
-            // leg128: pool buffers device-local (unmapped) so expert staging goes
-            // through the DMA transfer queue (pinned bounce + CmdCopyBuffer)
-            // instead of ~2.7 GB/s BAR memcpy into host-visible memory. If the
-            // driver only offers mapped memory, fall back to the memcpy path
-            // (pool_mapped gates the DMA branch in step()).
-            // MEASURED leg128: DMA staging REJECTED (16.7 vs 24.8-27.3 tok/s -
-            // event-poll serialization + extra copy outweigh BAR-memcpy cost).
-            // Pool stays mapped alloc(); DMA branch is dormant (pool_mapped).
-            pool_g = ctx.alloc(pool_cap * mg);
-            pool_u = ctx.alloc(pool_cap * mu);
-            pool_dn = ctx.alloc(pool_cap * md);
-            pool_mapped = true;
+            // leg128/133: pool staging mode. Q4STAGE_DMA=1 -> device-local pool +
+            // transfer-queue DMA with GPU event wait (Strata pattern, leg133);
+            // default -> mapped alloc + BAR memcpy (leg128: measured faster than
+            // the old host-polled DMA; leg133 retests with pre-wait overlap).
+            if (std::getenv("Q4STAGE_DMA")) {
+                pool_g = ctx.alloc_device(pool_cap * mg);
+                pool_u = ctx.alloc_device(pool_cap * mu);
+                pool_dn = ctx.alloc_device(pool_cap * md);
+                pool_mapped = pool_g.ptr != nullptr;
+                if (!pool_mapped) ctx.transfer({vk::Context::zero(pool_g, 0, 4)});  // force deferred fills now (tapes_in_flight==0 here)
+            } else {
+                pool_g = ctx.alloc(pool_cap * mg);
+                pool_u = ctx.alloc(pool_cap * mu);
+                pool_dn = ctx.alloc(pool_cap * md);
+                pool_mapped = true;
+            }
             slotidx = ctx.alloc(64);
             yofftab = ctx.alloc(64);
             slotidx2 = ctx.alloc(64);
             yofftab2 = ctx.alloc(64);
             slotidx3 = ctx.alloc(64);
+            if (std::getenv("Q4ROUTE_GPU")) {  // leg134 device-side routing tables
+                slot_table = ctx.alloc(64 * 256 * 4);
+                gpu_slotidx = ctx.alloc(64);
+                gpu_yofftab = ctx.alloc(64);
+                int32_t* st = slot_table.as<int32_t>();
+                for (int i = 0; i < 64 * 256; ++i) st[i] = -1;
+            }
             std::fprintf(stderr, "runner: expert pool cap=%zu slots (%.2f GiB budget)\n",
                          pool_cap, budget / 1073741824.0);
         }
@@ -492,7 +503,29 @@ int Runner::step(int32_t tok) {
         {   vk::Dispatch d; d.p = &pipe["moe_route"];
             d.args = {vk::Arg::B(logits), vk::Arg::B(idxbuf), vk::Arg::B(wselbuf), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
             d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-        flushsync();  // host reads idx/wsel below; experts staged before more tape
+        // leg134 Slice B: async device routing (Q4ROUTE_ASYNC). seg1 =
+        // [ffn tape..., moe_route, route_slots], seg2 = GU_full (miss slots
+        // clamped to 0, garbage overwritten by missGU/missDN in seg3).
+        // Host waits ONLY seg1's fence to read idx + stage misses while
+        // GU_full executes - no full drain between route and experts.
+        const bool async_route = slot_table.handle && std::getenv("Q4ROUTE_ASYNC") &&
+            T(blk(il, "ffn_gate_exps.weight"))->type == 16 && T(blk(il, "ffn_up_exps.weight"))->type == 16;
+        if (async_route) {
+            cur_seg = "expert";
+            {   vk::Dispatch d; d.p = &pipe["route_slots"];
+                d.args = {vk::Arg::B(idxbuf), vk::Arg::B(slot_table), vk::Arg::B(gpu_slotidx), vk::Arg::B(gpu_yofftab),
+                          vk::Arg::V((uint32_t)il), vk::Arg::V(FF), vk::Arg::V(KUSE), vk::Arg::V(NEXP)};
+                d.grid[0] = 1; d.tg[0] = 32; run1(d); }
+            flush();  // seg1
+            gemv_x(pool_g, mixed, eg, 16, NE, FF, KUSE, (uint32_t)pool_ebg, 0, 0, 0, &gpu_slotidx, &gpu_yofftab);
+            gemv_x(pool_u, mixed, eu, 16, NE, FF, KUSE, (uint32_t)pool_ebu, 0, 0, 0, &gpu_slotidx, &gpu_yofftab);
+            flush();  // seg2 = GU_full
+            if (pending.size() >= 2) {
+                size_t seg1 = pending.size() - 2;
+                (void)ctx.wait(pending[seg1].r);
+                pending.erase(pending.begin(), pending.begin() + (ptrdiff_t)seg1 + 1);
+            } else flushsync();
+        } else flushsync();  // host reads idx/wsel below; experts staged before more tape
         const auto route_t0 = std::chrono::steady_clock::now();  // GPU queue drained here: host window below is pure bubble
         cur_seg = "expert";
         {   vk::Dispatch d; d.p = &pipe["fill_zero"];  // leg84: GPU zero (host BAR memset was 33us/layer)
@@ -508,6 +541,8 @@ int Runner::step(int32_t tok) {
             const q4gguf::Tensor* td_all = T(blk(il, "ffn_down_exps.weight"));
             const size_t ebg = (size_t)tg_all->nbytes / NEXP, ebu = (size_t)tu_all->nbytes / NEXP,
                          ebd = (size_t)td_all->nbytes / NEXP;
+            const bool gpu_route = slot_table.handle && tg_all->type == 16 && tu_all->type == 16;  // leg134 Slice A (Q4ROUTE_GPU)
+            uint32_t nmiss_live = 0;  // leg134 Slice B: pool-block miss count for DN subset
             auto t0 = std::chrono::steady_clock::now();
             uint32_t slots[KUSE];
             {   // Resident pool (only expert path). Hit GEMVs are recorded and
@@ -557,11 +592,13 @@ int Runner::step(int32_t tok) {
                             slot = pool_map[victim].first;
                             pool_lru.erase(itr);
                             pool_map.erase(victim);
+                            if (slot_table.handle) slot_table.as<int32_t>()[victim] = -1;  // leg134
                         } else {
                             slot = (uint32_t)pool_map.size();
                         }
                         slots[s] = slot;
                         pool_map[key] = {slot, pool_lru.insert(pool_lru.begin(), key)};
+                        if (slot_table.handle) slot_table.as<int32_t>()[key] = (int32_t)slot;  // leg134
                         if (deferred) {
                             miss_s[nmiss] = s; miss_e[nmiss] = e; ++nmiss;
                         } else {  // tiny pool: stage now, in-order (old behavior)
@@ -586,7 +623,10 @@ int Runner::step(int32_t tok) {
                     }
                 }
                 if (prof) prof_route_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
-                if (gu_batch) batch_gu(hit_s, nhit, slotidx2, yofftab2);  // own tables: miss writes below can't race (leg87)
+                if (gu_batch && !gpu_route) batch_gu(hit_s, nhit, slotidx2, yofftab2);  // own tables: miss writes below can't race (leg87)
+                // leg134 Slice A: GPU-routed path replaces hit+miss batches with
+                // route_slots-resolved full-KUSE grouped GU, recorded after the
+                // miss-staging block below (slot_table complete by then).
                 if (nmiss) {
                     flush();  // hit GEMVs executing on GPU during miss staging below
                     static const bool dma_stage = std::getenv("Q4STAGE_DMA") != nullptr;
@@ -606,21 +646,13 @@ int Runner::step(int32_t tok) {
                             ops.push_back(vk::Context::write(pool_dn, (size_t)slot * pool_ebd,
                                 (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd));
                         }
-                        void* xev = ctx.transfer_async_slot(ops, 0);
-                        if (xev) while (!ctx.xfer_event_set(0)) sched_yield();
-                    } else if (!pool_mapped) {
-                        std::vector<vk::Context::Transfer> ops;
-                        ops.reserve((size_t)nmiss * 3);
-                        for (uint32_t m = 0; m < nmiss; ++m) {
-                            const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
-                            ops.push_back(vk::Context::write(pool_g, (size_t)slot * pool_ebg,
-                                (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg));
-                            ops.push_back(vk::Context::write(pool_u, (size_t)slot * pool_ebu,
-                                (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu));
-                            ops.push_back(vk::Context::write(pool_dn, (size_t)slot * pool_ebd,
-                                (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd));
-                        }
-                        ctx.transfer(ops);  // synchronous staged DMA (leg128 non-async path)
+                        // leg133 (Strata pattern): DMA on the transfer queue +
+                        // GPU-side event wait baked into the miss tape CB
+                        // (set_pre_wait) - host never polls; DMA overlaps the
+                        // hit GEMVs. Slot rotates per layer (reuse fence-waits
+                        // inside transfer_async_slot).
+                        void* xev = ctx.transfer_async_slot(ops, (int)(il & 7u));
+                        if (xev) ctx.set_pre_wait(xev);
                     } else for (uint32_t m = 0; m < nmiss; ++m) {
                         const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
                         std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
@@ -630,9 +662,19 @@ int Runner::step(int32_t tok) {
                         std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
                                     (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
                     }
-                    if (gu_batch) batch_gu(miss_s, nmiss, slotidx, yofftab);
-                    else for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
+                    if (gu_batch && !gpu_route) batch_gu(miss_s, nmiss, slotidx, yofftab);
+                    else if (!gpu_route) for (uint32_t m = 0; m < nmiss; ++m) record_gu(miss_s[m], slots[miss_s[m]]);
                 }
+                if (gpu_route && !async_route) {  // leg134 Slice A: device-resolved full-KUSE grouped GU
+                    vk::Dispatch d; d.p = &pipe["route_slots"];
+                    d.args = {vk::Arg::B(idxbuf), vk::Arg::B(slot_table), vk::Arg::B(gpu_slotidx), vk::Arg::B(gpu_yofftab),
+                              vk::Arg::V((uint32_t)il), vk::Arg::V(FF), vk::Arg::V(KUSE), vk::Arg::V(NEXP)};
+                    d.grid[0] = 1; d.tg[0] = 32; run1(d);
+                    gemv_x(pool_g, mixed, eg, tg_all->type, NE, FF, KUSE, (uint32_t)pool_ebg, 0, 0, 0, &gpu_slotidx, &gpu_yofftab);
+                    gemv_x(pool_u, mixed, eu, tu_all->type, NE, FF, KUSE, (uint32_t)pool_ebu, 0, 0, 0, &gpu_slotidx, &gpu_yofftab);
+                }
+                if (async_route && nmiss) batch_gu(miss_s, nmiss, slotidx, yofftab);  // leg134 Slice B: missGU overwrites clamped rows
+                nmiss_live = nmiss;
             }
             if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
@@ -640,9 +682,15 @@ int Runner::step(int32_t tok) {
                 d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
             {   // batched down-experts (leg76): one gemv_x dispatch for all
                 // KUSE slots via GPU slot table (was 8 single gemv dispatches).
-                uint32_t* sp = slotidx3.as<uint32_t>();
-                for (uint32_t s = 0; s < KUSE; ++s) sp[s] = slots[s];
-                gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, &slotidx3);
+                vk::Buffer* dn_tab = &slotidx3;
+                if (gpu_route) dn_tab = &gpu_slotidx;  // leg134 Slice A
+                else {
+                    uint32_t* sp = slotidx3.as<uint32_t>();
+                    for (uint32_t s = 0; s < KUSE; ++s) sp[s] = slots[s];
+                }
+                gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, KUSE, (uint32_t)pool_ebd, FF, 0, 0, dn_tab);
+                if (async_route && nmiss_live)  // leg134 Slice B: missDN overwrites clamped rows (slotidx/yofftab hold miss subset from batch_gu)
+                    gemv_x(pool_dn, eg, edn, td_all->type, FF, NE, nmiss_live, (uint32_t)pool_ebd, FF, 0, 0, &slotidx, &yofftab);
             }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};

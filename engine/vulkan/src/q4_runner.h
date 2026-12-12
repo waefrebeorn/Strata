@@ -40,6 +40,7 @@ struct Runner {
     // Resident expert pool (only expert path; Q4RUN_POOL_MIB sizes it): LRU slots across all layers,
     // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
     vk::Buffer pool_g, pool_u, pool_dn, slotidx, yofftab, slotidx2, yofftab2, slotidx3;  // slotidx: decode batched-down slot table (leg76); yofftab: batched GU y-offsets (leg87); *2: hit-batch tables, separate so miss-batch host writes can't race GPU hit reads; *3: dn table (same-submission race with miss batch)
+    vk::Buffer slot_table, gpu_slotidx, gpu_yofftab;  // leg134: device-side routing (slot_table[key]=slot or -1; route_slots kernel outputs)
     size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
     bool pool_mapped = true;  // leg128: false when pool buffers are device-local (DMA staging)
     std::list<uint32_t> pool_lru;  // front = MRU
