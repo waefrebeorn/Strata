@@ -63,7 +63,7 @@ int main() {
         std::memcpy(bx.ptr, x.data(), x.size() * 4);
         vk::Dispatch d; d.p = &pmv;
         d.args = {vk::Arg::B(bw), vk::Arg::B(bx), vk::Arg::B(bo), vk::Arg::V(NIN), vk::Arg::V(ROWS)};
-        d.grid[0] = (ROWS + 255) / 256; d.tg[0] = 256;
+        d.grid[0] = (ROWS + 15) / 16; d.tg[0] = 256;  // leg159: 16 rows/WG
         ctx.run({d});
         std::vector<double> want(ROWS);
         for (uint32_t r = 0; r < ROWS; ++r) {

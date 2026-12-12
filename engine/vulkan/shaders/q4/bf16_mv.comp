@@ -1,7 +1,7 @@
-// bf16_mv.comp - BF16 weight x F32 activation matvec (PLE key/value).
-// Thread per row; packed u32 loads (2 bf16 per word). value = bf16 << 16
-// reinterpreted as float. Buffers: W u16 [rows][n_in], X f32 [n_in],
-// OUT f32 [rows]. Push {n_in, rows}.
+// bf16_mv.comp - BF16 weight x F32 activation matvec (PLE key/value). leg159 rewrite.
+// q4k_mv-style mapping: 16 rows/WG256, 16 threads/row striding vec4 chunks.
+// BF16 pair unpack: bits<<16 reinterpreted (lo = word&0xFFFF, hi = word&0xFFFF0000).
+// Push {n_in, rows, xstride, ystride}; tok = WG.y (decode grid.y=1).
 #version 450
 
 layout(local_size_x = 256) in;
@@ -10,25 +10,45 @@ layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 
-layout(push_constant) uniform PC { uint n_in; uint rows; uint xstride; uint ystride; } pc;  // token=WG.y (decode grid.y=1)
+layout(push_constant) uniform PC { uint n_in; uint rows; uint xstride; uint ystride; } pc;
 
-float bf16_at(uint idx) {
-    uint word = w[idx >> 1u];
-    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
-    return uintBitsToFloat(bits << 16u);
+shared float red[256];
+
+vec4 bf16x4(uvec2 wd) {
+    return vec4(uintBitsToFloat((wd.x & 0xFFFFu) << 16u), uintBitsToFloat(wd.x & 0xFFFF0000u),
+                uintBitsToFloat((wd.y & 0xFFFFu) << 16u), uintBitsToFloat(wd.y & 0xFFFF0000u));
 }
 
 void main() {
-    const uint r = gl_GlobalInvocationID.x;
-    if (r >= pc.rows) return;
+    const uint t = gl_LocalInvocationID.x;
     const uint tok = gl_WorkGroupID.y;
-    const uint xo = tok * pc.xstride;
-    const uint base = r * pc.n_in;
+    const uint r = gl_WorkGroupID.x * 16u + (t >> 4u);
+    const uint lane = t & 15u;
+    const bool live = r < pc.rows;
     float acc = 0.0;
-    uint j = 0u;
-    for (; j + 1u < pc.n_in; j += 2u) {
-        acc += bf16_at(base + j) * x[xo + j] + bf16_at(base + j + 1u) * x[xo + j + 1u];
+    if (live) {
+        const uint xo = tok * pc.xstride;
+        const uint base = r * (pc.n_in >> 1u);  // u32 index of row start (2 bf16/word)
+        const uint n4 = pc.n_in >> 2u;          // vec4 chunks per row
+        for (uint c = lane; c < n4; c += 16u) {
+            const uvec2 wd = uvec2(w[base + (c << 1u)], w[base + (c << 1u) + 1u]);
+            acc += dot(bf16x4(wd), vec4(x[xo + (c << 2u)], x[xo + (c << 2u) + 1u],
+                                      x[xo + (c << 2u) + 2u], x[xo + (c << 2u) + 3u]));
+        }
+        for (uint j = (n4 << 2u) + lane * 2u; j < pc.n_in; j += 32u) {  // tail pairs (n_in%4)
+            const uint wd = w[base + (j >> 1u)];
+            const vec2 bv = vec2(uintBitsToFloat((wd & 0xFFFFu) << 16u), uintBitsToFloat(wd & 0xFFFF0000u));
+            acc += bv.x * x[xo + j];
+            if (j + 1u < pc.n_in) acc += bv.y * x[xo + j + 1u];
+        }
     }
-    if (j < pc.n_in) acc += bf16_at(base + j) * x[xo + j];
-    o[tok * pc.ystride + r] = acc;
+    red[t] = acc;
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (live && lane == 0u) o[tok * pc.ystride + r] = red[t] + red[t + 1u];
 }
