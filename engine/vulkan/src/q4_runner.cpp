@@ -75,7 +75,7 @@ const uint8_t* Runner::bytes(const std::string& name) const {
 }
 vk::Buffer& Runner::DW(const std::string& name) { return dev[name]; }
 vk::Buffer& Runner::DWd(const std::string& name, uint32_t type) {  // leg144
-    if (q6k_pk && type == 14) { auto it = dev_pk.find(name); if (it != dev_pk.end()) return it->second; }
+    if ((q6k_pk && type == 14) || (q5k_pk && type == 13)) { auto it = dev_pk.find(name); if (it != dev_pk.end()) return it->second; }  // leg144+151
     return dev[name];
 }
 
@@ -178,14 +178,14 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     ctx.kernel_dir = "shaders/q4";
     int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
                            "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp",
-                           "q5k_logits.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
+                           "q5k_logits.comp", "q5k_logits_pk.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
                            "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
-                           "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
+                           "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
@@ -267,6 +267,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             }
             q6k_pk = std::getenv("Q6K_PACKED") != nullptr;  // leg144
     q4idot = std::getenv("Q4IDOT") != nullptr;  // leg147
+    q5k_pk = std::getenv("Q5K_PACKED") != nullptr;  // leg151
     if (q4idot) { xq_scratch = ctx.alloc(1 << 16); xs_scratch = ctx.alloc((1 << 16) / 32 * 4); }
     const char* arena_env = std::getenv("Q4ARENA");  // leg135/136: 1=full arena, 2=hybrid pool+arena
             if (arena_env && arena_env[0] != '0') {
@@ -345,6 +346,26 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                             std::memcpy(dst + nb * 128 + bb * 64, blk + 128, 64);
                             std::memcpy(dst + nb * 192 + bb * 16, blk + 192, 16);
                             std::memcpy(dst + nb * 208 + bb * 2, blk + 208, 2);
+                        }
+                    }
+                    vk::Buffer pb = ctx.alloc(pk.size());
+                    std::memcpy(pb.ptr, pk.data(), pk.size());
+                    dev_pk[t.name] = pb;
+                }
+            }
+            if (q5k_pk && t.type == 13) {  // leg151: packed-planar Q5_K (same 176B stride); original kept for prefill GEMM head
+                const uint32_t nin = t.dims[0], nrows = t.dims[1], nb = nin / 256;
+                if (!(nb && nin % 256 == 0 && t.nbytes == (size_t)nrows * nb * 176)) q5k_pk = false;  // leg151 guard
+                else {
+                    std::vector<uint8_t> pk((size_t)nrows * nb * 176, 0);
+                    for (uint32_t r = 0; r < nrows; ++r) {
+                        for (uint32_t bb = 0; bb < nb; ++bb) {
+                            const uint8_t* blk = src + ((size_t)r * nb + bb) * 176;
+                            uint8_t* dst = &pk[((size_t)r * nb + bb) * 176];
+                            std::memcpy(dst, blk + 48, 128);          // QL
+                            std::memcpy(dst + 128, blk + 16, 32);      // QH
+                            std::memcpy(dst + 160, blk + 4, 12);       // SC
+                            std::memcpy(dst + 172, blk, 4);            // d,dmin
                         }
                     }
                     vk::Buffer pb = ctx.alloc(pk.size());
@@ -875,9 +896,9 @@ int Runner::step(int32_t tok) {
     // head
     hc_mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true);
     const uint32_t ROWS = 248320;
-    const uint32_t tiles = (ROWS + 7) / 8;
-    {   vk::Dispatch d; d.p = &pipe["q5k_logits"];
-        d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(mixed), vk::Arg::B(pval), vk::Arg::B(pidx),
+    const uint32_t tiles = q5k_pk ? (ROWS + 15) / 16 : (ROWS + 7) / 8;  // leg151
+    {   vk::Dispatch d; d.p = &pipe[q5k_pk ? "q5k_logits_pk" : "q5k_logits"];
+        d.args = {vk::Arg::B(DWd("output.weight", 13)), vk::Arg::B(mixed), vk::Arg::B(pval), vk::Arg::B(pidx),
                   vk::Arg::V(NE), vk::Arg::V(ROWS)};
         d.grid[0] = tiles; d.tg[0] = 256; run1(d); }
     {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
@@ -1423,11 +1444,11 @@ int Runner::prefill(const int32_t* toks, int M_) {
             std::fprintf(stderr, "pftrace head tok%u mixed0=%g mixed1=%g\n", t, mx[(size_t)t * NE], mx[(size_t)t * NE + 1]);
     }
     const uint32_t ROWS = 248320;
-    const uint32_t tiles = (ROWS + 7) / 8;
+    const uint32_t tiles = q5k_pk ? (ROWS + 15) / 16 : (ROWS + 7) / 8;  // leg151
     if (std::getenv("PF_GEMV")) {  // exact head for the bit-exact gate pass (leg54)
         for (uint32_t t = 0; t < M; ++t) {
-            {   vk::Dispatch d; d.p = &pipe["q5k_logits"];
-                d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
+            {   vk::Dispatch d; d.p = &pipe[q5k_pk ? "q5k_logits_pk" : "q5k_logits"];
+                d.args = {vk::Arg::B(DWd("output.weight", 13)), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
                           vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
                 d.grid[0] = tiles; d.tg[0] = 256; run1(d); }
             {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];

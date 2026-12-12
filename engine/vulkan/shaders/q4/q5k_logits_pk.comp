@@ -1,0 +1,112 @@
+// q5k_logits_pk.comp - leg151: packed-planar Q5_K unembed (float-exact math,
+// 16 rows/WG like q4k_mv). Packed block (176B, same stride as source):
+//   [QL 128B @0][QH 32B @128][SC 12B @160][d fp16 @172][dmin fp16 @174]
+// Outputs per-tile (value,index) argmax partials; ties -> lowest index.
+// Push {D, rows}; token = WG.z; toi = WG.z*((rows+15)>>4)+WG.x.
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer PVAL { float pval[]; };
+layout(set = 0, binding = 3) writeonly buffer PIDX { uint pidx[]; };
+layout(push_constant) uniform PC { uint D; uint rows; } pc;
+
+shared float red[256];
+shared float sval[16];
+shared uint sidx[16];
+
+float word_dot(uint wq, uint wh, uint xi, uint h, uint is, float d1, float m1v) {
+    const uint qp = h == 0u ? (wq & 0x0F0F0F0Fu) : ((wq >> 4u) & 0x0F0F0F0Fu);
+    const uint bb = (wh >> is) & 0x01010101u;
+    const vec4 qf = vec4(float(qp & 0xFu), float((qp >> 8u) & 0xFu),
+                         float((qp >> 16u) & 0xFu), float((qp >> 24u) & 0xFu))
+                  + 16.0 * vec4(float(bb & 1u), float((bb >> 8u) & 1u),
+                                float((bb >> 16u) & 1u), float((bb >> 24u) & 1u));
+    const vec4 xf = vec4(x[xi], x[xi + 1u], x[xi + 2u], x[xi + 3u]);
+    return dot(qf * d1 - vec4(m1v), xf);
+}
+
+uint scbyte(uint hw0, uint hw1, uint hw2, uint k) {
+    return k < 4u ? ((hw0 >> (k * 8u)) & 0xFFu) : k < 8u ? ((hw1 >> ((k - 4u) * 8u)) & 0xFFu) : ((hw2 >> ((k - 8u) * 8u)) & 0xFFu);
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint grp = t >> 4u;
+    const uint itid = t & 15u;
+    const uint row = gl_WorkGroupID.x * 16u + grp;
+    const bool live = row < pc.rows;
+    const uint nb = pc.D / 256u;
+    const uint base = live ? row * nb * 176u : 0u;
+    const uint g = itid >> 2u;
+    const uint h = (itid >> 1u) & 1u;
+    const uint bh = itid & 1u;
+    const uint is = 2u * g + h;
+    const uint xo = gl_WorkGroupID.z * pc.D;
+    float acc = 0.0;
+    if (live) {
+        for (uint b = 0u; b < nb; ++b) {
+            const uint blk = base + b * 176u;
+            const uvec4 hv = w4[(blk + 160u) >> 4u];
+            const float d = unpackHalf2x16(hv.w & 0xFFFFu).x;
+            const float dmin = unpackHalf2x16((hv.w >> 16u) & 0xFFFFu).x;
+            uint s1, m1;
+            if (is < 4u) {
+                s1 = scbyte(hv.x, hv.y, hv.z, is) & 63u;
+                m1 = scbyte(hv.x, hv.y, hv.z, is + 4u) & 63u;
+            } else {
+                s1 = (scbyte(hv.x, hv.y, hv.z, is + 4u) & 0xFu) | ((scbyte(hv.x, hv.y, hv.z, is - 4u) >> 6u) << 4u);
+                m1 = (scbyte(hv.x, hv.y, hv.z, is + 4u) >> 4u) | ((scbyte(hv.x, hv.y, hv.z, is) >> 6u) << 4u);
+            }
+            const float d1 = d * float(s1);
+            const float m1v = dmin * float(m1);
+            const uint c = is >> 1u;
+            const uvec4 qw = w4[(blk + c * 32u + bh * 16u) >> 4u];
+            const uvec4 qhw = w4[(blk + 128u + bh * 16u) >> 4u];
+            const uint xoff = xo + b * 256u + is * 32u + bh * 16u;
+            acc += word_dot(qw.x, qhw.x, xoff + 0u, h, is, d1, m1v);
+            acc += word_dot(qw.y, qhw.y, xoff + 4u, h, is, d1, m1v);
+            acc += word_dot(qw.z, qhw.z, xoff + 8u, h, is, d1, m1v);
+            acc += word_dot(qw.w, qhw.w, xoff + 12u, h, is, d1, m1v);
+        }
+    }
+    red[t] = acc;
+    barrier();
+    if (itid < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (itid < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (itid < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (itid == 0u) {
+        sval[grp] = live ? red[t] + red[t + 1u] : -1e30;
+        sidx[grp] = row;
+    }
+    barrier();
+    if (t < 8u) {
+        if (sval[t + 8u] > sval[t] || (sval[t + 8u] == sval[t] && sidx[t + 8u] < sidx[t])) {
+            sval[t] = sval[t + 8u]; sidx[t] = sidx[t + 8u];
+        }
+    }
+    barrier();
+    if (t < 4u) {
+        if (sval[t + 4u] > sval[t] || (sval[t + 4u] == sval[t] && sidx[t + 4u] < sidx[t])) {
+            sval[t] = sval[t + 4u]; sidx[t] = sidx[t + 4u];
+        }
+    }
+    barrier();
+    if (t < 2u) {
+        if (sval[t + 2u] > sval[t] || (sval[t + 2u] == sval[t] && sidx[t + 2u] < sidx[t])) {
+            sval[t] = sval[t + 2u]; sidx[t] = sidx[t + 2u];
+        }
+    }
+    barrier();
+    if (t == 0u) {
+        if (sval[1] > sval[0] || (sval[1] == sval[0] && sidx[1] < sidx[0])) {
+            sval[0] = sval[1]; sidx[0] = sidx[1];
+        }
+        const uint toi = gl_WorkGroupID.z * ((pc.rows + 15u) >> 4u) + gl_WorkGroupID.x;
+        pval[toi] = sval[0];
+        pidx[toi] = sidx[0];
+    }
+}

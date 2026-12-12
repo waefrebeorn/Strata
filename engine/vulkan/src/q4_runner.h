@@ -29,6 +29,7 @@ struct Runner {
     std::unordered_map<std::string, vk::Buffer> dev_pk;  // leg144: planar-repacked Q6_K copies (decode)
     bool q6k_pk = false;  // leg144: Q6K_PACKED env
     bool q4idot = false;  // leg147: Q4IDOT env (int8-act Q4_K decode MV)
+    bool q5k_pk = false;  // leg151 REJECTED (81.6 vs 77.6ms logits): packed-planar Q5_K slower than warp-per-row incumbent; env-gated off
     vk::Buffer xq_scratch, xs_scratch;  // leg147 activation quantize scratch
     std::unordered_map<std::string, vk::Pipeline> pipe;
     int nlay = 40;
