@@ -426,6 +426,12 @@ Context::Context() : impl_(new Impl) {
     VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR idpf{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR};
     idpf.pNext = f2.pNext; f2.pNext = &idpf;
+    // 16-bit storage (storageBuffer16BitAccess): NOT in Vulkan11/12Features -
+    // without chaining it, float16_t SSBO loads are undefined (leg125 PD probe
+    // failed parity; int8 worked because f12 carries storageBuffer8BitAccess).
+    VkPhysicalDevice16BitStorageFeatures f16s{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    f16s.pNext = f2.pNext; f2.pNext = &f16s;
     vkGetPhysicalDeviceFeatures2(i.phys, &f2);
     // The chain now holds every feature the device offers and is enabled as is
     // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
