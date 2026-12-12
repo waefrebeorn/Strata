@@ -286,7 +286,7 @@ const uint KSIGNS[32] = uint[32](
         0xf37271f0u,0x77f6f574u,0x7bfaf978u,0xff7e7dfcu
 );
 
-shared uint gridLO[512]; shared uint gridHI[512];
+shared uvec2 grid2[512];
 shared uint kstab[32];
 shared float dg[2][2][128];
 shared int8_t bscr[9216];  // per-WG dequant tile in shared (leg72)
@@ -321,7 +321,7 @@ void main() {
     const uint gxmax = (pc.N + 127u) >> 7u;
     const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
     const uint wbase = grp_e * pc.N * nb * 74u;
-    for (uint i = t; i < 512u; i += 256u) { gridLO[i] = IQ2XS_GRID_LO[i]; gridHI[i] = IQ2XS_GRID_HI[i]; }
+    for (uint i = t; i < 512u; i += 256u) { grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]); }
     if (t < 32u) kstab[t] = KSIGNS[t];
     barrier();
     float accr[8];
@@ -347,8 +347,8 @@ void main() {
                 const uint sa2 = qa >> 9u, sbx = qb >> 9u;
                 const uint sga = sa2 ^ ((uint(bitCount(sa2)) & 1u) << 7u); // leg116 popcnt signs
                 const uint sgb = sbx ^ ((uint(bitCount(sbx)) & 1u) << 7u);
-                const uint gloa = gridLO[qa & 511u], ghia = gridHI[qa & 511u];
-                const uint glob = gridLO[qb & 511u], ghib = gridHI[qb & 511u];
+                const uvec2 ga2 = grid2[qa & 511u]; const uint gloa = ga2.x, ghia = ga2.y; // leg118
+                const uvec2 gb2 = grid2[qb & 511u]; const uint glob = gb2.x, ghib = gb2.y;
                 for (uint jj = 0u; jj < 8u; ++jj) {
                     const uint gw = jj < 4u ? gloa : ghia;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
