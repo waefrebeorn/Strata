@@ -1,0 +1,50 @@
+// iq4nl_embed.comp - token embedding row lookup (IQ4_NL) for Qwen4.
+// One workgroup (256 threads) per token; thread strides elements of the row.
+// IQ4_NL block = 18 bytes / 32 elems: d(fp16) + qs[16]; y[j]=d*KV[qs[j]&15],
+// y[j+16]=d*KV[qs[j]>>4]. KV = ggml kvalues_iq4nl. Buffers: EMBD(uint IQ4_NL
+// rows), IDS(uint token ids), Y(f32 [ntok][D]). Push {D, stride_bytes}.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable  // leg163: 64-bit table offsets
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EMBD { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer IDS { uint ids[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { vec4 y4[]; };  // leg101 vec4 groups
+
+layout(push_constant) uniform PC { uint D; uint row_bytes; uint chunk; uint chunk_rows; } pc;  // leg163: per-chunk dispatch (table > maxStorageBufferRange)
+
+const int KV[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+uint byte_at(uint idx) {
+    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+float half_at(uint64_t byte_idx) {
+    uint word = (w[uint(byte_idx >> 2u)] >> (uint(byte_idx & 3u) * 8u)) & 0xFFFFu;
+    return unpackHalf2x16(word).x;
+}
+
+void main() {
+    const uint tok = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint row = ids[tok];
+    if (row < pc.chunk * pc.chunk_rows || row >= (pc.chunk + 1u) * pc.chunk_rows) return;  // leg163: another chunk's row
+    const uint64_t base = uint64_t(row - pc.chunk * pc.chunk_rows) * uint64_t(pc.row_bytes);  // chunk-local offset
+    const uint ybase = tok * pc.D;
+    for (uint e4 = tid; e4 < (pc.D >> 2u); e4 += 256u) {
+        const uint e = e4 * 4u;
+        const uint64_t blk = base + uint64_t(e >> 5u) * 18u;
+        const float d = half_at(blk);
+        const uint j = e & 31u;
+        const uint64_t aw = blk + 2u + (j & 15u);
+        uint qw = w[uint(aw >> 2u)] >> (uint(aw & 3u) * 8u);
+        if ((aw & 3u) != 0u) qw |= w[uint(aw >> 2u) + 1u] << (32u - uint(aw & 3u) * 8u);
+        vec4 outv;
+        for (uint e2 = 0u; e2 < 4u; ++e2) {
+            const uint qb = (qw >> (e2 * 8u)) & 0xFFu;
+            const uint code = (j < 16u) ? (qb & 0xFu) : (qb >> 4u);
+            outv[e2] = d * float(KV[code]);
+        }
+        y4[(ybase >> 2u) + e4] = outv;
+    }
+}

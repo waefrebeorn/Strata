@@ -220,13 +220,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp"});
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed"};
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -329,6 +329,25 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                 }
                 arena_on = ok && arena_env[0] != '2';
                 arena_hybrid = ok && arena_env[0] == '2';
+                graph_mode = arena_on && std::getenv("Q4GRAPH") != nullptr && std::getenv("Q4ROUTE_GPU") == nullptr;  // leg163
+                if (std::getenv("Q4GRAPH") != nullptr && !arena_on)
+                    std::fprintf(stderr, "runner: Q4GRAPH needs full arena (Q4ARENA=1) - graph off\n");
+                if (graph_mode) {
+                    pos_buf = ctx.alloc(16); ple_rows_buf = ctx.alloc(64);
+                    const q4gguf::Tensor* tt2 = T("per_layer_token_embd.weight");  // leg163: 150M-row table stays host-resident in <=1.2GiB chunks (single SSBO binding > maxStorageBufferRange reads garbage); GPU reads rows over PCIe
+                    const size_t rowb2 = (size_t)(tt2->dims[0] / 32) * 18;
+                    const uint32_t chunk_rows = 1u << 24;  // x72B = 1.21 GiB per chunk
+                    const uint64_t nch = (tt2->nbytes / rowb2 + chunk_rows - 1) / chunk_rows;
+                    const uint8_t* tbl2 = (const uint8_t*)shard_base[tt2->shard] + tt2->file_off;
+                    for (uint64_t ci = 0; ci < nch; ++ci) {
+                        const size_t coff = (size_t)ci * chunk_rows * rowb2;
+                        const size_t clen = std::min(tt2->nbytes - coff, (size_t)chunk_rows * rowb2);
+                        vk::Buffer cb = ctx.alloc_staging(clen);
+                        std::memcpy(cb.ptr, tbl2 + coff, clen);
+                        ple_chunks.push_back(cb);
+                    }
+                    std::fprintf(stderr, "runner: graph mode on (persistent token tape, PLE table %.2f GiB in %llu host chunks)\n", tt2->nbytes / 1073741824.0, (unsigned long long)nch);
+                }
                 if (arena_hybrid) { cold_stab = ctx.alloc(64); cold_ytab = ctx.alloc(64); cold_ytab_dn = ctx.alloc(64); }
                 if (!ok) {  // leg135: free partial arena (quota exhaustion must not poison pool tiers)
                     for (int il2 = 0; il2 < nlay; ++il2) {
@@ -464,7 +483,31 @@ void Runner::reset_state() {
     std::memset(ple_hist.ptr, 0, ple_hist.bytes);
 }
 
-int Runner::step(int32_t tok) {
+int Runner::replay_step(int32_t tok) {  // leg163: update per-token inputs, replay persistent tape
+    *idbuf.as<uint32_t>() = (uint32_t)tok;
+    *pos_buf.as<uint32_t>() = pos;
+    ctx.submit(graph_rec);
+    ctx.wait_keep(graph_rec);
+    ++pos;
+    return nlay == 40 ? (int)outidx.as<uint32_t>()[0] : -1;
+}
+int Runner::step(int32_t tok) {  // leg163 wrapper
+    if (!graph_mode) return step_impl(tok);
+    if (!graph_ready) {
+        const uint32_t pos0 = pos;
+        recording_graph = true;
+        step_impl(tok);  // records into tape; pos++ inside accounts this token
+        recording_graph = false;
+        const size_t nd = tape.size();
+        graph_rec = ctx.record_graph(tape, tape.size(), true);
+        tape.clear();
+        graph_ready = true;
+        pos = pos0;
+        std::fprintf(stderr, "runner: graph recorded (%zu dispatches, persistent)\n", nd);
+    }
+    return replay_step(tok);
+}
+int Runner::step_impl(int32_t tok) {
     cur_seg = "embed";
     // embed broadcast
     {
@@ -474,11 +517,17 @@ int Runner::step(int32_t tok) {
         d.args = {vk::Arg::B(DW("token_embd.weight")), vk::Arg::B(idbuf), vk::Arg::B(emb1),
                   vk::Arg::V(NE), vk::Arg::V((uint32_t)(te->nbytes / te->dims[1]))};
         d.grid[0] = 1; d.tg[0] = 256; run1(d);
+        if (graph_mode) {  // leg163: broadcast on GPU (tape-safe, no host readback)
+            vk::Dispatch d2; d2.p = &pipe["stream_bcast"];
+            d2.args = {vk::Arg::B(emb1), vk::Arg::B(streams), vk::Arg::V(NE)};
+            d2.grid[0] = 1; d2.grid[1] = HC; d2.tg[0] = 256; run1(d2);
+        } else {
         flushsync();  // host reads emb1 below
         float* st = streams.as<float>(); const float* e = emb1.as<float>();
         for (uint32_t s = 0; s < HC; ++s) std::memcpy(st + (size_t)s * NE, e, NE * 4);
         if (std::getenv("Q4RUN_TRACE"))
             std::fprintf(stderr, "trace embed: emb[0..3]=%g %g %g %g streams[0]=%g\n", e[0], e[1], e[2], e[3], st[0]);
+        }  // leg163 non-graph
     }
 
     for (int il = 0; il < nlay; ++il) {
@@ -486,7 +535,21 @@ int Runner::step(int32_t tok) {
         const bool is_attn = (il % 4 == 3);
         if (il == 1 && !std::getenv("Q4RUN_NOPLE")) {
             // PLE (CPU-tool semantics: empty predecessor history)
-            static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
+                        if (graph_mode) {  // leg163: hash + row decode on GPU
+                vk::Dispatch d; d.p = &pipe["ple_rows"];
+                d.args = {vk::Arg::B(idbuf), vk::Arg::B(ple_rows_buf)};
+                d.grid[0] = 1; d.tg[0] = 256; run1(d);
+                const q4gguf::Tensor* tt = T("per_layer_token_embd.weight");
+                const uint32_t rowb3 = (tt->dims[0] / 32) * 18;
+                const uint32_t chunk_rows3 = 1u << 24;
+                for (uint32_t ci = 0; ci < ple_chunks.size(); ++ci) {  // leg163: one dispatch per table chunk (row filter in kernel)
+                    vk::Dispatch d2; d2.p = &pipe["ple_embed"];
+                    d2.args = {vk::Arg::B(ple_chunks[ci]), vk::Arg::B(ple_rows_buf), vk::Arg::B(ple_emb),
+                               vk::Arg::V(128u), vk::Arg::V(rowb3), vk::Arg::V(ci), vk::Arg::V(chunk_rows3)};
+                    d2.grid[0] = 16; d2.tg[0] = 256; run1(d2);
+                }
+            } else {
+static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
             static const int64_t VOC[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141,
                                             10000169, 10000189, 10000223, 10000229, 10000247, 10000253,
                                             10000261, 10000271, 10000303, 10000339};
@@ -514,6 +577,7 @@ int Runner::step(int32_t tok) {
                 for (int h = 0; h < 16; ++h) std::fprintf(stderr, " %lld", (long long)rows16[h]);
                 std::fprintf(stderr, "\ntrace ple emb[0..3]=%g %g %g %g emb128=%g\n", pe[0], pe[1], pe[2], pe[3], pe[128]);
             }
+                        }  // leg163 non-graph PLE host decode
             gemv(DW("blk.1.ple_key.weight"), ple_emb, ple_key, 30, 2048, HID);
             gemv(DW("blk.1.ple_value.weight"), ple_emb, ple_val, 30, 2048, NE);
             auto gn = [&](const vk::Buffer& X, const std::string& wname, const vk::Buffer& Y) {
@@ -535,10 +599,21 @@ int Runner::step(int32_t tok) {
                           vk::Arg::B(ple_gated), vk::Arg::B(streams), vk::Arg::V(HID), vk::Arg::V(4u),
                           vk::Arg::V(3u), vk::Arg::V(9u)};
                 d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
+            if (graph_mode) {  // leg163: slot shift on GPU, after ple_conv in tape order. ASCENDING slot order replicates memmove (each read of slot s+1 precedes any write to it); descending cascades values down all slots in one shift.
+                for (uint32_t sl = 1; sl <= 8; ++sl) {
+                    vk::Dispatch d; d.p = &pipe["ple_shift"];
+                    d.args = {vk::Arg::B(ple_hist), vk::Arg::B(ple_nrm), vk::Arg::V(HID), vk::Arg::V(sl), vk::Arg::V(0u)};
+                    d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d);
+                }
+                vk::Dispatch d; d.p = &pipe["ple_shift"];
+                d.args = {vk::Arg::B(ple_hist), vk::Arg::B(ple_nrm), vk::Arg::V(HID), vk::Arg::V(0u), vk::Arg::V(1u)};
+                d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d);
+            } else {
             flushsync();  // ple_conv (in tape) reads ple_hist; host shifts it below
             float* hist = ple_hist.as<float>();
             std::memmove(hist, hist + HID, 8 * HID * 4);
             std::memcpy(hist + 8 * HID, ple_nrm.as<float>(), HID * 4);
+            }  // leg163 non-graph
             if (std::getenv("Q4RUN_TRACE")) {
                 const float* st2 = streams.as<float>();
                 const float* g4 = ple_gate4.as<float>();
@@ -605,9 +680,16 @@ int Runner::step(int32_t tok) {
                 d.args = {vk::Arg::B(qg), vk::Arg::B(qq), vk::Arg::B(gtbuf), vk::Arg::V(NH), vk::Arg::V(HD)};
                 d.grid[0] = (NH * HD + 255) / 256; d.tg[0] = 256; run1(d); }
             auto rope = [&](const char* wname, const vk::Buffer& V, uint32_t heads) {
-                vk::Dispatch d; d.p = &pipe["qsa_rope_norm"];
-                d.args = {vk::Arg::B(V), vk::Arg::B(DW(blk(il, wname))), vk::Arg::V(heads), vk::Arg::V(HD),
-                          vk::Arg::V(ROPE_DIM), vk::Arg::V(pos), vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS)};
+                vk::Dispatch d;
+                if (graph_mode) {  // leg163: pos from SSBO
+                    d.p = &pipe["qsa_rope_norm_g"];
+                    d.args = {vk::Arg::B(V), vk::Arg::B(DW(blk(il, wname))), vk::Arg::V(heads), vk::Arg::V(HD),
+                              vk::Arg::V(ROPE_DIM), vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS), vk::Arg::B(pos_buf)};
+                } else {
+                    d.p = &pipe["qsa_rope_norm"];
+                    d.args = {vk::Arg::B(V), vk::Arg::B(DW(blk(il, wname))), vk::Arg::V(heads), vk::Arg::V(HD),
+                              vk::Arg::V(ROPE_DIM), vk::Arg::V(pos), vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS)};
+                }
                 d.grid[0] = heads; d.tg[0] = 256; run1(d);
             };
             rope("attn_q_norm.weight", qq, NH);
@@ -616,14 +698,16 @@ int Runner::step(int32_t tok) {
             rope("attn_k_norm.weight", kbuf, NKV);
             const q4gguf::Tensor* tv = T(blk(il, "attn_v.weight"));
             gemv_d(DWd(blk(il, "attn_v.weight"), tv->type), mixed, vbuf, tv->type, NE, NKV * HD);
-            {   vk::Dispatch d; d.p = &pipe["kv_store"];
+            {   vk::Dispatch d; d.p = &pipe[graph_mode ? "kv_store_g" : "kv_store"];
                 d.args = {vk::Arg::B(kbuf), vk::Arg::B(vbuf), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
-                          vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(pos)};
+                          vk::Arg::V(NKV), vk::Arg::V(HD)};
+                if (graph_mode) d.args.push_back(vk::Arg::B(pos_buf)); else d.args.push_back(vk::Arg::V(pos));
                 d.grid[0] = (NKV * HD + 255) / 256; d.tg[0] = 256; run1(d); }
-            {   vk::Dispatch d; d.p = &pipe["qsa_attn"];
+            {   vk::Dispatch d; d.p = &pipe[graph_mode ? "qsa_attn_g" : "qsa_attn"];
                 d.args = {vk::Arg::B(qq), vk::Arg::B(gtbuf), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
-                          vk::Arg::B(attnout), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(pos),
-                          vk::Arg::V(1.0f / 16.0f)};
+                          vk::Arg::B(attnout), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD)};
+                if (graph_mode) { d.args.push_back(vk::Arg::V(1.0f / 16.0f)); d.args.push_back(vk::Arg::B(pos_buf)); }
+                else { d.args.push_back(vk::Arg::V(pos)); d.args.push_back(vk::Arg::V(1.0f / 16.0f)); }
                 d.grid[0] = NH; d.tg[0] = 256; run1(d); }
             const q4gguf::Tensor* to = T(blk(il, "attn_output.weight"));
             gemv_d(DWd(blk(il, "attn_output.weight"), to->type), attnout, block, to->type, NH * HD, NE);

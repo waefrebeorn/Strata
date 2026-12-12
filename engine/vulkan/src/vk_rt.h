@@ -281,7 +281,7 @@ public:
         uint64_t epoch = 0;
     };
     bool fresh(const Recorded& r) const;
-    Recorded record_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1);
+    Recorded record_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1, bool persistent = false);  // leg163: persistent CBs replay via submit+wait_keep
     void submit(Recorded& r);
     double wait(Recorded& r);
     double wait_keep(Recorded& r);  // WuBu: wait without discarding the CB (persistent tapes)

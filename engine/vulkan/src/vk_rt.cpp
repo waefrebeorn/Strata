@@ -3036,7 +3036,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     return wait(r);
 }
 
-Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t count) {
+Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t count, bool persistent) {  // leg163
     Impl& i = *impl_;
     if (count == (size_t)-1 || count > ds.size()) count = ds.size();
     Recorded rec;
@@ -3049,7 +3049,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
     cai.commandBufferCount = 1;
     vk_check(vkAllocateCommandBuffers(i.dev, &cai, &cb), "vkAllocateCommandBuffers");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bi.flags = persistent ? 0u : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;  // leg163: persistent CBs resumittable
     vkBeginCommandBuffer(cb, &bi);
 
     // WuBu Stage C: consumer CB waits the async-copy event up front.

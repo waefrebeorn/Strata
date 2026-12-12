@@ -1,0 +1,26 @@
+// ple_rows.comp - leg163 graph: PLE row hash on GPU (host twin in q4_runner step()).
+// thread h (0..15): rows16[h] from token id (ids[0]) with ctx {tok, EOS, EOS}.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer IDS { uint ids[]; };
+layout(set = 0, binding = 1) writeonly buffer ROWS { uint rows[]; };
+
+const uint MLO[3] = uint[3](3943618441u, 36765493u, 4142611367u);
+const uint MHI[3] = uint[3](5518u, 4682u, 1874u);
+const uint VOC[16] = uint[16](10000019u, 10000079u, 10000103u, 10000121u, 10000139u, 10000141u, 10000169u, 10000189u, 10000223u, 10000229u, 10000247u, 10000253u, 10000261u, 10000271u, 10000303u, 10000339u);
+const uint OFF[16] = uint[16](0u, 10000019u, 20000098u, 30000201u, 40000322u, 50000461u, 60000602u, 70000771u, 80000960u, 90001183u, 100001412u, 110001659u, 120001912u, 130002173u, 140002444u, 150002747u);
+
+void main() {
+    const uint h = gl_LocalInvocationIndex;
+    if (h >= 16u) return;
+    const int64_t tok = int64_t(int(ids[0]));
+    const int64_t EOS = 248044;
+    uint64_t m2 = uint64_t(tok) * ((uint64_t(MHI[0]) << 32) | uint64_t(MLO[0]));
+    m2 ^= uint64_t(EOS) * ((uint64_t(MHI[1]) << 32) | uint64_t(MLO[1]));
+    uint64_t m3 = m2 ^ (uint64_t(EOS) * ((uint64_t(MHI[2]) << 32) | uint64_t(MLO[2])));
+    const uint64_t mixed = (h < 8u) ? m2 : m3;
+    rows[h] = uint(mixed % uint64_t(VOC[h])) + OFF[h];
+}

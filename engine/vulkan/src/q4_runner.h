@@ -49,6 +49,10 @@ struct Runner {
     std::vector<vk::Buffer> arena_g, arena_u, arena_dn;  // leg135: zero-copy host-RAM expert arena (per layer)
     vk::Buffer yoff_const;  // leg135: constant s*FF y-offsets for arena GU
     bool arena_on = false;
+    bool graph_mode = false, recording_graph = false, graph_ready = false;  // leg163: token-graph replay (Q4GRAPH+full arena)
+    vk::Buffer pos_buf, ple_rows_buf;  // leg163
+    std::vector<vk::Buffer> ple_chunks;  // leg163: PLE table chunks (host-mapped, <=1.2GiB each; single binding would exceed maxStorageBufferRange)
+    vk::Context::Recorded graph_rec;
     bool arena_hybrid = false;  // leg136: pool hits from VRAM tier, cold misses read arena (admit on 2nd sight)
     vk::Buffer cold_stab, cold_ytab;  // leg136: cold subset tables (dedicated - tape races)
     vk::Buffer cold_ytab_dn;  // leg136 fix: DN YOFF is element offset -> s*NE (GU tab is s*FF; sharing it corrupted DN rows)
@@ -68,6 +72,8 @@ struct Runner {
     void reset_state();  // zero conv/delta/KV/PLE histories, pos=0 (ladder tests)
     // One decode token. Returns next-token id when nlay==40, else -1.
     int step(int32_t tok);
+    int step_impl(int32_t tok);  // leg163: raw step body (graph recording target)
+    int replay_step(int32_t tok);  // leg163: persistent-tape replay
     // Prefill M tokens (leg44): dense projections via int8 coopmat GEMMs over
     // [M] token-major buffers; recurrent/expert parts replayed per token in
     // tape order (chunked scans land in later legs). Advances pos by M.
@@ -128,6 +134,7 @@ private:
     uint32_t pf_M = 0;
     void run1(vk::Dispatch& d) { tape.push_back(d); }
     void flush() {
+        if (recording_graph) return;  // leg163: tape accumulates for persistent record
         if (tape.empty()) return;
         auto t0 = std::chrono::steady_clock::now();
         vk::Context::Recorded r = ctx.record_graph(tape);

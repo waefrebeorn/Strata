@@ -1,0 +1,19 @@
+// ple_shift.comp - leg163 graph: PLE history slot shift (host memmove twin).
+// Push {HID, slot, append}: append=1 -> hist[8*HID..9*HID)=NEW[0..HID);
+// else hist[(slot-1)*HID..slot*HID) = hist[slot*HID..(slot+1)*HID), slot in 1..8.
+// Runner issues slots 8..1 descending (disjoint ranges, race-free) then append.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer HIST { float hist[]; };
+layout(set = 0, binding = 1) readonly buffer NEWV { float nv[]; };
+
+layout(push_constant) uniform PC { uint hid; uint slot; uint append; } pc;
+
+void main() {
+    const uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.hid) return;
+    if (pc.append != 0u) hist[8u * pc.hid + g] = nv[g];
+    else hist[(pc.slot - 1u) * pc.hid + g] = hist[pc.slot * pc.hid + g];
+}
