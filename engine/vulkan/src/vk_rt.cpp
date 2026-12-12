@@ -2559,7 +2559,12 @@ void* Context::transfer_async_slot(const std::vector<Transfer>& ops, int slot_id
     }
     if (staged > slot.stage.bytes) {
         if (slot.stage.handle) free(slot.stage);
-        slot.stage = staged ? alloc(staged) : Buffer{};
+        // leg128: over-allocate the stage so later grows (which free() while a
+        // graphics tape is in flight -> fatal) do not happen for realistic
+        // staging sizes; was alloc(staged) causing realloc aborts on growth.
+        // alloc_staging (host RAM), not alloc (BAR): memcpy into a BAR stage
+        // runs at ~2.7 GB/s and defeats the DMA path entirely.
+        slot.stage = staged ? alloc_staging(std::max(staged, size_t(16 << 20))) : Buffer{};
     }
     const Buffer& stage = slot.stage;
     auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {

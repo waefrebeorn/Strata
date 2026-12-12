@@ -41,6 +41,7 @@ struct Runner {
     // per-kind arrays [cap][kind expert bytes]. Key = layer*256+expert.
     vk::Buffer pool_g, pool_u, pool_dn, slotidx, yofftab, slotidx2, yofftab2, slotidx3;  // slotidx: decode batched-down slot table (leg76); yofftab: batched GU y-offsets (leg87); *2: hit-batch tables, separate so miss-batch host writes can't race GPU hit reads; *3: dn table (same-submission race with miss batch)
     size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
+    bool pool_mapped = true;  // leg128: false when pool buffers are device-local (DMA staging)
     std::list<uint32_t> pool_lru;  // front = MRU
     std::unordered_map<uint32_t, std::pair<uint32_t, std::list<uint32_t>::iterator>> pool_map;
     uint64_t pool_hits = 0, pool_miss = 0;

@@ -217,9 +217,18 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             }
             pool_ebg = mg; pool_ebu = mu; pool_ebd = md;
             pool_cap = budget / (mg + mu + md);
+            // leg128: pool buffers device-local (unmapped) so expert staging goes
+            // through the DMA transfer queue (pinned bounce + CmdCopyBuffer)
+            // instead of ~2.7 GB/s BAR memcpy into host-visible memory. If the
+            // driver only offers mapped memory, fall back to the memcpy path
+            // (pool_mapped gates the DMA branch in step()).
+            // MEASURED leg128: DMA staging REJECTED (16.7 vs 24.8-27.3 tok/s -
+            // event-poll serialization + extra copy outweigh BAR-memcpy cost).
+            // Pool stays mapped alloc(); DMA branch is dormant (pool_mapped).
             pool_g = ctx.alloc(pool_cap * mg);
             pool_u = ctx.alloc(pool_cap * mu);
             pool_dn = ctx.alloc(pool_cap * md);
+            pool_mapped = true;
             slotidx = ctx.alloc(64);
             yofftab = ctx.alloc(64);
             slotidx2 = ctx.alloc(64);
@@ -556,12 +565,22 @@ int Runner::step(int32_t tok) {
                         if (deferred) {
                             miss_s[nmiss] = s; miss_e[nmiss] = e; ++nmiss;
                         } else {  // tiny pool: stage now, in-order (old behavior)
+                            if (!pool_mapped) {
+                                ctx.transfer({
+                                    vk::Context::write(pool_g, (size_t)slot * pool_ebg,
+                                        (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg),
+                                    vk::Context::write(pool_u, (size_t)slot * pool_ebu,
+                                        (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu),
+                                    vk::Context::write(pool_dn, (size_t)slot * pool_ebd,
+                                        (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd)});
+                            } else {
                             std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
                                         (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
                             std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
                                         (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
                             std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
                                         (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
+                            }
                             record_gu(s, slot);
                         }
                     }
@@ -570,7 +589,39 @@ int Runner::step(int32_t tok) {
                 if (gu_batch) batch_gu(hit_s, nhit, slotidx2, yofftab2);  // own tables: miss writes below can't race (leg87)
                 if (nmiss) {
                     flush();  // hit GEMVs executing on GPU during miss staging below
-                    for (uint32_t m = 0; m < nmiss; ++m) {
+                    static const bool dma_stage = std::getenv("Q4STAGE_DMA") != nullptr;
+                    if (dma_stage && !pool_mapped) {
+                        // leg128: pinned/staged DMA instead of BAR memcpy into the
+                        // host-visible pool (measured ~2.7 GB/s). One async transfer
+                        // for all misses; host polls the xfer event (DMA overlaps
+                        // the hit GEMVs already submitted above).
+                        std::vector<vk::Context::Transfer> ops;
+                        ops.reserve((size_t)nmiss * 3);
+                        for (uint32_t m = 0; m < nmiss; ++m) {
+                            const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
+                            ops.push_back(vk::Context::write(pool_g, (size_t)slot * pool_ebg,
+                                (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg));
+                            ops.push_back(vk::Context::write(pool_u, (size_t)slot * pool_ebu,
+                                (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu));
+                            ops.push_back(vk::Context::write(pool_dn, (size_t)slot * pool_ebd,
+                                (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd));
+                        }
+                        void* xev = ctx.transfer_async_slot(ops, 0);
+                        if (xev) while (!ctx.xfer_event_set(0)) sched_yield();
+                    } else if (!pool_mapped) {
+                        std::vector<vk::Context::Transfer> ops;
+                        ops.reserve((size_t)nmiss * 3);
+                        for (uint32_t m = 0; m < nmiss; ++m) {
+                            const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
+                            ops.push_back(vk::Context::write(pool_g, (size_t)slot * pool_ebg,
+                                (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg));
+                            ops.push_back(vk::Context::write(pool_u, (size_t)slot * pool_ebu,
+                                (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu));
+                            ops.push_back(vk::Context::write(pool_dn, (size_t)slot * pool_ebd,
+                                (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd));
+                        }
+                        ctx.transfer(ops);  // synchronous staged DMA (leg128 non-async path)
+                    } else for (uint32_t m = 0; m < nmiss; ++m) {
                         const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
                         std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
                                     (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
