@@ -663,6 +663,7 @@ int Runner::step(int32_t tok) {
                 // unless gate/up types are IQ2XXS/IQ2XS (YOFF-capable kernels).
                 const bool gu_batch = (tg_all->type == 16 && tu_all->type == 16);  // IQ2XXS gate+up in this model
                 uint32_t hit_s[KUSE]; uint32_t nhit = 0;
+                static const bool skip_stage = std::getenv("Q4SKIPSTAGE") != nullptr;  // leg153 probe: timing-only, results WRONG by design
                 uint32_t cold_s[KUSE]; uint32_t cold_e[KUSE]; uint32_t ncold = 0;  // leg136 hybrid cold picks
                 auto batch_gu = [&](const uint32_t* ss, uint32_t n, vk::Buffer& stab, vk::Buffer& ytab) {
                     if (!n) return;
@@ -719,11 +720,11 @@ int Runner::step(int32_t tok) {
                                     vk::Context::write(pool_dn, (size_t)slot * pool_ebd,
                                         (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd)});
                             } else {
-                            std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
+                            if (!skip_stage) std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
                                         (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
-                            std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
+                            if (!skip_stage) std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
                                         (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
-                            std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
+                            if (!skip_stage) std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
                                         (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
                             }
                             record_gu(s, slot);
@@ -776,9 +777,9 @@ int Runner::step(int32_t tok) {
                         // overlaps GPU missGU+silu instead of preceding them)
                         for (uint32_t m = 0; m < nmiss; ++m) {
                             const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
-                            std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
+                            if (!skip_stage) std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
                                         (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
-                            std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
+                            if (!skip_stage) std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
                                         (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
                         }
                         if (gu_batch && !gpu_route) batch_gu(miss_s, nmiss, slotidx, yofftab);
@@ -786,16 +787,16 @@ int Runner::step(int32_t tok) {
                         split_done = true;
                         for (uint32_t m = 0; m < nmiss; ++m) {
                             const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
-                            std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
+                            if (!skip_stage) std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
                                         (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
                         }
                     } else for (uint32_t m = 0; m < nmiss; ++m) {
                         const uint32_t slot = slots[miss_s[m]], e = miss_e[m];
-                        std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
+                        if (!skip_stage) std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg,
                                     (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
-                        std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
+                        if (!skip_stage) std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu,
                                     (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
-                        std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
+                        if (!skip_stage) std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd,
                                     (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
                     }
                     if (!split_done) {
