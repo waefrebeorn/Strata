@@ -26,6 +26,8 @@ struct Runner {
     q4gguf::Model model;
     std::vector<void*> shard_base;  // mmap bases (page-aligned file starts)
     std::unordered_map<std::string, vk::Buffer> dev;
+    std::unordered_map<std::string, vk::Buffer> dev_pk;  // leg144: planar-repacked Q6_K copies (decode)
+    bool q6k_pk = false;  // leg144: Q6K_PACKED env
     std::unordered_map<std::string, vk::Pipeline> pipe;
     int nlay = 40;
     uint32_t pos = 0;
@@ -77,6 +79,7 @@ private:
     const q4gguf::Tensor* T(const std::string& name) const;
     const uint8_t* bytes(const std::string& name) const;
     vk::Buffer& DW(const std::string& name);  // dense-uploaded tensor
+    vk::Buffer& DWd(const std::string& name, uint32_t type);  // decode accessor: packed Q6_K if leg144 on
     std::unordered_map<std::string, vk::Buffer> q8conv;  // gate_inp f32->Q8_0 (leg82)
     const vk::Buffer& W8(const std::string& name, uint32_t& ty, uint32_t ty0) {
         auto it = q8conv.find(name);
@@ -85,7 +88,10 @@ private:
     }
     void gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
               uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0,
-              size_t xoff = 0, size_t yoff = 0);
+              size_t xoff = 0, size_t yoff = 0, bool packed = false);  // leg144: packed=planar Q6_K buffer
+    void gemv_d(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
+                uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0,
+                size_t xoff = 0, size_t yoff = 0);  // leg144: decode wrapper (packed=q6k_pk)
     void hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head);
     // [M]-batched GEMM Y[M][N] = X[M][K] @ dequant(W)^T. Types 12/8/14 use the
     // coopmat GEMM kernels; other types fall back to per-token GEMV replay.

@@ -1,0 +1,96 @@
+// q6k_mv_pk.comp - packed-planar Q6_K matvec (leg144): weights repacked at
+// upload into per-row regions [QL nb*128][QH nb*64][SC nb*16][D nb*2] with
+// row stride padded to 16B. 16 rows/WG256, 16 threads/row (16 elems/thread),
+// like q4k_mv. Push {n_in, rows}. Planar layout defined by q6k_pack() host-side.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+
+shared float red[256];
+
+float s8(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint grp = t >> 4u;
+    const uint itid = t & 15u;
+    const uint row = gl_WorkGroupID.x * 16u + grp;
+    const bool live = row < pc.rows;
+    const uint nb = pc.n_in / 256u;
+    const uint stride = ((nb * 210u + 15u) >> 4u) << 4u;  // padded row stride (bytes)
+    const uint base = live ? row * stride : 0u;
+    const uint h = itid >> 3u;          // half (0: elems 0..127, 1: 128..255)
+    const uint l0 = (itid & 7u) * 16u;  // elem offset within half
+    const uint quad = l0 >> 5u;         // 0..3 (32-elem quadrant)
+    const uint ll0 = l0 & 31u;          // 0 or 16
+    const uint nibhi = quad >> 1u;      // 0: low nibble, 1: high nibble
+    float acc = 0.0;
+    if (live) {
+        const uint ql_reg = base;
+        const uint qh_reg = base + nb * 128u;
+        const uint sc_reg = base + nb * 192u;
+        const uint d_reg = base + nb * 208u;
+        for (uint b = 0u; b < nb; ++b) {
+            const uint scb = sc_reg + b * 16u + h * 8u + (ll0 >> 4u) + quad * 2u;
+            const float sc = s8((w4[scb >> 4u][(scb >> 2u) & 3u] >> ((scb & 3u) * 8u)) & 0xFFu);
+            const uint doff = d_reg + b * 2u;
+            const float d = unpackHalf2x16((w4[doff >> 4u][(doff >> 2u) & 3u] >> ((doff & 2u) * 8u)) & 0xFFFFu).x;
+            const float ds = d * sc;
+            const uint qlb = ql_reg + b * 128u + h * 64u + (quad & 1u) * 32u + ll0;
+            const uvec4 qlv = w4[qlb >> 4u];
+            const uint qhb = qh_reg + b * 64u + h * 32u + ll0;
+            const uvec4 qhv = w4[qhb >> 4u];
+            const uint x4 = b * 64u + (h * 128u + quad * 32u + ll0) / 4u;
+            // 16 elems: bytes qlv (4 words), each byte -> one elem (nibble per quad)
+            // qhv bytes: 2-bit field at bit quad*2
+            acc += ds * dot(vec4(float(int(((qlv.x >> 0u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.x >> 8u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.x >> 16u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.x >> 24u) & 0xFFu) >> (nibhi * 4u)) & 0xFu)) - 32.0, xv[x4]);
+            acc += ds * dot(vec4(float(int(((qlv.y >> 0u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.y >> 8u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.y >> 16u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.y >> 24u) & 0xFFu) >> (nibhi * 4u)) & 0xFu)) - 32.0, xv[x4 + 1u]);
+            acc += ds * dot(vec4(float(int(((qlv.z >> 0u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.z >> 8u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.z >> 16u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.z >> 24u) & 0xFFu) >> (nibhi * 4u)) & 0xFu)) - 32.0, xv[x4 + 2u]);
+            acc += ds * dot(vec4(float(int(((qlv.w >> 0u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.w >> 8u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.w >> 16u) & 0xFFu) >> (nibhi * 4u)) & 0xFu),
+                                  float(int(((qlv.w >> 24u) & 0xFFu) >> (nibhi * 4u)) & 0xFu)) - 32.0, xv[x4 + 3u]);
+            // NOTE: qhv merged below via per-elem hi bits added in second pass
+            acc += ds * 16.0 * dot(vec4(float(int((qhv.x >> (quad * 2u)) & 3u)),
+                                  float(int((qhv.x >> (8u + quad * 2u)) & 3u)),
+                                  float(int((qhv.x >> (16u + quad * 2u)) & 3u)),
+                                  float(int((qhv.x >> (24u + quad * 2u)) & 3u))), xv[x4]);
+            acc += ds * 16.0 * dot(vec4(float(int((qhv.y >> (quad * 2u)) & 3u)),
+                                  float(int((qhv.y >> (8u + quad * 2u)) & 3u)),
+                                  float(int((qhv.y >> (16u + quad * 2u)) & 3u)),
+                                  float(int((qhv.y >> (24u + quad * 2u)) & 3u))), xv[x4 + 1u]);
+            acc += ds * 16.0 * dot(vec4(float(int((qhv.z >> (quad * 2u)) & 3u)),
+                                  float(int((qhv.z >> (8u + quad * 2u)) & 3u)),
+                                  float(int((qhv.z >> (16u + quad * 2u)) & 3u)),
+                                  float(int((qhv.z >> (24u + quad * 2u)) & 3u))), xv[x4 + 2u]);
+            acc += ds * 16.0 * dot(vec4(float(int((qhv.w >> (quad * 2u)) & 3u)),
+                                  float(int((qhv.w >> (8u + quad * 2u)) & 3u)),
+                                  float(int((qhv.w >> (16u + quad * 2u)) & 3u)),
+                                  float(int((qhv.w >> (24u + quad * 2u)) & 3u))), xv[x4 + 3u]);
+        }
+    }
+    red[t] = acc;
+    barrier();
+    if (itid < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (itid < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (itid < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
+}

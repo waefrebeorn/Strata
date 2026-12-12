@@ -149,7 +149,7 @@ int main() {
     d.grid[0] = (trows + 7) / 8;
     d.tg[0] = 256;
     double tms = 0.0;
-    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
+    { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }  // leg144: tape-amortized (run() sync overhead dominated)
     double gib = (double)trows * nb * 210 / (1024.0 * 1024 * 1024);
     std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
                  trows, n_in, tms * 1e3, gib / tms);
