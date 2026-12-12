@@ -217,20 +217,20 @@ void main() {
                 const uint eb = (aux0 >> (16u * h + 8u)) & 0xFFu;
                 const uint spa = (aux1 >> (14u * h)) & 0x7Fu;
                 const uint spb = (aux1 >> (14u * h + 7u)) & 0x7Fu;
-                const uint sga = (kstab[spa >> 2u] >> ((spa & 3u) * 8u)) & 0xFFu;
-                const uint sgb = (kstab[spb >> 2u] >> ((spb & 3u) * 8u)) & 0xFFu;
+                const uint sga = spa ^ ((uint(bitCount(spa)) & 1u) << 7u); // leg116 popcnt signs (CUDA PR#19624)
+                const uint sgb = spb ^ ((uint(bitCount(spb)) & 1u) << 7u);
                 const uint gloa = gridLO[ea], ghia = gridHI[ea];
                 const uint glob = gridLO[eb], ghib = gridHI[eb];
                 for (uint jj = 0u; jj < 8u; ++jj) {
                     const uint gw = jj < 4u ? gloa : ghia;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
-                    const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                    const uint nega = 0u - ((sga >> jj) & 1u); const int v = int(int8_t((mag ^ nega) - nega));
                     bscr[(h * 16u + jj) * 144u + n] = int8_t(v);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
                     const uint gw = jj < 4u ? glob : ghib;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
-                    const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                    const uint negb = 0u - ((sgb >> jj) & 1u); const int v = int(int8_t((mag ^ negb) - negb));
                     bscr[(h * 16u + 8u + jj) * 144u + n] = int8_t(v);
                 }
             } else {

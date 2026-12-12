@@ -345,21 +345,21 @@ void main() {
                 const uint qa = h == 0u ? (q01 & 0xFFFFu) : (q23 & 0xFFFFu);
                 const uint qb = h == 0u ? (q01 >> 16u) : (q23 >> 16u);
                 const uint sa2 = qa >> 9u, sbx = qb >> 9u;
-                const uint sga = (kstab[sa2 >> 2u] >> ((sa2 & 3u) * 8u)) & 0xFFu;
-                const uint sgb = (kstab[sbx >> 2u] >> ((sbx & 3u) * 8u)) & 0xFFu;
+                const uint sga = sa2 ^ ((uint(bitCount(sa2)) & 1u) << 7u); // leg116 popcnt signs
+                const uint sgb = sbx ^ ((uint(bitCount(sbx)) & 1u) << 7u);
                 const uint gloa = gridLO[qa & 511u], ghia = gridHI[qa & 511u];
                 const uint glob = gridLO[qb & 511u], ghib = gridHI[qb & 511u];
                 for (uint jj = 0u; jj < 8u; ++jj) {
                     const uint gw = jj < 4u ? gloa : ghia;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
-                    const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                    const uint nega = 0u - ((sga >> jj) & 1u); const int v = int(int8_t((mag ^ nega) - nega));
                     bscr[h * 4608u + (h * 16u + jj) * 144u + n] = int8_t(v);
                     bscr[(1u - h) * 4608u + (h * 16u + jj) * 144u + n] = int8_t(0);
                 }
                 for (uint jj = 0u; jj < 8u; ++jj) {
                     const uint gw = jj < 4u ? glob : ghib;
                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
-                    const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                    const uint negb = 0u - ((sgb >> jj) & 1u); const int v = int(int8_t((mag ^ negb) - negb));
                     bscr[h * 4608u + (h * 16u + 8u + jj) * 144u + n] = int8_t(v);
                     bscr[(1u - h) * 4608u + (h * 16u + 8u + jj) * 144u + n] = int8_t(0);
                 }
