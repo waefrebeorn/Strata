@@ -620,11 +620,11 @@ int Runner::step(int32_t tok) {
                         it->second.second = pool_lru.insert(pool_lru.begin(), key);
                         if (gu_batch) hit_s[nhit++] = s;  // batched after loop (leg87)
                         else record_gu(s, slots[s]);
-                    } else if (arena_hybrid && gu_batch && td_all->type != 22 && arena_cnt[il][e] == 0) {
+                    } else if (arena_hybrid && gu_batch && td_all->type != 22 && arena_cnt[il][e] < arena_admit) {  // leg140: admit on Nth sight (env Q4ARENA_ADMIT, default 1 = cold iff cnt==0)
                         // leg136 cold pick: served from zero-copy arena, no slot/stage.
                         // 2nd sight admits to VRAM tier via the normal path below.
                         ++pool_miss;
-                        arena_cnt[il][e] = 1;
+                        arena_cnt[il][e] += 1;
                         slots[s] = 0;  // safe dummy row; arena subset overwrites
                         cold_s[ncold] = s; cold_e[ncold] = e; ++ncold;
                     } else {

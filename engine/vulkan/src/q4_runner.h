@@ -50,6 +50,7 @@ struct Runner {
     vk::Buffer eg_compact;  // leg136 fix: gathered eg rows (subset DN X must be consecutive ex rows)
     vk::Buffer cold_ptab;  // leg136 fix: pick-row table for gather_rows
     uint8_t arena_cnt[64][256] = {};  // leg136: per-expert sight counts for hybrid admission
+    uint32_t arena_admit = 1;  // leg140: cold-serve while cnt<arena_admit (1 = admit on 2nd sight)
     size_t pool_cap = 0, pool_ebg = 0, pool_ebu = 0, pool_ebd = 0;
     bool pool_mapped = true;  // leg128: false when pool buffers are device-local (DMA staging)
     std::list<uint32_t> pool_lru;  // front = MRU
