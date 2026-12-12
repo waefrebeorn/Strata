@@ -8,6 +8,7 @@
 #include "q4_runner.h"
 
 #include <sys/mman.h>
+#include <sched.h>  // leg142: DMA event spin-wait
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -960,7 +961,9 @@ int Runner::prefill(const int32_t* toks, int M_) {
         std::memset(pf_SX.ptr, 0, pf_SX.bytes);
         std::memset(pf_SUM.ptr, 0, pf_SUM.bytes);
         for (int i = 0; i < 2; ++i) {  // double-buffered expert staging (leg51): max tensor sizes
-            pf_expg[i] = ctx.alloc(192 << 20); pf_expu[i] = ctx.alloc(192 << 20); pf_expd[i] = ctx.alloc(128 << 20);
+            if (std::getenv("Q4PF_DMA")) {  // leg142: DMA staging needs unmapped device-local dst
+                pf_expg[i] = ctx.alloc_device(192 << 20); pf_expu[i] = ctx.alloc_device(192 << 20); pf_expd[i] = ctx.alloc_device(128 << 20);
+            } else { pf_expg[i] = ctx.alloc(192 << 20); pf_expu[i] = ctx.alloc(192 << 20); pf_expd[i] = ctx.alloc(128 << 20); }
         }
         pf_M = M;
     }
@@ -996,20 +999,53 @@ int Runner::prefill(const int32_t* toks, int M_) {
     // Reuse safety: per-layer route flushsync drains GPU before experts of
     // layer il read set[il%2]; staging set[(il+1)%2] touches only the set
     // last read by layer il-1 (already drained).
+    const bool pf_dma = std::getenv("Q4PF_DMA") != nullptr;  // leg142
+    auto pf_wait_dma = [&](int set) {  // leg142: host-join DMA before GEMM submit reads staged set
+        if (!pf_dma) return;
+        while (!ctx.xfer_event_set(set)) sched_yield();
+    };
     auto stage_gu = [&](int lay, int set) {
         auto t0 = std::chrono::steady_clock::now();
         const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
         const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
-        std::memcpy(pf_expg[set].ptr, (const uint8_t*)shard_base[tg->shard] + tg->file_off, tg->nbytes);
-        std::memcpy(pf_expu[set].ptr, (const uint8_t*)shard_base[tu->shard] + tu->file_off, tu->nbytes);
+        if (pf_dma) {
+            std::vector<vk::Context::Transfer> ops;
+            ops.push_back(vk::Context::write(pf_expg[set], 0, (const uint8_t*)shard_base[tg->shard] + tg->file_off, tg->nbytes));
+            ops.push_back(vk::Context::write(pf_expu[set], 0, (const uint8_t*)shard_base[tu->shard] + tu->file_off, tu->nbytes));
+            ctx.transfer_async_slot(ops, set);
+        } else {
+            std::memcpy(pf_expg[set].ptr, (const uint8_t*)shard_base[tg->shard] + tg->file_off, tg->nbytes);
+            std::memcpy(pf_expu[set].ptr, (const uint8_t*)shard_base[tu->shard] + tu->file_off, tu->nbytes);
+        }
         if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
     auto stage_dn = [&](int lay, int set) {
         auto t0 = std::chrono::steady_clock::now();
         const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
-        std::memcpy(pf_expd[set].ptr, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes);
+        if (pf_dma) {
+            std::vector<vk::Context::Transfer> ops;
+            ops.push_back(vk::Context::write(pf_expd[set], 0, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes));
+            ctx.transfer_async_slot(ops, set);
+        } else std::memcpy(pf_expd[set].ptr, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes);
         if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
+    if (pf_dma) {  // leg142: pre-size xslot stages NOW (realloc free() aborts while tapes in flight)
+        flushsync();
+        size_t mx = 0;
+        for (int l2 = 0; l2 < nlay; ++l2) {
+            const q4gguf::Tensor* tg2 = T(blk(l2, "ffn_gate_exps.weight"));
+            const q4gguf::Tensor* tu2 = T(blk(l2, "ffn_up_exps.weight"));
+            if (tg2 && tu2) mx = std::max(mx, tg2->nbytes + tu2->nbytes);
+        }
+        vk::Buffer scratch = ctx.alloc_device(mx);
+        for (int set = 0; set < 2; ++set) {
+            std::vector<vk::Context::Transfer> ops;
+            ops.push_back(vk::Context::write(scratch, 0, shard_base[0], mx));
+            ctx.transfer_async_slot(ops, set);
+            while (!ctx.xfer_event_set(set)) sched_yield();
+        }
+        ctx.free(scratch);
+    }
     if (nlay > 0) { stage_gu(0, 0); stage_dn(0, 0); }
     for (int il = 0; il < nlay; ++il) {
         if (std::getenv("PF_PHASE") && il % 10 == 0) {
@@ -1252,6 +1288,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                           vk::Arg::V(N), vk::Arg::V(K)};
                 d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent_b; d.tg[0] = 256; run1(d);
             };
+            pf_wait_dma(il % 2);  // leg142
             if (pf_exact) {
             gemv_x(pf_expg[il % 2], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
             gemv_x(pf_expu[il % 2], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
@@ -1264,6 +1301,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NPpad)};
                 d.grid[0] = (FF * NPpad + 255) / 256; d.tg[0] = 256; run1(d); }
             if (il + 1 < nlay) stage_dn(il + 1, (il + 1) % 2);  // leg79: overlaps attn/mix/gu GPU work
+            pf_wait_dma(il % 2);  // leg142
             if (pf_exact) {
             gemv_x(pf_expd[il % 2], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
