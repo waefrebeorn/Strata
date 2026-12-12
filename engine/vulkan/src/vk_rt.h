@@ -285,6 +285,7 @@ public:
     void submit(Recorded& r);
     double wait(Recorded& r);
     double wait_keep(Recorded& r);  // WuBu: wait without discarding the CB (persistent tapes)
+    bool fence_wait(const Recorded& r) const;  // leg155: wait fence WITHOUT consuming it (caller waits again later)
     void discard(Recorded& r);
     double run_graph_flat(const FlatDispatch* ds, size_t count);
     // Second-queue async graph: same guarantee as run_graph_async.

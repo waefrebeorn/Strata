@@ -268,6 +268,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             q6k_pk = std::getenv("Q6K_PACKED") != nullptr;  // leg144
     q4idot = std::getenv("Q4IDOT") != nullptr;  // leg147
     q5k_pk = std::getenv("Q5K_PACKED") != nullptr;  // leg151
+    pfsets = std::getenv("Q4PF2SETS") ? 2 : 3;  // leg155
     if (q4idot) { xq_scratch = ctx.alloc(1 << 16); xs_scratch = ctx.alloc((1 << 16) / 32 * 4); }
     const char* arena_env = std::getenv("Q4ARENA");  // leg135/136: 1=full arena, 2=hybrid pool+arena
             if (arena_env && arena_env[0] != '0') {
@@ -1044,12 +1045,22 @@ int Runner::prefill(const int32_t* toks, int M_) {
         std::memset(pf_A.ptr, 0, pf_A.bytes);
         std::memset(pf_SX.ptr, 0, pf_SX.bytes);
         std::memset(pf_SUM.ptr, 0, pf_SUM.bytes);
-        for (int i = 0; i < 2; ++i) {  // double-buffered expert staging (leg51): max tensor sizes
-            if (std::getenv("Q4PF_DMA")) {  // leg142: DMA staging needs unmapped device-local dst
-                pf_expg[i] = ctx.alloc_device(192 << 20); pf_expu[i] = ctx.alloc_device(192 << 20); pf_expd[i] = ctx.alloc_device(128 << 20);
-            } else if (std::getenv("Q4PF_STAGING")) {  // leg149 REJECTED (102 vs 458 tok/s): staging-heap memcpy 2x faster (22 vs 11 GB/s) but GEMM reads over PCIe collapse; aperture stays
-                pf_expg[i] = ctx.alloc_staging(192 << 20); pf_expu[i] = ctx.alloc_staging(192 << 20); pf_expd[i] = ctx.alloc_staging(128 << 20);
-            } else { pf_expg[i] = ctx.alloc(192 << 20); pf_expu[i] = ctx.alloc(192 << 20); pf_expd[i] = ctx.alloc(128 << 20); }
+        {  // leg155: exact-size sets (max whole-tensor bytes over layers) - 192/128MiB constants starved aperture quota at 3 sets
+            size_t mxg = 1 << 20, mxu = 1 << 20, mxd = 1 << 20;
+            for (int l2 = 0; l2 < nlay; ++l2) {
+                if (auto* t2 = T(blk(l2, "ffn_gate_exps.weight"))) mxg = std::max(mxg, t2->nbytes);
+                if (auto* t2 = T(blk(l2, "ffn_up_exps.weight"))) mxu = std::max(mxu, t2->nbytes);
+                if (auto* t2 = T(blk(l2, "ffn_down_exps.weight"))) mxd = std::max(mxd, t2->nbytes);
+            }
+            auto rnd = [](size_t v) { return (v + (1 << 20) - 1) & ~((size_t)(1 << 20) - 1); };
+            if (std::getenv("PFSETS_DBG")) std::fprintf(stderr, "pfsets sizes g=%zu u=%zu d=%zu (x%d)\n", mxg, mxu, mxd, pfsets);
+            for (int i = 0; i < pfsets; ++i) {  // rotating expert staging sets (leg51; leg155: 3 default)
+                if (std::getenv("Q4PF_DMA")) {  // leg142: DMA staging needs unmapped device-local dst
+                    pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd));
+                } else if (std::getenv("Q4PF_STAGING")) {  // leg149 REJECTED (102 vs 458 tok/s): staging-heap memcpy 2x faster (22 vs 11 GB/s) but GEMM reads over PCIe collapse; aperture stays
+                    pf_expg[i] = ctx.alloc_staging(rnd(mxg)); pf_expu[i] = ctx.alloc_staging(rnd(mxu)); pf_expd[i] = ctx.alloc_staging(rnd(mxd));
+                } else { pf_expg[i] = ctx.alloc(rnd(mxg)); pf_expu[i] = ctx.alloc(rnd(mxu)); pf_expd[i] = ctx.alloc(rnd(mxd)); }
+            }
         }
         pf_M = M;
     }
@@ -1124,7 +1135,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             if (tg2 && tu2) mx = std::max(mx, tg2->nbytes + tu2->nbytes);
         }
         vk::Buffer scratch = ctx.alloc_device(mx);
-        for (int set = 0; set < 2; ++set) {
+        for (int set = 0; set < pfsets; ++set) {  // leg155
             std::vector<vk::Context::Transfer> ops;
             ops.push_back(vk::Context::write(scratch, 0, shard_base[0], mx));
             ctx.transfer_async_slot(ops, set);
@@ -1132,6 +1143,14 @@ int Runner::prefill(const int32_t* toks, int M_) {
         }
         ctx.free(scratch);
     }
+    // leg155: per-set segment tracking - wait only the segment that last consumed a pf set
+    // (seq lookup in pending; absent = already drained/freed = complete). wait_keep never frees.
+    int64_t set_seg_seq[3] = {-1, -1, -1};
+    auto wait_set = [&](int set) {
+        if (set_seg_seq[set] < 0) return;
+        for (auto& pe : pending) if (pe.seq == (uint64_t)set_seg_seq[set]) { ctx.fence_wait(pe.r); break; }  // leg155: non-consuming (wait_keep recycles fence -> later wait() would null-deref)
+    };
+    const bool pf_nodrain = std::getenv("Q4PF_NODRAIN") != nullptr;  // leg155 probe (races by design)
     if (nlay > 0) { stage_gu(0, 0); stage_dn(0, 0); }
     for (int il = 0; il < nlay; ++il) {
         if (std::getenv("PF_PHASE") && il % 10 == 0) {
@@ -1302,7 +1321,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                       vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
             d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         flush();
-        if (il + 1 < nlay) { drain_except_last(); }  // staging moved to layer start (leg77)
+        if (pending.size() > 8) drain_except_last();  // leg155: throttle only; per-set waits at staging sites
 
         if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_attn_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
         // ---- ffn half ----
@@ -1374,25 +1393,25 @@ int Runner::prefill(const int32_t* toks, int M_) {
                           vk::Arg::V(N), vk::Arg::V(K)};
                 d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent_b; d.tg[0] = 256; run1(d);
             };
-            pf_wait_dma(il % 2);  // leg142
+            pf_wait_dma(il % pfsets);  // leg142
             if (pf_exact) {
-            gemv_x(pf_expg[il % 2], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
-            gemv_x(pf_expu[il % 2], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
+            gemv_x(pf_expg[il % pfsets], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
+            gemv_x(pf_expu[il % pfsets], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
             } else {
                 q8act_x(pf_gx, NE, NE);
-                gemm_all(gu_kern, pf_expg[il % 2], pf_egu, FF, NE);
-                gemm_all(gu_kern, pf_expu[il % 2], pf_euu, FF, NE);
+                gemm_all(gu_kern, pf_expg[il % pfsets], pf_egu, FF, NE);
+                gemm_all(gu_kern, pf_expu[il % pfsets], pf_euu, FF, NE);
             }
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NPpad)};
                 d.grid[0] = (FF * NPpad + 255) / 256; d.tg[0] = 256; run1(d); }
-            if (il + 1 < nlay) stage_dn(il + 1, (il + 1) % 2);  // leg79: overlaps attn/mix/gu GPU work
-            pf_wait_dma(il % 2);  // leg142
+            if (il + 1 < nlay) { if (!pf_nodrain) wait_set((il + 1) % pfsets); stage_dn(il + 1, (il + 1) % pfsets); }  // leg79: overlaps attn/mix/gu GPU work; leg155 per-set wait
+            pf_wait_dma(il % pfsets);  // leg142
             if (pf_exact) {
-            gemv_x(pf_expd[il % 2], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
+            gemv_x(pf_expd[il % pfsets], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
                 q8act_x(pf_egu, FF, FF);
-                gemm_all(dn_kern, pf_expd[il % 2], pf_edn2, NE, FF);
+                gemm_all(dn_kern, pf_expd[il % pfsets], pf_edn2, NE, FF);
             }
             {   vk::Dispatch d; d.p = &pipe["scatter_rows"];
                 d.args = {vk::Arg::B(pf_edn2), vk::Arg::B(pf_osc), vk::Arg::B(pf_ednall), vk::Arg::V(NE)};
@@ -1427,11 +1446,12 @@ int Runner::prefill(const int32_t* toks, int M_) {
             d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
         if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_exp_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
         flush();
+        if (!pending.empty()) set_seg_seq[il % pfsets] = (int64_t)pending.back().seq;  // leg155: this segment consumed set[il]
         // Leg77c: stage next layer NOW. ffn(il) tape is newest pending and
         // keeps running (~19ms) during the 21ms memcpy; drain_except_last
         // waits attn(il) (set[(il+1)%2] last read by ffn(il-1), drained at
         // the mid-layer drain). Safe: ffn(il) reads set[il%2], not the target.
-        if (il + 1 < nlay) { drain_except_last(); stage_gu(il + 1, (il + 1) % 2); }  // leg79: dn staged mid-next-layer
+        if (il + 1 < nlay) { if (!pf_nodrain) wait_set((il + 1) % pfsets); stage_gu(il + 1, (il + 1) % pfsets); }  // leg79: dn staged mid-next-layer; leg155 per-set wait (was drain_except_last)
     }
 
     pos += M;

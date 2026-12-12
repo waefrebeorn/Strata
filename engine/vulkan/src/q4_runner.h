@@ -112,7 +112,8 @@ private:
     // Prefill [M] token-major buffers (allocated lazily, grown to fit).
     vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
     vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
-    vk::Buffer pf_expg[2], pf_expu[2], pf_expd[2];  // whole-tensor expert staging, double-buffered (leg47/51)
+    vk::Buffer pf_expg[3], pf_expu[3], pf_expd[3];  // whole-tensor expert staging, rotating sets (leg47/51; leg155: 3 sets default)
+    int pfsets = 3;  // leg155: Q4PF2SETS env -> 2
     vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
     vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
     vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
@@ -136,7 +137,7 @@ private:
             prof_rec_s += std::chrono::duration<double>(t1 - t0).count();
             prof_sub_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         }
-        pending.push_back({r, cur_seg.empty() ? "other" : cur_seg, (uint64_t)tape.size()});
+        pending.push_back({r, cur_seg.empty() ? "other" : cur_seg, (uint64_t)tape.size(), ++seg_seq_ctr});  // leg155: seq for per-set waits
         tape.clear();
     }
     void sync() {
@@ -161,7 +162,8 @@ private:
         }
         pending.erase(pending.begin(), pending.begin() + keep);
     }
-    struct Pend { vk::Context::Recorded r; std::string label; uint64_t nd; };
+    struct Pend { vk::Context::Recorded r; std::string label; uint64_t nd; uint64_t seq = 0; };  // leg155: seq
+    uint64_t seg_seq_ctr = 0;  // leg155
     std::vector<Pend> pending;
     std::vector<vk::Dispatch> tape;
     std::string cur_seg;

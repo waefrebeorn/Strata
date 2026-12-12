@@ -3380,6 +3380,14 @@ double Context::wait(Recorded& r) {    if (!r.cb) return 0;
     return gpu;
 }
 
+bool Context::fence_wait(const Recorded& r) const {  // leg155 peeler
+    if (!r.cb || !r.fence) return true;
+    Impl& i = *impl_;
+    VkFence f = (VkFence)r.fence;
+    if (vkGetFenceStatus(i.dev, f) == VK_SUCCESS) return true;
+    return vkWaitForFences(i.dev, 1, &f, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+}
+
 double Context::wait_keep(Recorded& r) {
     if (!r.cb || !r.fence) return 0;
     Impl& i = *impl_;
