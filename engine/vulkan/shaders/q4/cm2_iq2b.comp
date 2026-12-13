@@ -23,6 +23,7 @@ layout(set = 0, binding = 1) readonly buffer XT { float16_t a[]; };
 layout(set = 0, binding = 2) writeonly buffer D { float d[]; };
 layout(set = 0, binding = 3) readonly buffer GTAB { uvec4 gtab[]; };  // leg187: {expert_blocks, ystart32, xstart_in, 0} per slice (DN: xstart=pst16-based, ystart=pst32-based)
 layout(set = 0, binding = 4) readonly buffer NMETA { uint nmeta[]; };  // leg187: {np32, nslices32} — grid.y over-dispatch guard
+layout(push_constant) uniform PC { uint resbase; uint stagebase; } pc;  // leg199: arena block bases (0,0 when resident off)
 layout(constant_id = 8) const uint POSMODE = 0;  // leg183: 0=pos in blocks, 1=pos in bytes/elems, 2=ptr arith
 layout(constant_id = 9) const uint MX = 64;
 layout(constant_id = 10) const uint XSEL = 0;  // leg188: 0=xstart32 (.z), 1=xstart16 (.w)  // leg187: XT row dim (DN: NPpad 16-layout bound; GU-future: = M)
@@ -322,7 +323,8 @@ void main() {
     tC = setTensorLayoutDimensionNV(tC, N, M);
     tC = setTensorLayoutStrideNV(tC, 1, YS);
     const uint sl = tileID.y;
-    const uint eblk = gtab[sl].x;
+    uint eblk = gtab[sl].x;  // leg199: flag-bit -> resident region; else stage-compact region
+    eblk = (eblk >> 31) != 0u ? pc.resbase + (eblk & 0x7fffffffu) : pc.stagebase + eblk;
     const uint ystart = gtab[sl].y;  // leg187: store row (32-layout)
     const uint xstart = XSEL != 0u ? gtab[sl].w : gtab[sl].z;  // leg188: B-load row in XT by spec10
     for (uint k0 = 0u; k0 < K; k0 += TILE_K) {

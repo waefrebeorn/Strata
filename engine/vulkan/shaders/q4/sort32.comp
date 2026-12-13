@@ -13,7 +13,7 @@ layout(set = 0, binding = 4) buffer GTAB32 { uvec4 gtab[]; };  // leg187 v2: {eb
 layout(set = 0, binding = 5) buffer OSCD { uint osc[]; };
 layout(set = 0, binding = 6) buffer TOKD { uint tok[]; };
 layout(set = 0, binding = 7) buffer NMETA32 { uint nmeta[]; };
-layout(push_constant) uniform PC { uint bound; uint bpe; uint x32; } pc;  // leg188: x32=1 -> gtab.z = ystart32 (GU cm2 32-layout out); 0 -> pst16-based
+layout(push_constant) uniform PC { uint bound; uint bpe; uint x32; uint resmod; } pc;  // leg199: resmod>0 -> GTAB.x flag-bit resident encoding  // leg188: x32=1 -> gtab.z = ystart32 (GU cm2 32-layout out); 0 -> pst16-based
 void main() {
     if (gl_LocalInvocationID.x != 0u) return;
     uint pos = 0u, nent = 0u;
@@ -23,7 +23,10 @@ void main() {
         const uint pad = c != 0u ? ((c + 31u) & ~31u) : 0u;
         const uint tk0 = c != 0u ? tok[s16] : 0u;
         for (uint off = 0u; off < pad; off += 32u) {
-            gtab[nent] = uvec4(e * pc.bpe, pos + off, pos + off, s16 + off);  // leg188: y=ystart32, z=xstart32, w=xstart16 (kernel spec10 XSEL picks z/w)
+            uint ex = e * pc.bpe;  // leg199: resident experts (e%resmod==0) -> flag|slot*bpe; missing -> rank*bpe
+            if (pc.resmod != 0u) ex = (e % pc.resmod == 0u) ? (0x80000000u | (e / pc.resmod) * pc.bpe)
+                                                  : (e - (e != 0u ? (e - 1u) / pc.resmod + 1u : 0u)) * pc.bpe;
+            gtab[nent] = uvec4(ex, pos + off, pos + off, s16 + off);  // leg188: y=ystart32, z=xstart32, w=xstart16 (kernel spec10 XSEL picks z/w)
             ++nent;
         }
         for (uint r = 0u; r < pad; ++r) {

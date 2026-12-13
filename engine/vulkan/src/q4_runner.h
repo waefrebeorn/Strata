@@ -81,6 +81,7 @@ struct Runner {
     void reset_state();  // zero conv/delta/KV/PLE histories, pos=0 (ladder tests)
     // One decode token. Returns next-token id when nlay==40, else -1.
     int step(int32_t tok);
+    void ensure_pool();  // leg199 lazy pool alloc
     int step_impl(int32_t tok);  // leg163: raw step body (graph recording target)
     int replay_step(int32_t tok);  // leg163: persistent-tape replay
     // Prefill M tokens (leg44): dense projections via int8 coopmat GEMMs over
@@ -132,7 +133,10 @@ private:
     // Prefill [M] token-major buffers (allocated lazily, grown to fit).
     vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
     vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
-    vk::Buffer pf_expg[3], pf_expu[3], pf_expd[3];  // whole-tensor expert staging, rotating sets (leg47/51; leg155: 3 sets default)
+    vk::Buffer pf_expg[3], pf_expu[3], pf_expd[3];
+    vk::Buffer exp_arena;  // leg199: resident-experts arena (Q4RESIDENT=N: every Nth expert pinned; stage regions per set)
+    uint64_t res_off[64][3] = {}; uint64_t arena_stage_off[3] = {}; uint64_t arena_soff[3] = {}; uint64_t arena_res_total = 0;
+    size_t pf_mxg = 0, pf_mxu = 0; int resmod = 0; uint32_t res_nmiss = 256;  // whole-tensor expert staging, rotating sets (leg47/51; leg155: 3 sets default)
     int pfsets = 2;  // leg186 default 2 (was 3, leg155); Q4PFSETS env clamps [2,3]
     vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
     vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;

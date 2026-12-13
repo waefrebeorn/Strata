@@ -121,7 +121,7 @@ static void shape_b(vk::Context& ctx, int lg, int la) {
     da.args = {vk::Arg::B(bx), vk::Arg::B(bx16), vk::Arg::V(MP), vk::Arg::V(K), vk::Arg::V(K)};
     da.grid[0] = (MP * K + 255) / 256; da.tg[0] = 256;
     vk::Dispatch d; d.p = &pg;
-    d.args = {vk::Arg::B(bw), vk::Arg::B(bx16), vk::Arg::B(bd), vk::Arg::B(bg), vk::Arg::B(bn)};
+    d.args = {vk::Arg::B(bw), vk::Arg::B(bx16), vk::Arg::B(bd), vk::Arg::B(bg), vk::Arg::B(bn), vk::Arg::V(0u), vk::Arg::V(0u)};  // leg199 PC bases=0
     d.grid[0] = N / TN; d.grid[1] = 2; d.tg[0] = 256;
     ctx.run({da, d});
     {  // leg192: timing (tape x20, net of act)

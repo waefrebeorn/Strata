@@ -290,18 +290,8 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             // transfer-queue DMA with GPU event wait (Strata pattern, leg133);
             // default -> mapped alloc + BAR memcpy (leg128: measured faster than
             // the old host-polled DMA; leg133 retests with pre-wait overlap).
-            if (std::getenv("Q4STAGE_DMA")) {
-                pool_g = ctx.alloc_device(pool_cap * mg);
-                pool_u = ctx.alloc_device(pool_cap * mu);
-                pool_dn = ctx.alloc_device(pool_cap * md);
-                pool_mapped = pool_g.ptr != nullptr;
-                if (!pool_mapped) ctx.transfer({vk::Context::zero(pool_g, 0, 4)});  // force deferred fills now (tapes_in_flight==0 here)
-            } else {
-                pool_g = ctx.alloc(pool_cap * mg);
-                pool_u = ctx.alloc(pool_cap * mu);
-                pool_dn = ctx.alloc(pool_cap * md);
-                pool_mapped = true;
-            }
+            // leg199: pool alloc DEFERRED to first decode step (ensure_pool) — pool counts against heap0
+            // (ctx.alloc picks the DL|HV type on heap 0) and starved the resident arena (2.0 GiB). Prefill never touches pool.
             slotidx = ctx.alloc(64);
             yofftab = ctx.alloc(64);
             slotidx2 = ctx.alloc(64);
@@ -321,7 +311,8 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     q4idot = std::getenv("Q4IDOT") != nullptr;  // leg147
     gu_fused = std::getenv("Q4GU_FUSED") != nullptr;  // leg170
     q5k_pk = std::getenv("Q5K_PACKED") != nullptr;  // leg151
-    pfsets = std::getenv("Q4PFSETS") ? std::max(2, std::min(3, std::atoi(std::getenv("Q4PFSETS")))) : 2;  // leg155 (was 3); leg186: 2 measured +3.4% under DMA2 (577 vs 558), pack neutral; clamp [2,3]: pf_exp* arrays are [3] (SETS=4 segfaulted), SETS=1 wrong (last=0)
+    pfsets = std::getenv("Q4PFSETS") ? std::max(2, std::min(3, std::atoi(std::getenv("Q4PFSETS")))) : 2;
+    resmod = std::getenv("Q4RESIDENT") ? std::atoi(std::getenv("Q4RESIDENT")) : 4; if (resmod < 2 || resmod > 16) resmod = 0;  // leg199: every Nth expert GPU-resident, default 4 (25% pinned; interleaved +2.5% 652 vs 637); Q4RESIDENT=0 off  // leg155 (was 3); leg186: 2 measured +3.4% under DMA2 (577 vs 558), pack neutral; clamp [2,3]: pf_exp* arrays are [3] (SETS=4 segfaulted), SETS=1 wrong (last=0)
     if (q4idot) { xq_scratch = ctx.alloc(1 << 16); xs_scratch = ctx.alloc((1 << 16) / 32 * 4); }
     const char* arena_env = std::getenv("Q4ARENA");  // leg135/136: 1=full arena, 2=hybrid pool+arena
             if (arena_env && arena_env[0] != '0') {
@@ -602,7 +593,23 @@ int Runner::step(int32_t tok) {  // leg163 wrapper
     }
     return replay_step(tok);
 }
+void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time; frees heap0 for prefill arena)
+    if (pool_g.bytes || !pool_cap) return;
+    if (std::getenv("Q4STAGE_DMA")) {
+        pool_g = ctx.alloc_device(pool_cap * pool_ebg);
+        pool_u = ctx.alloc_device(pool_cap * pool_ebu);
+        pool_dn = ctx.alloc_device(pool_cap * pool_ebd);
+        pool_mapped = pool_g.ptr != nullptr;
+        if (!pool_mapped) ctx.transfer({vk::Context::zero(pool_g, 0, 4)});
+    } else {
+        pool_g = ctx.alloc(pool_cap * pool_ebg);
+        pool_u = ctx.alloc(pool_cap * pool_ebu);
+        pool_dn = ctx.alloc(pool_cap * pool_ebd);
+        pool_mapped = true;
+    }
+}
 int Runner::step_impl(int32_t tok) {
+    ensure_pool();  // leg199
     cur_seg = "embed";
     // embed broadcast
     {
@@ -1377,12 +1384,62 @@ int Runner::prefill(const int32_t* toks, int M_) {
             }
             auto rnd = [](size_t v) { return (v + (1 << 20) - 1) & ~((size_t)(1 << 20) - 1); };
             if (std::getenv("PFSETS_DBG")) std::fprintf(stderr, "pfsets sizes g=%zu u=%zu d=%zu (x%d)\n", mxg, mxu, mxd, pfsets);
-            for (int i = 0; i < pfsets; ++i) {  // rotating expert staging sets (leg51; leg155: 3 default)
+            bool all_res = false;  // leg199: arena replaces pf sets when every layer is resident-eligible (frees ~0.55GB heap0)
+            if (resmod > 0 && nlay <= 64 && !exp_arena.bytes) {
+                const bool dma2eq = std::getenv("Q4PF_DMA2") != nullptr || (!pack_mode && !std::getenv("Q4PF_MEMCPY"));
+                all_res = dma2eq && cm2_on && !std::getenv("Q4CM2GU_OFF") && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV");
+                for (int l2 = 0; l2 < nlay && all_res; ++l2) {
+                    const q4gguf::Tensor* tg2 = T(blk(l2, "ffn_gate_exps.weight"));
+                    const q4gguf::Tensor* tu2 = T(blk(l2, "ffn_up_exps.weight"));
+                    const q4gguf::Tensor* td2 = T(blk(l2, "ffn_down_exps.weight"));
+                    all_res = tg2 && tu2 && td2 && tg2->dims[2] == 256 && tg2->type == tu2->type &&
+                        (tg2->type == 16 || tg2->type == 17 || tg2->type == 22) && (td2->type == 17 || td2->type == 22 || td2->type == 18);
+                }
+                if (all_res) std::fprintf(stderr, "leg199: all layers resident-eligible, pf sets skipped\n");
+            }
+            for (int i = 0; i < pfsets && !all_res; ++i) {  // rotating expert staging sets (leg51; leg155: 3 default)
                 if (std::getenv("Q4PF_DMA2") || (!pack_mode && !std::getenv("Q4PF_MEMCPY"))) {  // leg142: DMA staging needs unmapped device-local dst; leg157 DMA2; leg185 DMA2 default GGUF (keep predicate in sync with pf_dma2 below)
                     pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd));
                 } else if (std::getenv("Q4PF_STAGING")) {  // leg149 REJECTED (102 vs 458 tok/s): staging-heap memcpy 2x faster (22 vs 11 GB/s) but GEMM reads over PCIe collapse; aperture stays
                     pf_expg[i] = ctx.alloc_staging(rnd(mxg)); pf_expu[i] = ctx.alloc_staging(rnd(mxu)); pf_expd[i] = ctx.alloc_staging(rnd(mxd));
                 } else { pf_expg[i] = ctx.alloc(rnd(mxg)); pf_expu[i] = ctx.alloc(rnd(mxu)); pf_expd[i] = ctx.alloc(rnd(mxd)); }
+            }
+            pf_mxg = mxg; pf_mxu = mxu;  // leg199 stage-region sizing
+            if (resmod > 0 && all_res && nlay <= 64 && !exp_arena.bytes) {  // leg199: resident-experts arena (Strata architecture; Khronos ML tutorial: one memory, offset views)
+                const q4gguf::Tensor* tchk = T(blk(0, "ffn_gate_exps.weight"));
+                if (tchk && tchk->dims[2] == 256) {
+                    const uint64_t LALIGN = 4905978ULL;  // lcm(66,74,82,98): stage bases block-divisible for every grouped kernel type
+                    auto aln = [](uint64_t v, uint64_t a) { return (v + a - 1) / a * a; };
+                    const char* tn[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+                    const uint32_t nres = 255 / (uint32_t)resmod + 1;
+                    uint64_t off = 0;
+                    for (int l2 = 0; l2 < nlay; ++l2) for (int k = 0; k < 3; ++k) {
+                        const q4gguf::Tensor* t2 = T(blk(l2, tn[k]));
+                        const uint64_t eb = t2->nbytes / 256;
+                        off = aln(off, eb);  // eb-aligned: resbase blocks exact for this tensor's kernel type
+                        res_off[l2][k] = off;
+                        off += eb * nres;
+                    }
+                    arena_res_total = aln(off, LALIGN);
+                    res_nmiss = 256 - nres;
+                    arena_soff[0] = 0;
+                    arena_soff[1] = aln((uint64_t)res_nmiss * (mxg / 256), LALIGN);  // leg199: mx* are full-tensor bytes; per-expert = /256
+                    arena_soff[2] = aln(arena_soff[1] + (uint64_t)res_nmiss * (mxu / 256), LALIGN);
+                    const uint64_t set_bytes = aln(arena_soff[2] + (uint64_t)res_nmiss * (mxd / 256), LALIGN);
+                    for (int s2 = 0; s2 < 3; ++s2) arena_stage_off[s2] = arena_res_total + (uint64_t)s2 * set_bytes;
+                    exp_arena = ctx.alloc_device(rnd((size_t)(arena_res_total + (uint64_t)pfsets * set_bytes)));
+                    std::vector<vk::Context::Transfer> ops;  // fill residents via DMA on dedicated xslot 4, host-joined pre-loop
+                    for (int l2 = 0; l2 < nlay; ++l2) for (int k = 0; k < 3; ++k) {
+                        const q4gguf::Tensor* t2 = T(blk(l2, tn[k]));
+                        const uint64_t eb = t2->nbytes / 256;
+                        const uint8_t* src = (const uint8_t*)shard_base[t2->shard] + t2->file_off;
+                        for (uint32_t e = 0; e < 256; e += (uint32_t)resmod)
+                            ops.push_back(vk::Context::write(exp_arena, (size_t)(res_off[l2][k] + (uint64_t)(e / (uint32_t)resmod) * eb), src + (uint64_t)e * eb, (size_t)eb));
+                    }
+                    ctx.transfer_async_slot(ops, 4);
+                    while (!ctx.xfer_event_set(4)) sched_yield();  // one-time ~150ms stall, before any tape submit
+                    std::fprintf(stderr, "leg199 arena: resmod=%d resident=%.0fMiB total=%.0fMiB\n", resmod, arena_res_total / 1048576.0, exp_arena.bytes / 1048576.0);
+                } else resmod = 0;
             }
         }
         pf_M = M;
@@ -1425,12 +1482,34 @@ int Runner::prefill(const int32_t* toks, int M_) {
         if (!pf_dma || pf_dma2) return;  // leg157: dma2 waits via tape-head events instead
         while (!ctx.xfer_event_set(set)) sched_yield();
     };
+    auto layer_res = [&](int lay) {  // leg199: compact staging iff GU+DN cm2 both serve this layer (shared GTAB32)
+        if (resmod <= 0 || !exp_arena.bytes || !cm2_on || !pf_dma) return false;
+        if (std::getenv("Q4CM2GU_OFF") || std::getenv("Q4CM2IQ") || std::getenv("PF_GEMV")) return false;
+        const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
+        const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
+        const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
+        if (!tg || !tu || !td) return false;
+        const bool gu = tg->type == tu->type && (tg->type == 16 || tg->type == 17 || tg->type == 22);
+        const bool dn = td->type == 17 || td->type == 22 || td->type == 18;
+        return gu && dn;
+    };
     auto stage_gu = [&](int lay, int set) {  // leg197 ceiling probe
         if (std::getenv("Q4PF_SKIPSTAGE")) return;
         auto t0 = std::chrono::steady_clock::now();
         const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
         const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
-        if (pf_dma) {
+        if (layer_res(lay)) {  // leg199: stage missing experts only, compact ranks (sort32 GTAB encoding matches)
+            const uint32_t ebg = (uint32_t)(tg->nbytes / 256), ebu = (uint32_t)(tu->nbytes / 256);
+            const uint8_t* sg = (const uint8_t*)shard_base[tg->shard] + tg->file_off;
+            const uint8_t* su = (const uint8_t*)shard_base[tu->shard] + tu->file_off;
+            std::vector<vk::Context::Transfer> ops;
+            uint32_t rank = 0;
+            for (uint32_t e = 0; e < 256; ++e) { if (e % (uint32_t)resmod == 0) continue;
+                ops.push_back(vk::Context::write(exp_arena, (size_t)(arena_stage_off[set] + arena_soff[0] + (uint64_t)rank * ebg), sg + (uint64_t)e * ebg, ebg));
+                ops.push_back(vk::Context::write(exp_arena, (size_t)(arena_stage_off[set] + arena_soff[1] + (uint64_t)rank * ebu), su + (uint64_t)e * ebu, ebu));
+                ++rank; }
+            ctx.transfer_async_slot(ops, set);
+        } else if (pf_dma) {
             std::vector<vk::Context::Transfer> ops;
             ops.push_back(vk::Context::write(pf_expg[set], 0, (const uint8_t*)shard_base[tg->shard] + tg->file_off, tg->nbytes));
             ops.push_back(vk::Context::write(pf_expu[set], 0, (const uint8_t*)shard_base[tu->shard] + tu->file_off, tu->nbytes));
@@ -1445,7 +1524,15 @@ int Runner::prefill(const int32_t* toks, int M_) {
         if (std::getenv("Q4PF_SKIPSTAGE")) return;
         auto t0 = std::chrono::steady_clock::now();
         const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
-        if (pf_dma) {
+        if (layer_res(lay)) {  // leg199: DN missing experts only
+            const uint32_t ebd = (uint32_t)(td->nbytes / 256);
+            const uint8_t* sd = (const uint8_t*)shard_base[td->shard] + td->file_off;
+            std::vector<vk::Context::Transfer> ops;
+            uint32_t rank = 0;
+            for (uint32_t e = 0; e < 256; ++e) { if (e % (uint32_t)resmod == 0) continue;
+                ops.push_back(vk::Context::write(exp_arena, (size_t)(arena_stage_off[set] + arena_soff[2] + (uint64_t)rank * ebd), sd + (uint64_t)e * ebd, ebd)); ++rank; }
+            ctx.transfer_async_slot(ops, pf_dma2 ? pfsets + set : set);
+        } else if (pf_dma) {
             std::vector<vk::Context::Transfer> ops;
             ops.push_back(vk::Context::write(pf_expd[set], 0, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes));
             ctx.transfer_async_slot(ops, pf_dma2 ? pfsets + set : set);  // leg157: DN on own xslot/event
@@ -1706,11 +1793,13 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const bool cm2dn3 = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 18;  // leg191: DN18 cm2 (il32-39)
             const bool cm2gu22 = cm2dn3 && !std::getenv("Q4CM2GU_OFF") && tg_all->type == 22 && tu_all->type == 22;  // leg191: GU22 cm2 (il32-39)
             const bool cm2gu = cm2gu16 || cm2gu17 || cm2gu22;
+            const bool res_layer = layer_res(il);  // leg199 (false when arena empty)
             const int gu_slot = cm2gu16 ? 16 : cm2gu22 ? 22 : 17;  // leg191: 16=iq2xxs_b 17=iq2b 22=iq2s_b  // leg189: DN22 cm2 (il24-31)  // leg188: GU16 cm2 (24 layers) DEFAULT-OFF (TG saves 46ms/2pass GPU but wall wash: host-staging-bound regime; Q4CM2GU_ON=1 enables)  // leg187: cm2_iq2b DN-only grouped IQ2_XS (24 layers il0-23; GU/DN types always differ in this GGUF so all-17 never fires — measured). GU stays incumbent 16-layout; DN reads 16-layout X via xstart16, writes 32-layout via ystart32.
             const uint32_t NP32B = NP + 7936;  // leg187: 32-layout row bound (pad <=31/expert)
             static const uint32_t CM2TN = std::getenv("Q4CM2TN") ? (uint32_t)atoi(std::getenv("Q4CM2TN")) : 64;  // leg192 sweep
             static const uint32_t CM2TK = std::getenv("Q4CM2TK") ? (uint32_t)atoi(std::getenv("Q4CM2TK")) : 256;  // leg192 sweep
-            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot) {
+            auto bb_of = [](int s2) { return s2 == 16 ? 66u : s2 == 22 ? 82u : s2 == 18 ? 98u : 74u; };  // leg199 block bytes by slot
+            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot, uint32_t rb, uint32_t sb) {  // leg199 rb/sb arena block bases
                 const std::array<uint32_t, 8> key{NP32B, N, K, 32u, CM2TN, MX, tag, N};  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
                 auto pit = cm2_pipes.find(key);
                 if (pit == cm2_pipes.end()) {
@@ -1721,12 +1810,12 @@ int Runner::prefill(const int32_t* toks, int M_) {
                     pit = cm2_pipes.emplace(key, ctx.pipeline(libref, kname, cst)).first;
                 }
                 vk::Dispatch d; d.p = &pit->second;
-                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32)};
+                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32), vk::Arg::V(rb), vk::Arg::V(sb)};  // leg199 PC bases
                 d.grid[0] = N / CM2TN; d.grid[1] = 256 + NP / 32; d.tg[0] = 256; run1(d);  // leg188: grid.y = slices32 bound (256 + NP/32); nmeta32 guard inside exits empties
             };
             if (cm2dn || cm2dn2 || cm2dn3) {  // leg187/189/191: sort32 tables now (segment A tape); DN consumes in segment B
                 vk::Dispatch d; d.p = &pipe["sort32"];
-                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_osc), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_osc32), vk::Arg::B(pf_tok32), vk::Arg::B(pf_nmeta32), vk::Arg::V(NP32B), vk::Arg::V((uint32_t)(FF * NE / 256)), vk::Arg::V(cm2gu ? 1u : 0u)};  // leg188 x32
+                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_osc), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_osc32), vk::Arg::B(pf_tok32), vk::Arg::B(pf_nmeta32), vk::Arg::V(NP32B), vk::Arg::V((uint32_t)(FF * NE / 256)), vk::Arg::V(cm2gu ? 1u : 0u), vk::Arg::V(res_layer ? (uint32_t)resmod : 0u)};  // leg188 x32 + leg199 resmod
                 d.grid[0] = 1; d.tg[0] = 256; run1(d); }
             if (true) { vk::Dispatch d; d.p = &pipe["gather_idx_rows"];  // leg187: GU always incumbent 16-layout gather
                 d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gx), vk::Arg::V(NE)};
@@ -1754,8 +1843,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(pf_gx), vk::Arg::B(pf_xt32), vk::Arg::V(NPpad), vk::Arg::V(NE), vk::Arg::V(NE)};
                 dq.grid[0] = (NE + 31) / 32; dq.grid[1] = (NPpad + 31) / 32; dq.tg[0] = 256; run1(dq);
-                cm2iq_gemm(pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot);  // leg190: slot16=iq2xxs_b, 17=iq2b
-                cm2iq_gemm(pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot);
+                cm2iq_gemm(res_layer ? exp_arena : pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, res_layer ? (uint32_t)(res_off[il][0] / bb_of(gu_slot)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[0]) / bb_of(gu_slot)) : 0u);  // leg190+199: slot16=iq2xxs_b, 17=iq2b
+                cm2iq_gemm(res_layer ? exp_arena : pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, res_layer ? (uint32_t)(res_off[il][1] / bb_of(gu_slot)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[1]) / bb_of(gu_slot)) : 0u);  // leg199
             } else if (pf_exact) {
             gemv_x(pf_expg[il % pfsets], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
             gemv_x(pf_expu[il % pfsets], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
@@ -1779,7 +1868,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 } else { vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(cm2gu ? pf_egu32 : pf_egu), vk::Arg::B(pf_xt32), vk::Arg::V(dnrows), vk::Arg::V(FF), vk::Arg::V(FF)};
                 dq.grid[0] = (FF + 31) / 32; dq.grid[1] = (dnrows + 31) / 32; dq.tg[0] = 256; run1(dq); }
-                cm2iq_gemm(pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu16 ? 117u : 17u) : cm2dn2 ? (cm2gu17 ? 122u : 22u) : (cm2gu22 ? 118u : 18u), cm2dn ? 17 : cm2dn2 ? 22 : 18);  // leg189-191: slot18=iq3xxs_b; tag+100 when GU cm2 feeds 32-layout
+                cm2iq_gemm(res_layer ? exp_arena : pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu16 ? 117u : 17u) : cm2dn2 ? (cm2gu17 ? 122u : 22u) : (cm2gu22 ? 118u : 18u), cm2dn ? 17 : cm2dn2 ? 22 : 18, res_layer ? (uint32_t)(res_off[il][2] / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[2]) / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u);  // leg189-191+199: slot18=iq3xxs_b; tag+100 when GU cm2 feeds 32-layout
             } else if (pf_exact) {
             gemv_x(pf_expd[il % pfsets], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
