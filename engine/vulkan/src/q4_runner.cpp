@@ -1227,7 +1227,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         return;
     }
     if (type == 8 && scale == 1.0f && cm2_on && !std::getenv("Q4CM2Q8") && !std::getenv("PF_GEMV") && woff == 0 &&
-        M % 128 == 0 && N % 64 == 0 && K % 256 == 0) {  // leg184: cm2 Q8_0 dense GEMM (probe 15.38 TFLOPS TM128/TN64 vs q8_gemm 7.42T; PR #12767 coopmat2 2.3x int-dot RTX3090)
+        M % 128 == 0 && N % 64 == 0 && K % 256 == 0) {  // leg184: cm2 Q8_0 dense GEMM (probe 15.38 TFLOPS TM128/TN64 vs q8_gemm 7.42T); leg198 scaled-shape widening REVERTED (633 vs 642: scaled cm2 slower than q8_gemm in-situ + clamp tax)
         if (!act16t.bytes) act16t = ctx.alloc((size_t)8 << 20);  // leg182: fixed-size, never realloc (descriptor-cache stale-handle race)
         vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
         dq.args = {vk::Arg::B(X, xoff), vk::Arg::B(act16t), vk::Arg::V(M), vk::Arg::V(K), vk::Arg::V(xstride)};
@@ -1240,8 +1240,8 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
             pit = cm2_pipes.emplace(key, ctx.pipeline(cm2_lib_q8, "cm2_q8", cst)).first;
         }
         vk::Dispatch d; d.p = &pit->second;
-        d.args = {vk::Arg::B(W), vk::Arg::B(act16t), vk::Arg::B(Y, yoff)};
-        d.grid[0] = N / 64; d.grid[1] = M / 128; d.tg[0] = 256; run1(d);
+        d.args = {vk::Arg::B(W), vk::Arg::B(act16t), vk::Arg::B(Y, yoff), vk::Arg::V(scale)};  // leg198 PC oscale
+        d.grid[0] = (N + 63) / 64; d.grid[1] = (M + 127) / 128; d.tg[0] = 256; run1(d);  // leg198 ceil (clamp drops OOB stores)
         return;
     }
     const uint32_t Mp = (M + 63) / 64 * 64;

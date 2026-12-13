@@ -22,6 +22,7 @@ struct block_q8_0_packed16 { float16_t d; int16_t qs[16]; };
 layout(set = 0, binding = 0) readonly buffer W { block_q8_0 w[]; };  // leg178: ggml form (block-struct array SSBO)
 layout(set = 0, binding = 1) readonly buffer XT { float16_t a[]; };
 layout(set = 0, binding = 2) writeonly buffer D { float d[]; };
+layout(push_constant) uniform PC { float scale; } pc;  // leg198: oscale (was spec-only)
 layout(local_size_x = 256) in;
 const uint IQ2XS_GRID_LO[512] = uint[512](
         0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -301,12 +302,12 @@ void main() {
     const uvec2 tileID = gl_WorkGroupID.xy;
     coopmat<float, gl_ScopeWorkgroup, TILE_N, TILE_M, gl_MatrixUseAccumulator> result;
     result = coopmat<float, gl_ScopeWorkgroup, TILE_N, TILE_M, gl_MatrixUseAccumulator>(float(0.0));
-    tensorLayoutNV<2> tA = createTensorLayoutNV(2);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tA = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);  // leg198 clamp (ggml mul_mm_cm2 pattern)
     tA = setTensorLayoutBlockSizeNV(tA, 1, 32u);  // leg184: Q8_0 QUANT_K=32  // leg178: block=256 elems (ggml order: blocksize BEFORE dims)
     tA = setTensorLayoutDimensionNV(tA, N, K);
-    tensorLayoutNV<2> tB = createTensorLayoutNV(2);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tB = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);  // leg198
     tB = setTensorLayoutDimensionNV(tB, K, M);
-    tensorLayoutNV<2> tC = createTensorLayoutNV(2);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tC = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);  // leg198: OOB stores dropped -> partial N/M tiles safe
     tC = setTensorLayoutDimensionNV(tC, N, M);
     tC = setTensorLayoutStrideNV(tC, 1, YS);
     for (uint k0 = 0u; k0 < K; k0 += TILE_K) {
@@ -316,5 +317,6 @@ void main() {
         coopMatLoadTensorNV(mB, a, 0, sliceTensorLayoutNV(tB, k0, TILE_K, TILE_M * tileID.y, TILE_M));
         result = coopMatMulAdd(mA, mB, result);
     }
+    result = result * pc.scale;  // leg198 oscale
     coopMatStoreTensorNV(result, d, 0, sliceTensorLayoutNV(tC, TILE_N * tileID.x, TILE_N, TILE_M * tileID.y, TILE_M));
 }

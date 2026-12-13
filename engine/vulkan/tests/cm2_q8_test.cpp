@@ -169,7 +169,8 @@ static void shape(vk::Context& ctx, int lg, int la, uint32_t M, uint32_t N, uint
     da.args = {vk::Arg::B(bx), vk::Arg::B(bx16), vk::Arg::V(M), vk::Arg::V(K), vk::Arg::V(K)};
     da.grid[0] = (M * K + 255) / 256; da.tg[0] = 256;
     vk::Dispatch d; d.p = &pg;
-    d.args = {vk::Arg::B(bw), vk::Arg::B(bx16), vk::Arg::B(bd)};
+    float pscale = std::getenv("CM2Q8_SCALE") ? std::atof(std::getenv("CM2Q8_SCALE")) : 1.0f;  // leg198
+    d.args = {vk::Arg::B(bw), vk::Arg::B(bx16), vk::Arg::B(bd), vk::Arg::V(pscale)};  // leg198 PC oscale
     d.grid[0] = (N + TN - 1) / TN; d.grid[1] = (M + TM - 1) / TM; d.tg[0] = 256;
     ctx.run({da, d});
     double se = 0, sa = 0;
@@ -179,6 +180,7 @@ static void shape(vk::Context& ctx, int lg, int la, uint32_t M, uint32_t N, uint
         for (uint32_t n = 0; n < N; ++n) {
             double s = 0;
             for (uint32_t k = 0; k < K; ++k) s += (double)xfr[(size_t)m * K + k] * deq(wb[(size_t)n * (K / 32) + k / 32], k & 31);
+            s *= pscale;  // leg198
             double got = bd_f[(size_t)m * N + n];
             se += (got - s) * (got - s); sa += s * s;
         }
