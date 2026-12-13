@@ -148,7 +148,8 @@ private:
     vk::Buffer pf_Ae, pf_SXe;  // leg56 grouped-expert GEMM activations [NPpad][NE] int8 + scales
     vk::Buffer pf_gtab;  // leg56b GEMM group table {expert,start,rows16} slice entries
     vk::Buffer pf_gtab32, pf_osc32, pf_tok32, pf_nmeta32;  // leg187 cm2_iq2b 32-layout tables (sort32)
-    vk::Buffer pf_gx32, pf_xt32, pf_egu32, pf_euu32;  // leg187 cm2_iq2b activations/outputs (pf_gx32 doubles as DN out)
+    vk::Buffer pf_gx32, pf_xt32, pf_egu32, pf_euu32;
+    vk::Buffer pf_gbeta, pf_gg;  // leg200 gdn_cm2 prep outputs [M][NVH] (lazy)  // leg187 cm2_iq2b activations/outputs (pf_gx32 doubles as DN out)
     vk::Buffer pf_cnt, pf_cur, pf_pst, pf_nmeta;  // leg59 GPU sort state
     vk::Buffer pf_A, pf_SX, pf_SUM;
     uint32_t pf_M = 0;

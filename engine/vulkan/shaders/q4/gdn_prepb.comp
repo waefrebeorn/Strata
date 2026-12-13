@@ -1,0 +1,24 @@
+// gdn_prepb.comp - leg200: per-(tok,head) beta/g for gdn_cm2 (same formulas as gdn_step).
+// beta = sigmoid(BA[tok][h]); g = ALOG[h]*softplus(BA[tok][NVH+h] + DTB[h]).
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer BA { float ba[]; };
+layout(set = 0, binding = 1) readonly buffer AL { float alog[]; };
+layout(set = 0, binding = 2) readonly buffer DT { float dtb[]; };
+layout(set = 0, binding = 3) writeonly buffer BE { float be[]; };
+layout(set = 0, binding = 4) writeonly buffer GO { float go[]; };
+layout(push_constant) uniform PC { uint nvh; uint bstride; } pc;
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+float softplus(float v) {
+    if (v > 20.0) return v;
+    if (v < -20.0) return exp(v);
+    return log(1.0 + exp(v));
+}
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint tok = idx / pc.nvh;
+    uint h = idx % pc.nvh;
+    uint bo = tok * pc.bstride + h;
+    be[idx] = sigmoid(ba[bo]);
+    go[idx] = alog[h] * softplus(ba[bo + pc.nvh] + dtb[h]);
+}

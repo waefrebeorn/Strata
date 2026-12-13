@@ -231,14 +231,14 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp",
                            "q5k_logits.comp", "q5k_logits_pk.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
-                           "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
+                           "gdn_prep_l2.comp", "gdn_step.comp", "gdn_prepb.comp", "gdn_cm2.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",  // leg200
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
                            "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
-                           "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
+                           "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",  // leg200
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
                            "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "sort32", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "act_f16t2", "silu_tpose", "f16_mv"};  // leg170+leg176+leg179 (cm2_gemm2/cm2_q5k built per-shape on demand)
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
@@ -1670,14 +1670,27 @@ int Runner::prefill(const int32_t* toks, int M_) {
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
                 d.args = {vk::Arg::B(pf_qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS), vk::Arg::V(CONVD)};
                 d.grid[0] = NKH; d.grid[1] = 2; d.grid[2] = M; d.tg[0] = DK; run1(d); }
-            {   vk::Dispatch d; d.p = &pipe["gdn_step"];
+            if (!std::getenv("Q4GDNCM2_OFF")) {  // leg200: ggml PR#30207 WY-cm2 port default-on (probe 3.9x, relRMS 7e-6 bf16 split; fp16 split measured wrong last=82 in-situ)
+                if (!pf_gbeta.bytes) { pf_gbeta = A((size_t)M * NVH); pf_gg = A((size_t)M * NVH); }
+                {   vk::Dispatch d; d.p = &pipe["gdn_prepb"];
+                    d.args = {vk::Arg::B(pf_ba), vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))), vk::Arg::B(pf_gbeta), vk::Arg::B(pf_gg), vk::Arg::V(NVH), vk::Arg::V(2 * NVH)};
+                    d.grid[0] = (M * NVH + 255) / 256; d.tg[0] = 256; run1(d); }
+                {   vk::Dispatch d; d.p = &pipe["gdn_cm2"];
+                    d.args = {vk::Arg::B(pf_qkv), vk::Arg::B(pf_qkv, NKH * DK * 4), vk::Arg::B(pf_qkv, 2 * NKH * DK * 4),
+                              vk::Arg::B(pf_gg), vk::Arg::B(pf_gbeta), vk::Arg::B(delta_state[il]), vk::Arg::B(pf_y),
+                              vk::Arg::V(NVH), vk::Arg::V((uint32_t)M), vk::Arg::V(1u), vk::Arg::V(0u),
+                              vk::Arg::V(DK), vk::Arg::V(CONVD), vk::Arg::V(0u), vk::Arg::V(DK), vk::Arg::V(CONVD), vk::Arg::V(0u),
+                              vk::Arg::V(DV), vk::Arg::V(CONVD), vk::Arg::V(0u), vk::Arg::V(1u), vk::Arg::V(NVH), vk::Arg::V(0u),
+                              vk::Arg::V(NKH), vk::Arg::V(1u), vk::Arg::V(QSCALE), vk::Arg::V(1u)};
+                    d.grid[0] = DV / 32; d.grid[1] = 1; d.grid[2] = NVH; d.tg[0] = 128; d.tg[1] = 1; d.tg[2] = 1; run1(d); }
+            } else {   vk::Dispatch d; d.p = &pipe["gdn_step"];
                 d.args = {vk::Arg::B(pf_qkv), vk::Arg::B(pf_qkv), vk::Arg::B(pf_qkv),
                           vk::Arg::B(pf_z), vk::Arg::B(pf_ba), vk::Arg::B(pf_ba),
                           vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
                           vk::Arg::B(delta_state[il]), vk::Arg::B(pf_y), vk::Arg::B(pf_yo),
                           vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE),
                           vk::Arg::V(M), vk::Arg::V(CONVD), vk::Arg::V(2 * NVH)};
-                d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
+                d.grid[0] = NVH; d.tg[0] = DV; run1(d); }  // leg200 else-branch
             {   vk::Dispatch d; d.p = &pipe["gdn_norm_gate"];
                 d.args = {vk::Arg::B(pf_y), vk::Arg::B(pf_z), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
                           vk::Arg::V(NVH), vk::Arg::V(DV), vk::Arg::V(EPS)};
@@ -1798,20 +1811,24 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const uint32_t NP32B = NP + 7936;  // leg187: 32-layout row bound (pad <=31/expert)
             static const uint32_t CM2TN = std::getenv("Q4CM2TN") ? (uint32_t)atoi(std::getenv("Q4CM2TN")) : 64;  // leg192 sweep
             static const uint32_t CM2TK = std::getenv("Q4CM2TK") ? (uint32_t)atoi(std::getenv("Q4CM2TK")) : 256;  // leg192 sweep
+            static const uint32_t CM2TN_GU = std::getenv("Q4CM2TN_GU") ? (uint32_t)atoi(std::getenv("Q4CM2TN_GU")) : CM2TN;  // leg200 per-side sweep
+            static const uint32_t CM2TK_GU = std::getenv("Q4CM2TK_GU") ? (uint32_t)atoi(std::getenv("Q4CM2TK_GU")) : CM2TK;
+            static const uint32_t CM2TN_DN = std::getenv("Q4CM2TN_DN") ? (uint32_t)atoi(std::getenv("Q4CM2TN_DN")) : CM2TN;
+            static const uint32_t CM2TK_DN = std::getenv("Q4CM2TK_DN") ? (uint32_t)atoi(std::getenv("Q4CM2TK_DN")) : CM2TK;
             auto bb_of = [](int s2) { return s2 == 16 ? 66u : s2 == 22 ? 82u : s2 == 18 ? 98u : 74u; };  // leg199 block bytes by slot
-            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot, uint32_t rb, uint32_t sb) {  // leg199 rb/sb arena block bases
-                const std::array<uint32_t, 8> key{NP32B, N, K, 32u, CM2TN, MX, tag, N};  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
+            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot, uint32_t rb, uint32_t sb, uint32_t tn, uint32_t tk) {  // leg199 rb/sb + leg200 tiles
+                const std::array<uint32_t, 8> key{NP32B, N, K, 32u, tn, MX, tag, N + tk * 1048576u};  // leg200: key[4]=tn, key[7]=N+tk<<20 (tk distinguishes pipelines)  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
                 auto pit = cm2_pipes.find(key);
                 if (pit == cm2_pipes.end()) {
                     int& libref = (lib_slot == 16) ? cm2_lib_iq2xxs : (lib_slot == 22) ? cm2_lib_iq2s : (lib_slot == 18) ? cm2_lib_iq3xxs : cm2_lib_iq2b;  // leg188/189
                     const char* kname = (lib_slot == 16) ? "cm2_iq2xxs_b" : (lib_slot == 22) ? "cm2_iq2s_b" : (lib_slot == 18) ? "cm2_iq3xxs_b" : "cm2_iq2b";
                     if (libref < 0) libref = ctx.compile({(lib_slot == 16) ? "cm2_iq2xxs_b.comp" : (lib_slot == 22) ? "cm2_iq2s_b.comp" : (lib_slot == 18) ? "cm2_iq3xxs_b.comp" : "cm2_iq2b.comp"});
-                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, CM2TN).u(5, CM2TK).u(7, N).u(9, MX).u(10, (tag == 117u || tag == 122u || tag == 118u) ? 0u : 1u);  // leg191 tag118 too  // leg190: DN117/DN122 read .z (32-layout in)  // leg188: spec10 XSEL — DN117 reads .z(32-layout in), GU16/DN17/DN22 read .w(16-layout in)
+                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, tn).u(5, tk).u(7, N).u(9, MX).u(10, (tag == 117u || tag == 122u || tag == 118u) ? 0u : 1u);  // leg191 tag118 too  // leg190: DN117/DN122 read .z (32-layout in)  // leg188: spec10 XSEL — DN117 reads .z(32-layout in), GU16/DN17/DN22 read .w(16-layout in)
                     pit = cm2_pipes.emplace(key, ctx.pipeline(libref, kname, cst)).first;
                 }
                 vk::Dispatch d; d.p = &pit->second;
                 d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32), vk::Arg::V(rb), vk::Arg::V(sb)};  // leg199 PC bases
-                d.grid[0] = N / CM2TN; d.grid[1] = 256 + NP / 32; d.tg[0] = 256; run1(d);  // leg188: grid.y = slices32 bound (256 + NP/32); nmeta32 guard inside exits empties
+                d.grid[0] = N / tn; d.grid[1] = 256 + NP / 32; d.tg[0] = 256; run1(d);  // leg188: grid.y = slices32 bound (256 + NP/32); nmeta32 guard inside exits empties
             };
             if (cm2dn || cm2dn2 || cm2dn3) {  // leg187/189/191: sort32 tables now (segment A tape); DN consumes in segment B
                 vk::Dispatch d; d.p = &pipe["sort32"];
@@ -1843,8 +1860,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(pf_gx), vk::Arg::B(pf_xt32), vk::Arg::V(NPpad), vk::Arg::V(NE), vk::Arg::V(NE)};
                 dq.grid[0] = (NE + 31) / 32; dq.grid[1] = (NPpad + 31) / 32; dq.tg[0] = 256; run1(dq);
-                cm2iq_gemm(res_layer ? exp_arena : pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, res_layer ? (uint32_t)(res_off[il][0] / bb_of(gu_slot)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[0]) / bb_of(gu_slot)) : 0u);  // leg190+199: slot16=iq2xxs_b, 17=iq2b
-                cm2iq_gemm(res_layer ? exp_arena : pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, res_layer ? (uint32_t)(res_off[il][1] / bb_of(gu_slot)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[1]) / bb_of(gu_slot)) : 0u);  // leg199
+                cm2iq_gemm(res_layer ? exp_arena : pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, res_layer ? (uint32_t)(res_off[il][0] / bb_of(gu_slot)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[0]) / bb_of(gu_slot)) : 0u, CM2TN_GU, CM2TK_GU);  // leg190+199+200
+                cm2iq_gemm(res_layer ? exp_arena : pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, res_layer ? (uint32_t)(res_off[il][1] / bb_of(gu_slot)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[1]) / bb_of(gu_slot)) : 0u, CM2TN_GU, CM2TK_GU);  // leg199+200
             } else if (pf_exact) {
             gemv_x(pf_expg[il % pfsets], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
             gemv_x(pf_expu[il % pfsets], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
@@ -1868,7 +1885,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 } else { vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(cm2gu ? pf_egu32 : pf_egu), vk::Arg::B(pf_xt32), vk::Arg::V(dnrows), vk::Arg::V(FF), vk::Arg::V(FF)};
                 dq.grid[0] = (FF + 31) / 32; dq.grid[1] = (dnrows + 31) / 32; dq.tg[0] = 256; run1(dq); }
-                cm2iq_gemm(res_layer ? exp_arena : pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu16 ? 117u : 17u) : cm2dn2 ? (cm2gu17 ? 122u : 22u) : (cm2gu22 ? 118u : 18u), cm2dn ? 17 : cm2dn2 ? 22 : 18, res_layer ? (uint32_t)(res_off[il][2] / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[2]) / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u);  // leg189-191+199: slot18=iq3xxs_b; tag+100 when GU cm2 feeds 32-layout
+                cm2iq_gemm(res_layer ? exp_arena : pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu16 ? 117u : 17u) : cm2dn2 ? (cm2gu17 ? 122u : 22u) : (cm2gu22 ? 118u : 18u), cm2dn ? 17 : cm2dn2 ? 22 : 18, res_layer ? (uint32_t)(res_off[il][2] / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[2]) / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u, CM2TN_DN, CM2TK_DN);  // leg189-191+199+200: slot18=iq3xxs_b; tag+100 when GU cm2 feeds 32-layout
             } else if (pf_exact) {
             gemv_x(pf_expd[il % pfsets], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
