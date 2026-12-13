@@ -73,6 +73,8 @@ target_link_libraries(cm2_pf_test PRIVATE vk_rt)
 add_executable(cm2_iq2_test tests/cm2_iq2_test.cpp)
 target_link_libraries(cm2_iq2_test PRIVATE vk_rt)
 add_executable(cm2_q5k_test tests/cm2_q5k_test.cpp)
+add_executable(fa_cm2_test tests/fa_cm2_test.cpp)
+target_link_libraries(fa_cm2_test PRIVATE vk_rt)  # leg203
 target_link_libraries(cm2_q5k_test PRIVATE vk_rt)
 add_executable(cm2_q4k_test tests/cm2_q4k_test.cpp)
 target_link_libraries(cm2_q4k_test PRIVATE vk_rt)

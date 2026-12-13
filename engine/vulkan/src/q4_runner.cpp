@@ -232,16 +232,20 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "q5k_logits.comp", "q5k_logits_pk.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_prepb.comp", "gdn_cm2.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",  // leg200
-                           "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
+                           "qsa_split.comp", "qsa_attn.comp", "qsa_gate.comp", "fa_cm2.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",  // leg203 fa_cm2+qsa_gate
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
                            "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
-                           "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",  // leg200
+                           "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2",  // leg203
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
                            "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "sort32", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "act_f16t2", "silu_tpose", "f16_mv"};  // leg170+leg176+leg179 (cm2_gemm2/cm2_q5k built per-shape on demand)
-    for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
+    for (auto* n : names) { if (std::string(n) != "fa_cm2") pipe[n] = ctx.pipeline(lib, n); }  // leg203: fa_cm2 created below with spec constants (default Br=1 FPEs driver nvvm)
+    {   vk::Constants fac;  // leg203 fa_cm2 specs {WGS,Br,Bc,HSK,HSV,Clamp,D_split}: ggml coopmat2 tuning (HD>=256 -> Bc=32)
+        const uint32_t fa_br = 64, fa_bc = std::getenv("FA_BC") ? (uint32_t)atoi(std::getenv("FA_BC")) : (HD >= 256 ? 32 : 64);
+        fac.u(0, 128); fac.u(1, fa_br); fac.u(2, fa_bc); fac.u(3, HD); fac.u(4, HD); fac.u(5, 0); fac.u(6, 8);  // leg203: FA_BC env kept for sweep
+        pipe["fa_cm2"] = ctx.pipeline(lib, "fa_cm2", fac); }
     cm2_lib = lib; cm2_on = !std::getenv("Q4CM2");  // leg176
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -1749,11 +1753,42 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 d.args = {vk::Arg::B(pf_k), vk::Arg::B(pf_v), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
                           vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(pos0)};
                 d.grid[0] = (NKV * HD + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
-            {   vk::Dispatch d; d.p = &pipe["qsa_attn"];
-                d.args = {vk::Arg::B(pf_qq), vk::Arg::B(pf_gt), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
-                          vk::Arg::B(pf_attnout), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(pos0),
-                          vk::Arg::V(1.0f / 16.0f)};
-                d.grid[0] = NH; d.grid[1] = M; d.tg[0] = 256; run1(d); }
+            {   const uint32_t fa_kv = pos0 + M;  // leg203 fa_cm2 (default on; Q4FA_OFF opts out). Guards: tile-aligned shapes only.
+                const bool fa_ok = !std::getenv("Q4FA_OFF") && (M % 64u) == 0 && (fa_kv % 32u) == 0;
+                if (!fa_ok) {
+                    vk::Dispatch d; d.p = &pipe["qsa_attn"];
+                    d.args = {vk::Arg::B(pf_qq), vk::Arg::B(pf_gt), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]),
+                              vk::Arg::B(pf_attnout), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(pos0),
+                              vk::Arg::V(1.0f / 16.0f)};
+                    d.grid[0] = NH; d.grid[1] = M; d.tg[0] = 256; run1(d);
+                } else {
+                    if ((int)fa_kv != pf_famask_kv) {  // causal mask [M][KV] f16: 0 if kv <= pos0+tok else -inf
+                        if (!pf_famask.bytes || pf_famask.bytes < (size_t)M * fa_kv * 2) pf_famask = ctx.alloc((size_t)M * fa_kv * 2);
+                        uint16_t* mp = pf_famask.as<uint16_t>();
+                        for (uint32_t t = 0; t < M; ++t) for (uint32_t j = 0; j < fa_kv; ++j) mp[(size_t)t * fa_kv + j] = (j <= pos0 + t) ? (uint16_t)0 : (uint16_t)0xfc00;
+                        pf_famask_kv = (int)fa_kv;
+                    }
+                    const uint32_t fa_br = 64;
+                    const uint32_t nh_pow2 = 1u << (31u - (uint32_t)__builtin_clz(NH));
+                    vk::Dispatch d; d.p = &pipe["fa_cm2"];
+                    d.args = {vk::Arg::B(pf_qq), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]), vk::Arg::B(pf_famask), vk::Arg::B(pf_qq), vk::Arg::B(pf_attnout),
+                              vk::Arg::V(M), vk::Arg::V(fa_kv),
+                              vk::Arg::V(NH), vk::Arg::V(M), vk::Arg::V(1u),
+                              vk::Arg::V(NH), vk::Arg::V(1u),
+                              vk::Arg::V(NKV), vk::Arg::V(1u),
+                              vk::Arg::V(NKV), vk::Arg::V(1u),
+                              vk::Arg::V(M), vk::Arg::V(1u), vk::Arg::V(1u),
+                              vk::Arg::V(NH * HD), vk::Arg::V(HD * 4), vk::Arg::V(0u),
+                              vk::Arg::V(NKV * HD / 4), vk::Arg::V(HD * 4), vk::Arg::V(0u),
+                              vk::Arg::V(NKV * HD / 4), vk::Arg::V(HD * 4), vk::Arg::V(0u),
+                              vk::Arg::V(1.0f / 16.0f), vk::Arg::V(0.0f), vk::Arg::V(0.0f),
+                              vk::Arg::V((1u << 16) | nh_pow2), vk::Arg::V(1.0f), vk::Arg::V(1.0f),
+                              vk::Arg::V(1u), vk::Arg::V(fa_kv), vk::Arg::V(1u)};
+                    d.grid[0] = (M + fa_br - 1) / fa_br; d.grid[1] = NH; d.tg[0] = 128; run1(d);
+                    vk::Dispatch dg; dg.p = &pipe["qsa_gate"];  // sigmoid gate (was qsa_attn epilogue)
+                    dg.args = {vk::Arg::B(pf_gt), vk::Arg::B(pf_attnout), vk::Arg::V(M * NH * HD)};
+                    dg.grid[0] = (M * NH * HD + 255) / 256; dg.tg[0] = 256; run1(dg);
+                } }
             const q4gguf::Tensor* to = T(blk(il, "attn_output.weight"));
             gemm_b(DW(blk(il, "attn_output.weight")), to->type, pf_attnout, pf_block, NH * HD, NE, 1.0f, 0, 0, 0, M);
         }

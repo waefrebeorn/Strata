@@ -140,6 +140,7 @@ private:
     int pfsets = 2;  // leg186 default 2 (was 3, leg155); Q4PFSETS env clamps [2,3]
     vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
     vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
+    vk::Buffer pf_famask; int pf_famask_kv = -1;  // leg203 fa_cm2 causal mask [M][KV] f16 (rebuilt when KV changes)
     vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
     vk::Buffer pf_ple_emb, pf_ple_key, pf_ple_val, pf_ple_kn, pf_ple_qn, pf_ple_gate, pf_ple_gated, pf_ple_nrm;  // leg52 batched PLE
     vk::Buffer pf_pval, pf_pidx, pf_outidx, pf_outval;  // leg52 batched head
