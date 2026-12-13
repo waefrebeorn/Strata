@@ -29,6 +29,7 @@ struct Runner {
     std::unordered_map<std::string, vk::Buffer> dev_pk;  // leg144: planar-repacked Q6_K copies (decode)
     bool q6k_pk = false;  // leg144: Q6K_PACKED env
     bool q4idot = false;  // leg147: Q4IDOT env (int8-act Q4_K decode MV)
+    bool gu_fused = false;  // leg170 REJECTED as default (graph -6%, hybrid +0.6%): Q4GU_FUSED env-gated; interleaved PCIe streams lose prefetch
     bool q5k_pk = false;  // leg151 REJECTED (81.6 vs 77.6ms logits): packed-planar Q5_K slower than warp-per-row incumbent; env-gated off
     vk::Buffer xq_scratch, xs_scratch;  // leg147 activation quantize scratch
     std::unordered_map<std::string, vk::Pipeline> pipe;
@@ -114,7 +115,11 @@ private:
     void gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
                 uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr, uint32_t xstride,
                 size_t yoff = 0, size_t xoff = 0, const vk::Buffer* IDX = nullptr,
-                const vk::Buffer* YOFF = nullptr);  // YOFF: per-group y row offsets (leg87, IQ2XXS/XS only)
+                const vk::Buffer* YOFF = nullptr);
+    void gu_fused_x(const vk::Buffer& Wg, const vk::Buffer& Wu, const vk::Buffer& X, const vk::Buffer& Yg, const vk::Buffer& Yu,
+                    uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr,
+                    const vk::Buffer* IDX, const vk::Buffer* YOFF);  // leg170
+  // YOFF: per-group y row offsets (leg87, IQ2XXS/XS only)
     // Prefill [M] token-major buffers (allocated lazily, grown to fit).
     vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
     vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]

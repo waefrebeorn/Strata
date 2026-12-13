@@ -220,13 +220,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp"});
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp"});  // leg170
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed"};
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu"};  // leg170
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -304,6 +304,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             }
             q6k_pk = std::getenv("Q6K_PACKED") != nullptr;  // leg144
     q4idot = std::getenv("Q4IDOT") != nullptr;  // leg147
+    gu_fused = std::getenv("Q4GU_FUSED") != nullptr;  // leg170
     q5k_pk = std::getenv("Q5K_PACKED") != nullptr;  // leg151
     pfsets = std::getenv("Q4PF2SETS") ? 2 : 3;  // leg155
     if (q4idot) { xq_scratch = ctx.alloc(1 << 16); xs_scratch = ctx.alloc((1 << 16) / 32 * 4); }
@@ -791,8 +792,12 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                     if (!n) return;
                     uint32_t* sp = stab.as<uint32_t>(); uint32_t* yp = ytab.as<uint32_t>();
                     for (uint32_t i = 0; i < n; ++i) { sp[i] = slots[ss[i]]; yp[i] = ss[i] * FF; }
-                    gemv_x(pool_g, mixed, eg, tg_all->type, NE, FF, n, (uint32_t)pool_ebg, 0, 0, 0, &stab, &ytab);
-                    gemv_x(pool_u, mixed, eu, tu_all->type, NE, FF, n, (uint32_t)pool_ebu, 0, 0, 0, &stab, &ytab);
+                    if (gu_fused && tg_all->type == 16 && tu_all->type == 16)  // leg170 fused gate+up
+                        gu_fused_x(pool_g, pool_u, mixed, eg, eu, NE, FF, n, (uint32_t)pool_ebg, &stab, &ytab);
+                    else {
+                        gemv_x(pool_g, mixed, eg, tg_all->type, NE, FF, n, (uint32_t)pool_ebg, 0, 0, 0, &stab, &ytab);
+                        gemv_x(pool_u, mixed, eu, tu_all->type, NE, FF, n, (uint32_t)pool_ebu, 0, 0, 0, &stab, &ytab);
+                    }
                 };
                 for (uint32_t s = 0; s < KUSE; ++s) {
                     const uint32_t e = eidx[s] % NEXP;
@@ -860,8 +865,12 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                     uint32_t* yd = cold_ytab_dn.as<uint32_t>();
                     uint32_t* pt = cold_ptab.as<uint32_t>();
                     for (uint32_t i = 0; i < ncold; ++i) { sp[i] = cold_e[i]; yp[i] = cold_s[i] * FF; yd[i] = cold_s[i] * NE; pt[i] = cold_s[i]; }
-                    gemv_x(arena_g[il], mixed, eg, tg_all->type, NE, FF, ncold, (uint32_t)ebg, 0, 0, 0, &cold_stab, &cold_ytab);
-                    gemv_x(arena_u[il], mixed, eu, tu_all->type, NE, FF, ncold, (uint32_t)ebu, 0, 0, 0, &cold_stab, &cold_ytab);
+                    if (gu_fused && tg_all->type == 16 && tu_all->type == 16 && ebg == ebu)  // leg170
+                        gu_fused_x(arena_g[il], arena_u[il], mixed, eg, eu, NE, FF, ncold, (uint32_t)ebg, &cold_stab, &cold_ytab);
+                    else {
+                        gemv_x(arena_g[il], mixed, eg, tg_all->type, NE, FF, ncold, (uint32_t)ebg, 0, 0, 0, &cold_stab, &cold_ytab);
+                        gemv_x(arena_u[il], mixed, eu, tu_all->type, NE, FF, ncold, (uint32_t)ebu, 0, 0, 0, &cold_stab, &cold_ytab);
+                    }
                 }
                 // leg134 Slice A: GPU-routed path replaces hit+miss batches with
                 // route_slots-resolved full-KUSE grouped GU, recorded after the
@@ -943,8 +952,12 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
             }
             if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (arena_on) {  // leg135: zero-copy arena GU - IDX=idxbuf expert ids directly
-                gemv_x(arena_g[il], mixed, eg, tg_all->type, NE, FF, KUSE, (uint32_t)ebg, 0, 0, 0, &idxbuf, &yoff_const);
-                gemv_x(arena_u[il], mixed, eu, tu_all->type, NE, FF, KUSE, (uint32_t)ebu, 0, 0, 0, &idxbuf, &yoff_const);
+                if (gu_fused && tg_all->type == 16 && tu_all->type == 16 && ebg == ebu)  // leg170
+                    gu_fused_x(arena_g[il], arena_u[il], mixed, eg, eu, NE, FF, KUSE, (uint32_t)ebg, &idxbuf, &yoff_const);
+                else {
+                    gemv_x(arena_g[il], mixed, eg, tg_all->type, NE, FF, KUSE, (uint32_t)ebg, 0, 0, 0, &idxbuf, &yoff_const);
+                    gemv_x(arena_u[il], mixed, eu, tu_all->type, NE, FF, KUSE, (uint32_t)ebu, 0, 0, 0, &idxbuf, &yoff_const);
+                }
             }
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
@@ -1110,6 +1123,19 @@ void Runner::gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& 
         d.args.push_back(vk::Arg::B(YOFF ? *YOFF : X));
         d.args.push_back(vk::Arg::V(YOFF ? 1u : 0u));
     }
+    d.grid[0] = (rows + 15) / 16; d.tg[0] = 256; run1(d);
+}
+
+void Runner::gu_fused_x(const vk::Buffer& Wg, const vk::Buffer& Wu, const vk::Buffer& X, const vk::Buffer& Yg, const vk::Buffer& Yu,
+                        uint32_t n_in, uint32_t rows_per, uint32_t ntok, uint32_t estr,
+                        const vk::Buffer* IDX, const vk::Buffer* YOFF) {  // leg170: one dispatch, gate+up streams (n_in=NE, rows_per=FF like gemv_x)
+    const uint32_t rows = rows_per * ntok;
+    vk::Dispatch d; d.p = &pipe["iq2xxs_gu"];
+    d.args = {vk::Arg::B(Wg), vk::Arg::B(X), vk::Arg::B(Yg), vk::Arg::V(n_in), vk::Arg::V(rows),
+              vk::Arg::V(estr), vk::Arg::V(0u), vk::Arg::V(rows_per),
+              vk::Arg::B(IDX ? *IDX : X), vk::Arg::V(IDX ? 1u : 0u),
+              vk::Arg::B(YOFF ? *YOFF : X), vk::Arg::V(YOFF ? 1u : 0u),
+              vk::Arg::B(Wu), vk::Arg::B(Yu)};
     d.grid[0] = (rows + 15) / 16; d.tg[0] = 256; run1(d);
 }
 
