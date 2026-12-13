@@ -1425,7 +1425,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
         if (!pf_dma || pf_dma2) return;  // leg157: dma2 waits via tape-head events instead
         while (!ctx.xfer_event_set(set)) sched_yield();
     };
-    auto stage_gu = [&](int lay, int set) {
+    auto stage_gu = [&](int lay, int set) {  // leg197 ceiling probe
+        if (std::getenv("Q4PF_SKIPSTAGE")) return;
         auto t0 = std::chrono::steady_clock::now();
         const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
         const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
@@ -1440,7 +1441,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
         }
         if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
-    auto stage_dn = [&](int lay, int set) {
+    auto stage_dn = [&](int lay, int set) {  // leg197 ceiling probe
+        if (std::getenv("Q4PF_SKIPSTAGE")) return;
         auto t0 = std::chrono::steady_clock::now();
         const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
         if (pf_dma) {

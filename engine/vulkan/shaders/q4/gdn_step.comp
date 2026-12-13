@@ -96,6 +96,7 @@ void main() {
         // Grams (only lower triangle entries used)
         for (uint p = j; p < cn * cn; p += 128u) {  // leg158: cn-bound (decode ntok=1 was computing 16x16)
             const uint t = p >> 4u, s = p & 15u;
+            if (s <= t) {  // leg196: triangular -- only s<=t consumed (U solve s<t, output s<=t)
             float akk = 0.0, aqk = 0.0;
             for (uint i4 = 0u; i4 < dk4; ++i4) {
                 akk += dot(Ksh[s][i4], Ksh[t][i4]);
@@ -103,6 +104,7 @@ void main() {
             }
             Gkk[t][s] = akk; Gqk[t][s] = aqk;
             Dsh[t][s] = exp(sh_G[t] - sh_G[s]);  // leg193
+            }  // leg196
         }
         barrier();
         // RHS_t = beta_t*(v_t[j] - g_t * (S0.k_t)[j])  into Ush[t][j]; solve in place
