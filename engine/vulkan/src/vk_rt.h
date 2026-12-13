@@ -172,6 +172,11 @@ public:
     // VK_KHR_cooperative_matrix + supported types, queried at Context() time.
     // Phase 3's prefill GEMM (the mpp_mm equivalent) keys off this.
     bool has_cooperative_matrix() const;
+    bool has_cooperative_vector() const;  // leg175
+    // leg175: convert host row-major matrix (rows x cols) to an InferencingOptimal
+    // device buffer via vkConvertCooperativeVectorMatrixNV. comp: 0=F16 1=F32 1000141000=BF16.
+    Buffer coopvec_convert(const void* src, uint32_t rows, uint32_t cols, uint32_t src_stride_bytes,
+                           uint32_t src_comp, uint32_t dst_comp);
     bool has_shader_integer_dot_product() const;  // OpSDotKHR / DP4A support
     int gpu_core_count() const;                  // shading units where reported (0 if unknown)
     uint64_t physical_memory_bytes() const;      // host RAM (sysconf), the UMA pool on Apple Silicon

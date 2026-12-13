@@ -112,6 +112,7 @@ struct Context::Impl {
                                             // weights stream cannot over-commit)
     VkDeviceSize max_storage_range = 0;
     bool coopmat = false;
+    bool coopvec = false;  // leg175
     bool sidot = false;  // shaderIntegerDotProduct (OpSDot / DP4A)
     VkPipelineCache vcache = VK_NULL_HANDLE;  // persistent pipeline cache (wakeup #49)
     std::string vcache_path;
@@ -369,6 +370,7 @@ Context::Context() : impl_(new Impl) {
         VK_KHR_8BIT_STORAGE_EXTENSION_NAME,
         VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
         "VK_EXT_subgroup_size_control",
+        "VK_NV_cooperative_vector",  // leg175: tensor-core GEMV (presence-scanned)
 #ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
         VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
 #endif
@@ -429,6 +431,13 @@ Context::Context() : impl_(new Impl) {
     // 16-bit storage (storageBuffer16BitAccess): NOT in Vulkan11/12Features -
     // without chaining it, float16_t SSBO loads are undefined (leg125 PD probe
     // failed parity; int8 worked because f12 carries storageBuffer8BitAccess).
+#ifndef VK_NV_COOPERATIVE_VECTOR  // leg175 shim: system headers predate the ext (sType from vkhdr 1000491000)
+struct VkPhysicalDeviceCooperativeVectorFeaturesNV { VkStructureType sType; void* pNext; VkBool32 cooperativeVector; VkBool32 cooperativeVectorTraining; };
+static const VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV = (VkStructureType)1000491000;
+#endif
+    VkPhysicalDeviceCooperativeVectorFeaturesNV cvf{  // leg175: VK_NV_cooperative_vector (tolerated-absent pattern)
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV};
+    cvf.pNext = f2.pNext; f2.pNext = &cvf;
     VkPhysicalDevice16BitStorageFeatures f16s{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     f16s.pNext = f2.pNext; f2.pNext = &f16s;
@@ -466,6 +475,7 @@ Context::Context() : impl_(new Impl) {
         i.coopmat = cm.cooperativeMatrix == VK_TRUE;
 #endif
         i.sidot = idpf.shaderIntegerDotProduct == VK_TRUE;
+        i.coopvec = cvf.cooperativeVector == VK_TRUE;  // leg175
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -617,6 +627,38 @@ Context::~Context() {
 
 std::string Context::device_name() const { return impl_->props.deviceName; }
 bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
+bool Context::has_cooperative_vector() const { return impl_->coopvec; }  // leg175
+
+// leg175: host->device InferencingOptimal conversion (VK_NV_cooperative_vector).
+// Shimmed structs (system headers predate the ext); sType/enums from vendored vkhdr.
+namespace {
+struct CvConvertInfo {  // == VkConvertCooperativeVectorMatrixInfoEXT
+    VkStructureType sType; const void* pNext; size_t srcSize;
+    const void* srcData; size_t* pDstSize; void* dstData;
+    uint32_t srcComp, dstComp, numRows, numColumns, srcLayout;
+    size_t srcStride; uint32_t dstLayout; size_t dstStride;
+};
+typedef VkResult (VKAPI_PTR* PFN_cv_convert)(VkDevice, const CvConvertInfo*);
+}  // namespace
+Buffer Context::coopvec_convert(const void* src, uint32_t rows, uint32_t cols,
+                                uint32_t src_stride_bytes, uint32_t src_comp, uint32_t dst_comp) {
+    Impl& i = *impl_;
+    static PFN_cv_convert fn = (PFN_cv_convert)vkGetDeviceProcAddr(i.dev, "vkConvertCooperativeVectorMatrixNV");
+    if (!fn || !i.coopvec) return Buffer{};
+    const size_t src_bytes = (size_t)src_stride_bytes * rows;
+    size_t dst_size = 0;
+    CvConvertInfo q{};
+    q.sType = (VkStructureType)1000491004; q.srcSize = src_bytes; q.srcData = src;
+    q.pDstSize = &dst_size; q.dstData = nullptr;
+    q.srcComp = src_comp; q.dstComp = dst_comp; q.numRows = rows; q.numColumns = cols;
+    q.srcLayout = 0; q.srcStride = src_stride_bytes; q.dstLayout = 2; q.dstStride = 0;  // ROW_MAJOR -> INFERENCING_OPTIMAL
+    if (fn(i.dev, &q) != VK_SUCCESS || dst_size == 0) return Buffer{};
+    Buffer b = alloc(dst_size);
+    q.dstData = b.ptr; q.pDstSize = &dst_size;
+    if (fn(i.dev, &q) != VK_SUCCESS) return Buffer{};
+    b.bytes = dst_size;  // leg175
+    return b;
+}
 bool Context::has_shader_integer_dot_product() const { return impl_->sidot; }
 int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
 uint64_t Context::physical_memory_bytes() const {
