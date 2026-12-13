@@ -1,0 +1,38 @@
+// leg187: build 32-row-padded layout tables for cm2_iq2b from the 16-layout sort outputs.
+// Inputs: CNT[256], PST16 (sort_scan), OSC16+TOK16 (pf_osc/pf_tokof after sort_pad).
+// Outputs: GTAB32 {expert_blocks, arow32} per 32-chunk slice, OSC32 (pick-major idx, ~0 pad),
+//          TOK32 (token per row), NMETA32 {np32, nslices32}. Push {bound32, blocks_per_expert}.
+// Single WG, thread 0 loops (256 experts, <=12288 rows) — negligible vs GEMM.
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer CNT { uint cnt[]; };
+layout(set = 0, binding = 1) readonly buffer PST { uint pst[]; };
+layout(set = 0, binding = 2) readonly buffer OSC16 { uint osc16[]; };
+layout(set = 0, binding = 3) readonly buffer TOK16 { uint tok16[]; };
+layout(set = 0, binding = 4) buffer GTAB32 { uvec4 gtab[]; };  // leg187 v2: {eblk, ystart32, xstart16, 0}
+layout(set = 0, binding = 5) buffer OSCD { uint osc[]; };
+layout(set = 0, binding = 6) buffer TOKD { uint tok[]; };
+layout(set = 0, binding = 7) buffer NMETA32 { uint nmeta[]; };
+layout(push_constant) uniform PC { uint bound; uint bpe; } pc;
+void main() {
+    if (gl_LocalInvocationID.x != 0u) return;
+    uint pos = 0u, nent = 0u;
+    for (uint e = 0u; e < 256u; ++e) {
+        const uint c = cnt[e];
+        const uint s16 = pst[e];
+        const uint pad = c != 0u ? ((c + 31u) & ~31u) : 0u;
+        const uint tk0 = c != 0u ? tok[s16] : 0u;
+        for (uint off = 0u; off < pad; off += 32u) {
+            gtab[nent] = uvec4(e * pc.bpe, pos + off, s16 + off, 0u);  // leg187 v2: ystart32=pos+off, xstart16=pst16+off
+            ++nent;
+        }
+        for (uint r = 0u; r < pad; ++r) {
+            osc[pos + r] = r < c ? osc16[s16 + r] : 0xFFFFFFFFu;
+            tok[pos + r] = r < c ? tok16[s16 + r] : tk0;
+        }
+        pos += pad;
+    }
+    nmeta[0] = pos;
+    nmeta[1] = nent;
+    for (uint p = pos; p < pc.bound; ++p) { osc[p] = 0xFFFFFFFFu; tok[p] = 0u; }
+}

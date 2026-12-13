@@ -234,13 +234,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "act_f16t2", "f16_mv"};  // leg170+leg176+leg179 (cm2_gemm2/cm2_q5k built per-shape on demand)
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "sort32", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "act_f16t2", "f16_mv"};  // leg170+leg176+leg179 (cm2_gemm2/cm2_q5k built per-shape on demand)
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
     cm2_lib = lib; cm2_on = !std::getenv("Q4CM2");  // leg176
 
@@ -1361,6 +1361,9 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_Ae = A((size_t)(M * KUSE + 4096) * NE); pf_SXe = A((size_t)(M * KUSE + 4096) * (NE / 32) * 4);
         pf_gtab = A(4096 * 16);
         pf_cnt = A(1024); pf_cur = A(1024); pf_pst = A(1024); pf_nmeta = A(16);
+        pf_gtab32 = A(256 * 16); pf_osc32 = A((size_t)(M * KUSE + 7936) * 4); pf_tok32 = A((size_t)(M * KUSE + 7936) * 4); pf_nmeta32 = A(16);  // leg187: NP32 bound = NP + 31*256; gtab32 uvec4 x256 (was 256*8 uvec2-era -> overflow corruption)
+        pf_gx32 = A((size_t)(M * KUSE + 7936) * NE);  // leg187: DN out [NP32][NE] (egu32/euu32 allocs removed leg187b: GU stays incumbent)
+        pf_xt32 = A((size_t)(M * KUSE + 7936) * NE * 2);  // leg187: f16 transposed activations [K][NP32], GU K=NE dominates DN K=FF
         pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
         std::memset(pf_A.ptr, 0, pf_A.bytes);
         std::memset(pf_SX.ptr, 0, pf_SX.bytes);
@@ -1694,7 +1697,25 @@ int Runner::prefill(const int32_t* toks, int M_) {
             {   vk::Dispatch d; d.p = &pipe["sort_pad"];
                 d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_tokof), vk::Arg::B(pf_osc), vk::Arg::B(pf_eorder), vk::Arg::B(pf_nmeta), vk::Arg::V(NPpad)};
                 d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-            {   vk::Dispatch d; d.p = &pipe["gather_idx_rows"];
+            const bool cm2dn = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 17;  // leg187: cm2_iq2b DN-only grouped IQ2_XS (24 layers il0-23; GU/DN types always differ in this GGUF so all-17 never fires — measured). GU stays incumbent 16-layout; DN reads 16-layout X via xstart16, writes 32-layout via ystart32.
+            const uint32_t NP32B = NP + 7936;  // leg187: 32-layout row bound (pad <=31/expert)
+            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K) {
+                const std::array<uint32_t, 8> key{NP32B, N, K, 32u, 64u, 64u, 17u, N};  // leg187: key[6]=type tag 17
+                auto pit = cm2_pipes.find(key);
+                if (pit == cm2_pipes.end()) {
+                    if (cm2_lib_iq2b < 0) cm2_lib_iq2b = ctx.compile({"cm2_iq2b.comp"});
+                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, 64).u(5, 64).u(7, N).u(9, NPpad);  // leg187: MX=NPpad (XT is 16-layout pf_egu transposed)
+                    pit = cm2_pipes.emplace(key, ctx.pipeline(cm2_lib_iq2b, "cm2_iq2b", cst)).first;
+                }
+                vk::Dispatch d; d.p = &pit->second;
+                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32)};
+                d.grid[0] = N / 64; d.grid[1] = 256; d.tg[0] = 256; run1(d);  // grid.y=256 max slices; nmets32 guard inside
+            };
+            if (cm2dn) {  // leg187: sort32 tables now (segment A tape); DN consumes in segment B
+                vk::Dispatch d; d.p = &pipe["sort32"];
+                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_osc), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_osc32), vk::Arg::B(pf_tok32), vk::Arg::B(pf_nmeta32), vk::Arg::V(NP32B), vk::Arg::V((uint32_t)(FF * NE / 256))};
+                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
+            if (true) { vk::Dispatch d; d.p = &pipe["gather_idx_rows"];  // leg187: GU always incumbent 16-layout gather
                 d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gx), vk::Arg::V(NE)};
                 d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NPpad; d.tg[0] = 256; run1(d); }
             if (std::getenv("PF_PHASE")) pf_mark2(3);
@@ -1729,15 +1750,20 @@ int Runner::prefill(const int32_t* toks, int M_) {
             if (pf_dma2) { ctx.set_pre_wait(ctx.xfer_event(il % pfsets)); flush(); }  // leg157: segment A (GU+silu) waits GU DMA at tape head
             if (il + 1 < nlay) { if (!pf_nodrain) wait_set((il + 1) % pfsets); stage_dn(il + 1, (il + 1) % pfsets); }  // leg79: overlaps attn/mix/gu GPU work; leg155 per-set wait
             pf_wait_dma(il % pfsets);  // leg142
-            if (pf_exact) {
+            if (cm2dn) {  // leg187: act_f16t2(pf_egu 16-layout) + cm2_iq2b DN (xstart16 in, ystart32 out) into pf_gx32
+                vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
+                dq.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_xt32), vk::Arg::V(NPpad), vk::Arg::V(FF), vk::Arg::V(FF)};
+                dq.grid[0] = (FF + 31) / 32; dq.grid[1] = (NPpad + 31) / 32; dq.tg[0] = 256; run1(dq);
+                cm2iq_gemm(pf_expd[il % pfsets], pf_gx32, NE, FF);
+            } else if (pf_exact) {
             gemv_x(pf_expd[il % pfsets], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
                 q8act_x(pf_egu, FF, FF);
                 gemm_all(dn_kern, pf_expd[il % pfsets], pf_edn2, NE, FF);
             }
-            {   vk::Dispatch d; d.p = &pipe["scatter_rows"];
-                d.args = {vk::Arg::B(pf_edn2), vk::Arg::B(pf_osc), vk::Arg::B(pf_ednall), vk::Arg::V(NE)};
-                d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NPpad; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["scatter_rows"];  // leg187: cm2iq scatters 32-layout DN out via osc32
+                d.args = {vk::Arg::B(cm2dn ? pf_gx32 : pf_edn2), vk::Arg::B(cm2dn ? pf_osc32 : pf_osc), vk::Arg::B(pf_ednall), vk::Arg::V(NE)};
+                d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = cm2dn ? NP32B : NPpad; d.tg[0] = 256; run1(d); }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(pf_block), vk::Arg::B(pf_ednall), vk::Arg::B(pf_wsel), vk::Arg::V(NE), vk::Arg::V(KUSE)};
                 d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }

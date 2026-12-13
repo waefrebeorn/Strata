@@ -160,7 +160,7 @@ static void shape_b(vk::Context& ctx, int lg, int la) {
     const uint32_t N = 512, K = 2048, MP = 64, TM = 32, TN = 64, TKv = 256;  // leg183: 2 slices x 32rows
     const uint32_t BPE = N * (K / 256);  // blocks per expert = 4096
     vk::Constants cst;
-    cst.u(0, MP).u(1, N).u(2, K).u(3, TM).u(4, TN).u(5, TKv).u(7, N);
+    cst.u(0, MP).u(1, N).u(2, K).u(3, TM).u(4, TN).u(5, TKv).u(7, N).u(9, MP);  // leg187: MX=MP (xstart=ystart in probe)
     if (const char* e = std::getenv("CM2IQ_POS")) cst.u(8, (uint32_t)std::atoi(e));  // leg183 pos-semantics probe
     vk::Pipeline pg = ctx.pipeline(lg, "cm2_iq2b", cst);
     vk::Pipeline pa = ctx.pipeline(la, "act_f16t");
@@ -174,16 +174,18 @@ static void shape_b(vk::Context& ctx, int lg, int la) {
         for (auto& q : b.qs) q = (uint16_t)(rng_u() & 0xFFFF);
         for (auto& s : b.scales) s = (uint8_t)(rng_u() & 0xFF);
     }
-    uint32_t gt[4] = {0, 0, BPE, 32};  // leg183: (expert_blocks, x_start32) x2
-    vk::Buffer bx = ctx.alloc(xf.size() * 4), bx16 = ctx.alloc(xf.size() * 2), bw = ctx.alloc(wb.size() * sizeof(Blk)), bd = ctx.alloc((size_t)MP * N * 4), bg = ctx.alloc(16);
+    uint32_t gt[8] = {0, 0, 0, 0, BPE, 32, 32, 0};  // leg187: uvec4 {eblk, ystart, xstart, 0} x2
+    uint32_t nm[2] = {64, 2};  // leg187: {np32, nslices32} guard
+    vk::Buffer bx = ctx.alloc(xf.size() * 4), bx16 = ctx.alloc(xf.size() * 2), bw = ctx.alloc(wb.size() * sizeof(Blk)), bd = ctx.alloc((size_t)MP * N * 4), bg = ctx.alloc(32), bn = ctx.alloc(8);
     std::memcpy(bx.ptr, xf.data(), xf.size() * 4);
     std::memcpy(bw.ptr, wb.data(), wb.size() * sizeof(Blk));
-    std::memcpy(bg.ptr, gt, 16);
+    std::memcpy(bg.ptr, gt, 32);
+    std::memcpy(bn.ptr, nm, 8);
     vk::Dispatch da; da.p = &pa;
     da.args = {vk::Arg::B(bx), vk::Arg::B(bx16), vk::Arg::V(MP), vk::Arg::V(K), vk::Arg::V(K)};
     da.grid[0] = (MP * K + 255) / 256; da.tg[0] = 256;
     vk::Dispatch d; d.p = &pg;
-    d.args = {vk::Arg::B(bw), vk::Arg::B(bx16), vk::Arg::B(bd), vk::Arg::B(bg)};
+    d.args = {vk::Arg::B(bw), vk::Arg::B(bx16), vk::Arg::B(bd), vk::Arg::B(bg), vk::Arg::B(bn)};
     d.grid[0] = N / TN; d.grid[1] = 2; d.tg[0] = 256;
     ctx.run({da, d});
     double se = 0, sa = 0;
