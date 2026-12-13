@@ -32,7 +32,7 @@ struct Runner {
     std::unordered_map<std::string, vk::Buffer> dev16;  // leg176: F16 copies of pack BF16 tensors (cm2 prefill)
     vk::Buffer act16t;  // leg176: transposed-f16 activation scratch
     vk::Buffer act16t4;  // leg182: dedicated act16t for cm2_q4k branch (pack gemm2-sharing isolation)
-    int cm2_lib = -1, cm2_lib_q6 = -1, cm2_lib_q4 = -1, cm2_lib_q8 = -1, cm2_lib_iq2b = -1, cm2_lib_iq2xxs = -1; bool cm2_on = true;  // leg176: Q4CM2=0 disables; leg181/182/184/187: separate libs per quant
+    int cm2_lib = -1, cm2_lib_q6 = -1, cm2_lib_q4 = -1, cm2_lib_q8 = -1, cm2_lib_iq2b = -1, cm2_lib_iq2xxs = -1, cm2_lib_iq2s = -1; bool cm2_on = true;  // leg176: Q4CM2=0 disables; leg181/182/184/187: separate libs per quant
     std::map<std::array<uint32_t, 8>, vk::Pipeline> cm2_pipes;  // leg176: per-shape spec pipelines
     const uint8_t* pack_base = nullptr;
     std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> pack_segs;  // name -> [(off,bytes)] in dense.bin
