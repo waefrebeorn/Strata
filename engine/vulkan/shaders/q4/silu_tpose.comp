@@ -1,0 +1,53 @@
+// leg194: fused silu_mul + act_f16t2 (DN path): silu(G)*U f32 [rows][cols] -> f16 TRANSPOSED [cols][rows].
+// Push {rows, cols}. Grid: x=ceil(cols/32), y=ceil(rows/32), tg=256. Shared float tile 32x33 (+1 pad).
+// Replaces silu_mul (in-place pf_egu32) + act_f16t2 round-trip when cm2gu && cm2dn.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer G { float g[]; };
+layout(set = 0, binding = 1) readonly buffer U { float u[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float16_t y[]; };
+layout(push_constant) uniform PC { uint rows; uint cols; } pc;
+shared float sh[32 * 33];
+float silu(float v) { return v / (1.0 + exp(-v)); }
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint m0 = gl_WorkGroupID.y * 32u;
+    const uint k0 = gl_WorkGroupID.x * 32u;
+    const uint ly = lid >> 3;
+    const uint lx = lid & 7u;
+    const uint m = m0 + ly;
+    const uint k = k0 + lx * 4u;
+    if (m < pc.rows && k + 3u < pc.cols) {
+        vec4 gv = vec4(g[m * pc.cols + k + 0u], g[m * pc.cols + k + 1u], g[m * pc.cols + k + 2u], g[m * pc.cols + k + 3u]);
+        vec4 uv = vec4(u[m * pc.cols + k + 0u], u[m * pc.cols + k + 1u], u[m * pc.cols + k + 2u], u[m * pc.cols + k + 3u]);
+        vec4 v = vec4(silu(gv.x) * uv.x, silu(gv.y) * uv.y, silu(gv.z) * uv.z, silu(gv.w) * uv.w);
+        sh[(lx * 4u + 0u) * 33u + ly] = v.x;
+        sh[(lx * 4u + 1u) * 33u + ly] = v.y;
+        sh[(lx * 4u + 2u) * 33u + ly] = v.z;
+        sh[(lx * 4u + 3u) * 33u + ly] = v.w;
+    } else {
+        for (uint j = 0; j < 4u; ++j) {
+            const uint kk = k + j;
+            float v = 0.0;
+            if (m < pc.rows && kk < pc.cols) v = silu(g[m * pc.cols + kk]) * u[m * pc.cols + kk];
+            sh[(lx * 4u + j) * 33u + ly] = v;
+        }
+    }
+    barrier();
+    const uint kg = lid >> 3;
+    const uint ml = (lid & 7u) * 4u;
+    const uint kk = k0 + kg;
+    if (kk < pc.cols) {
+        const uint mm = m0 + ml;
+        const uint base = kg * 33u + ml;
+        if (mm + 3u < pc.rows) {
+            y[kk * pc.rows + mm + 0u] = float16_t(sh[base + 0u]);
+            y[kk * pc.rows + mm + 1u] = float16_t(sh[base + 1u]);
+            y[kk * pc.rows + mm + 2u] = float16_t(sh[base + 2u]);
+            y[kk * pc.rows + mm + 3u] = float16_t(sh[base + 3u]);
+        } else {
+            for (uint q = 0; q < 4u; ++q) if (mm + q < pc.rows) y[kk * pc.rows + mm + q] = float16_t(sh[base + q]);
+        }
+    }
+}
