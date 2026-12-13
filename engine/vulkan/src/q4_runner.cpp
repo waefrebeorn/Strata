@@ -1698,8 +1698,11 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_tokof), vk::Arg::B(pf_osc), vk::Arg::B(pf_eorder), vk::Arg::B(pf_nmeta), vk::Arg::V(NPpad)};
                 d.grid[0] = 1; d.tg[0] = 256; run1(d); }
             const bool cm2dn = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 17;
-            const bool cm2gu = cm2dn && std::getenv("Q4CM2GU_ON") && tg_all->type == 16 && tu_all->type == 16;
-            const bool cm2dn2 = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 22;  // leg189: DN22 cm2 (il24-31)  // leg188: GU16 cm2 (24 layers) DEFAULT-OFF (TG saves 46ms/2pass GPU but wall wash: host-staging-bound regime; Q4CM2GU_ON=1 enables)  // leg187: cm2_iq2b DN-only grouped IQ2_XS (24 layers il0-23; GU/DN types always differ in this GGUF so all-17 never fires — measured). GU stays incumbent 16-layout; DN reads 16-layout X via xstart16, writes 32-layout via ystart32.
+            const bool cm2gu16 = cm2dn && !std::getenv("Q4CM2GU_OFF") && tg_all->type == 16 && tu_all->type == 16;  // leg188/190: GU16 cm2 default-on (leg190 A/B); Q4CM2GU_OFF=1 disables GU cm2
+            const bool cm2dn2 = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 22;
+            const bool cm2gu17 = cm2dn2 && !std::getenv("Q4CM2GU_OFF") && tg_all->type == 17 && tu_all->type == 17;  // leg190: GU17 cm2 (il24-31) default-on
+            const bool cm2gu = cm2gu16 || cm2gu17;
+            const int gu_slot = cm2gu16 ? 16 : 17;  // leg189: DN22 cm2 (il24-31)  // leg188: GU16 cm2 (24 layers) DEFAULT-OFF (TG saves 46ms/2pass GPU but wall wash: host-staging-bound regime; Q4CM2GU_ON=1 enables)  // leg187: cm2_iq2b DN-only grouped IQ2_XS (24 layers il0-23; GU/DN types always differ in this GGUF so all-17 never fires — measured). GU stays incumbent 16-layout; DN reads 16-layout X via xstart16, writes 32-layout via ystart32.
             const uint32_t NP32B = NP + 7936;  // leg187: 32-layout row bound (pad <=31/expert)
             auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot) {
                 const std::array<uint32_t, 8> key{NP32B, N, K, 32u, 64u, MX, tag, N};  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
@@ -1708,7 +1711,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                     int& libref = (lib_slot == 16) ? cm2_lib_iq2xxs : (lib_slot == 22) ? cm2_lib_iq2s : cm2_lib_iq2b;  // leg188/189
                     const char* kname = (lib_slot == 16) ? "cm2_iq2xxs_b" : (lib_slot == 22) ? "cm2_iq2s_b" : "cm2_iq2b";
                     if (libref < 0) libref = ctx.compile({(lib_slot == 16) ? "cm2_iq2xxs_b.comp" : (lib_slot == 22) ? "cm2_iq2s_b.comp" : "cm2_iq2b.comp"});
-                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, 64).u(5, 64).u(7, N).u(9, MX).u(10, (tag == 117u) ? 0u : 1u);  // leg188: spec10 XSEL — DN117 reads .z(32-layout in), GU16/DN17/DN22 read .w(16-layout in)
+                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, 64).u(5, 64).u(7, N).u(9, MX).u(10, (tag == 117u || tag == 122u) ? 0u : 1u);  // leg190: DN117/DN122 read .z (32-layout in)  // leg188: spec10 XSEL — DN117 reads .z(32-layout in), GU16/DN17/DN22 read .w(16-layout in)
                     pit = cm2_pipes.emplace(key, ctx.pipeline(libref, kname, cst)).first;
                 }
                 vk::Dispatch d; d.p = &pit->second;
@@ -1745,8 +1748,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(pf_gx), vk::Arg::B(pf_xt32), vk::Arg::V(NPpad), vk::Arg::V(NE), vk::Arg::V(NE)};
                 dq.grid[0] = (NE + 31) / 32; dq.grid[1] = (NPpad + 31) / 32; dq.tg[0] = 256; run1(dq);
-                cm2iq_gemm(pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, 16u, 16);
-                cm2iq_gemm(pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, 16u, 16);
+                cm2iq_gemm(pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot);  // leg190: slot16=iq2xxs_b, 17=iq2b
+                cm2iq_gemm(pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot);
             } else if (pf_exact) {
             gemv_x(pf_expg[il % pfsets], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
             gemv_x(pf_expu[il % pfsets], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
@@ -1766,7 +1769,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(cm2gu ? pf_egu32 : pf_egu), vk::Arg::B(pf_xt32), vk::Arg::V(dnrows), vk::Arg::V(FF), vk::Arg::V(FF)};
                 dq.grid[0] = (FF + 31) / 32; dq.grid[1] = (dnrows + 31) / 32; dq.tg[0] = 256; run1(dq);
-                cm2iq_gemm(pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu ? 117u : 17u) : 22u, cm2dn ? 17 : 22);  // leg189: slot 22 -> cm2_iq2s_b
+                cm2iq_gemm(pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu16 ? 117u : 17u) : (cm2gu17 ? 122u : 22u), cm2dn ? 17 : 22);  // leg189/190: slot22=iq2s_b; tag+100 when GU cm2 feeds 32-layout
             } else if (pf_exact) {
             gemv_x(pf_expd[il % pfsets], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
