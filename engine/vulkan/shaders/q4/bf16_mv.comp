@@ -10,7 +10,7 @@ layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 
-layout(push_constant) uniform PC { uint n_in; uint rows; uint xstride; uint ystride; } pc;
+layout(push_constant) uniform PC { uint n_in; uint rows; uint xstride; uint ystride; float scale; } pc;  // leg174: scale (was dropped: 1/HC down-GEMV)
 
 shared float red[256];
 
@@ -50,5 +50,5 @@ void main() {
     barrier();
     if (lane < 2u) red[t] += red[t + 2u];
     barrier();
-    if (live && lane == 0u) o[tok * pc.ystride + r] = red[t] + red[t + 1u];
+    if (live && lane == 0u) o[tok * pc.ystride + r] = (red[t] + red[t + 1u]) * pc.scale;
 }

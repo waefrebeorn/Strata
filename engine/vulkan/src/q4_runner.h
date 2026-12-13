@@ -28,6 +28,9 @@ struct Runner {
     std::unordered_map<std::string, vk::Buffer> dev;
     std::unordered_map<std::string, vk::Buffer> dev_pk;  // leg144: planar-repacked Q6_K copies (decode)
     bool q6k_pk = false;  // leg144: Q6K_PACKED env
+    bool pack_mode = false;  // leg174: Q4PACK env (Strata pack dense.bin BF16 overrides)
+    const uint8_t* pack_base = nullptr;
+    std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> pack_segs;  // name -> [(off,bytes)] in dense.bin
     bool q4idot = false;  // leg147: Q4IDOT env (int8-act Q4_K decode MV)
     bool gu_fused = false;  // leg170 REJECTED as default (graph -6%, hybrid +0.6%): Q4GU_FUSED env-gated; interleaved PCIe streams lose prefetch
     bool q5k_pk = false;  // leg151 REJECTED (81.6 vs 77.6ms logits): packed-planar Q5_K slower than warp-per-row incumbent; env-gated off

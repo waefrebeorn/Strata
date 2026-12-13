@@ -11,6 +11,7 @@
 #include <sched.h>
 #include <thread>  // leg156  // leg142: DMA event spin-wait
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -106,7 +107,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
     if (type == 8) d.args.push_back(vk::Arg::V(scale));
     if (type == 0) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // f32 xstride/ystride (decode M=1)
-    if (type == 30) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // bf16 xstride/ystride (decode M=1)
+    if (type == 30) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); d.args.push_back(vk::Arg::V(scale)); }  // leg174: bf16 xstride/ystride/scale (decode M=1)
     if (type == 16 || type == 17 || type == 22 || type == 18) {
         const uint32_t iqbs = type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : 98;
         d.args.push_back(vk::Arg::V(rows * (n_in / 256) * iqbs));  // estr (single expert)
@@ -366,6 +367,60 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         }
     }
 
+    if (const char* pd = std::getenv("Q4PACK")) {  // leg174: load what Strata loads (pack dense.bin BF16)
+        pack_mode = true;
+        std::string ipath = std::string(pd) + "/index.txt", dpath = std::string(pd) + "/dense.bin";
+        struct Row { int kind; uint64_t dst_off, dst_bytes; };
+        std::map<std::string, Row> rows;
+        std::FILE* f = std::fopen(ipath.c_str(), "rb");
+        if (!f) std::fprintf(stderr, "runner: Q4PACK cannot open %s\n", ipath.c_str());
+        char line[1024];
+        while (f && std::fgets(line, sizeof line, f)) {
+            if (line[0] == '#' || line[0] == '\n') continue;
+            char nm[256] = {0}; long long file = 0, kind = 0;
+            unsigned long long so = 0, sb = 0, doff = 0, dby = 0;
+            long long ne0 = 0, ne1 = 0; int cb = 0, cbi = 0, ge = 0, bk = 0, ho = 0, sfp = 0, ak = 0;
+            unsigned long long cby = 0, sby = 0, oby = 0;
+            int n = std::sscanf(line, "%255s %lld %lld %llu %llu %llu %llu %lld %lld %d %d %d %d %d %llu %llu %llu %d %d",
+                                nm, &file, &kind, &so, &sb, &doff, &dby, &ne0, &ne1, &cb, &cbi, &ge, &bk, &ho, &cby, &sby, &oby, &sfp, &ak);
+            if (n == 19 && file == 0 && dby > 0) rows[nm] = {(int)kind, doff, dby};
+        }
+        if (f) std::fclose(f);
+        int fd = ::open(dpath.c_str(), O_RDONLY);
+        struct stat st{};
+        uint8_t* pb = nullptr;
+        if (fd >= 0 && ::fstat(fd, &st) == 0) pb = (uint8_t*)::mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (!pb || pb == MAP_FAILED) std::fprintf(stderr, "runner: Q4PACK cannot mmap %s\n", dpath.c_str());
+        else {
+            pack_base = pb;
+            auto ends = [](const std::string& n, const char* suf) { size_t L = std::strlen(suf); return n.size() > L && n.compare(n.size() - L, L, suf) == 0; };
+            int nov = 0, nskip = 0;
+            for (auto& t : model.tensors) {
+                uint64_t elems = 1; for (uint32_t di = 0; di < t.ndims; ++di) elems *= t.dims[di];
+                std::vector<std::pair<uint64_t, uint64_t>> segs;
+                auto addrow = [&](const std::string& pn) {
+                    auto it = rows.find(pn);
+                    if (it != rows.end() && it->second.kind == 4) segs.push_back({it->second.dst_off, it->second.dst_bytes});
+                };
+                if (ends(t.name, "hc_attn_up.weight") || ends(t.name, "hc_ffn_up.weight") ||
+                    ends(t.name, "output_hc_down.weight") || ends(t.name, "output_hc_up.weight") ||
+                    ends(t.name, "ffn_gate_inp.weight"))
+                    addrow(t.name);
+                else if (ends(t.name, "hc_attn_down_inject.weight")) { std::string p = t.name.substr(0, t.name.find("hc_attn_down_inject")); addrow(p + "hc_attn_down.weight"); addrow(p + "hc_attn_inject.weight"); }
+                else if (ends(t.name, "hc_ffn_down_inject.weight")) { std::string p = t.name.substr(0, t.name.find("hc_ffn_down_inject")); addrow(p + "hc_ffn_down.weight"); addrow(p + "hc_ffn_inject.weight"); }
+                else if (ends(t.name, "ssm_beta_alpha.weight")) { std::string p = t.name.substr(0, t.name.find("ssm_beta_alpha")); addrow(p + "ssm_beta.weight"); addrow(p + "ssm_alpha.weight"); }
+                else continue;
+                uint64_t tot = 0; for (auto& sg : segs) tot += sg.second;
+                const char* cls = ends(t.name, "down_inject") ? "down_inject" : ends(t.name, "beta_alpha") ? "beta_alpha" : ends(t.name, "gate_inp") ? "gate_inp" : "up";
+                if (segs.empty() || tot != elems * 2) { if (nskip < 3) std::fprintf(stderr, "packskip %s %s elems=%llu tot=%llu segs=%zu\n", cls, t.name.c_str(), (unsigned long long)elems, (unsigned long long)tot, segs.size()); ++nskip; continue; }  // leg174: BF16 bytes must match GGUF elems
+                pack_segs[t.name] = segs;
+                t.type = 30; t.nbytes = tot;  // leg174: BF16 override (gemv/gemm dispatch by type)
+                ++nov;
+            }
+            std::fprintf(stderr, "runner: Q4PACK %s dense.bin %.2f GiB, %d BF16 overrides (%d skipped)\n",
+                         pd, st.st_size / 1073741824.0, nov, nskip);
+        }
+    }
     // dense uploads (skip experts + PLE table tensor)
     size_t up_bytes = 0;
     for (auto& t : model.tensors) {
@@ -386,6 +441,11 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             }
             dev[t.name] = bf;
             up_bytes += n * 4;
+        } else if (pack_segs.count(t.name)) {  // leg174: pack BF16 bytes (concat segments for fused GGUF tensors)
+            size_t o = 0;
+            for (auto& sg : pack_segs[t.name]) { std::memcpy((uint8_t*)b.ptr + o, pack_base + sg.first, (size_t)sg.second); o += (size_t)sg.second; }
+            dev[t.name] = b;
+            up_bytes += o;
         } else {
             std::memcpy(b.ptr, src, (size_t)t.nbytes);
             dev[t.name] = b;
@@ -1063,7 +1123,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         if (type == 30) {  // batched BF16 matvec over tokens (leg52): one dispatch
             vk::Dispatch d; d.p = &pipe["bf16_mv"];
             d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
-                      vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride)};
+                      vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride), vk::Arg::V(scale)};  // leg174: scale push
             d.grid[0] = (N + 15) / 16; d.grid[1] = M; d.tg[0] = 256; run1(d);  // leg159
             return;
         }

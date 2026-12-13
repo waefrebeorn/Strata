@@ -62,7 +62,7 @@ int main() {
         std::memcpy(bw.ptr, w.data(), w.size() * 2);
         std::memcpy(bx.ptr, x.data(), x.size() * 4);
         vk::Dispatch d; d.p = &pmv;
-        d.args = {vk::Arg::B(bw), vk::Arg::B(bx), vk::Arg::B(bo), vk::Arg::V(NIN), vk::Arg::V(ROWS)};
+        d.args = {vk::Arg::B(bw), vk::Arg::B(bx), vk::Arg::B(bo), vk::Arg::V(NIN), vk::Arg::V(ROWS), vk::Arg::V(0u), vk::Arg::V(ROWS), vk::Arg::V(1.0f)};  // leg174: xstride/ystride/scale
         d.grid[0] = (ROWS + 15) / 16; d.tg[0] = 256;  // leg159: 16 rows/WG
         ctx.run({d});
         std::vector<double> want(ROWS);
