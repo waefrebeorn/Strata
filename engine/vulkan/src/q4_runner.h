@@ -29,6 +29,10 @@ struct Runner {
     std::unordered_map<std::string, vk::Buffer> dev_pk;  // leg144: planar-repacked Q6_K copies (decode)
     bool q6k_pk = false;  // leg144: Q6K_PACKED env
     bool pack_mode = false;  // leg174: Q4PACK env (Strata pack dense.bin BF16 overrides)
+    std::unordered_map<std::string, vk::Buffer> dev16;  // leg176: F16 copies of pack BF16 tensors (cm2 prefill)
+    vk::Buffer act16t;  // leg176: transposed-f16 activation scratch
+    int cm2_lib = -1; bool cm2_on = true;  // leg176: Q4CM2=0 disables
+    std::map<std::array<uint32_t, 8>, vk::Pipeline> cm2_pipes;  // leg176: per-shape spec pipelines
     const uint8_t* pack_base = nullptr;
     std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> pack_segs;  // name -> [(off,bytes)] in dense.bin
     bool q4idot = false;  // leg147: Q4IDOT env (int8-act Q4_K decode MV)
@@ -111,7 +115,8 @@ private:
     // xoff/yoff/woff are byte offsets into X/Y/W token slices.
     void gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, const vk::Buffer& Y,
                 uint32_t K, uint32_t N, float scale = 1.0f, size_t xoff = 0, size_t yoff = 0,
-                size_t woff = 0, uint32_t M = 0, uint32_t xstride = 0, uint32_t ystride = 0, bool reuse_q = false);
+                size_t woff = 0, uint32_t M = 0, uint32_t xstride = 0, uint32_t ystride = 0, bool reuse_q = false,
+                const vk::Buffer* W16 = nullptr);  // leg176: F16 weights for cm2 path
     void hc_mix_b(const std::string& norm, const std::string& down, const std::string& up, bool head, uint32_t M);
     // Grouped-expert batched MMV (IQ types): one expert, ntok gathered token rows.
     // IDX non-null -> segmented picks: group g reads expert IDX[g], X row g.

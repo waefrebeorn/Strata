@@ -371,6 +371,7 @@ Context::Context() : impl_(new Impl) {
         VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
         "VK_EXT_subgroup_size_control",
         "VK_NV_cooperative_vector",  // leg175: tensor-core GEMV (presence-scanned)
+        "VK_NV_cooperative_matrix2",  // leg176: cm2 GEMM (presence-scanned)
 #ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
         VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
 #endif

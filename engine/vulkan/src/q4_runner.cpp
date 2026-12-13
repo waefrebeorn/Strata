@@ -46,6 +46,13 @@ float fp16f(uint16_t h) {
     else b = sign | ((exp + 112) << 23) | (frac << 13);
     float f; std::memcpy(&f, &b, 4); return f;
 }
+static uint16_t f2h16(float v) {  // leg176: f32 -> f16 bits (saturating, RTNE-ish trunc)
+    uint32_t b; std::memcpy(&b, &v, 4);
+    uint32_t s = (b >> 31) & 1u; int e = (int)((b >> 23) & 0xff) - 112; uint32_t mm = (b & 0x7fffffu) >> 13;
+    if (e <= 0) return (uint16_t)(s << 15); if (e > 30) return (uint16_t)((s << 15) | (31u << 10));
+    return (uint16_t)((s << 15) | ((uint32_t)e << 10) | mm);
+}
+static uint16_t bf2h16(uint16_t u) { uint32_t b = (uint32_t)u << 16; float f; std::memcpy(&f, &b, 4); return f2h16(f); }  // leg176
 const int8_t IQ4NL_KV[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 void iq4nl_row(const uint8_t* src, float* y, uint32_t n) {
     for (uint32_t b = 0; b < n / 32; ++b) {
@@ -152,7 +159,13 @@ void Runner::hc_mix(const std::string& norm, const std::string& down, const std:
         d.grid[0] = (drows + 255) / 256; d.tg[0] = 256; run1(d);
     }
     const q4gguf::Tensor* tu = T(up);
-    gemv_d(DWd(up, tu->type), loinj, gatebuf, tu->type, LR, HID);
+    { auto it16 = dev16.find(up);
+      if (it16 != dev16.end() && tu->type == 30) {  // leg176: F16 hc_up decode via f16_mv (mirrors gemv type30 args exactly)
+          vk::Dispatch d; d.p = &pipe["f16_mv"];
+          d.args = {vk::Arg::B(it16->second), vk::Arg::B(loinj), vk::Arg::B(gatebuf), vk::Arg::V(LR), vk::Arg::V(HID), vk::Arg::V(0u), vk::Arg::V(HID), vk::Arg::V(1.0f)};
+          d.grid[0] = (HID + 15) / 16; d.tg[0] = 256; run1(d);
+      } else gemv_d(DWd(up, tu->type), loinj, gatebuf, tu->type, LR, HID);
+    }
     {   // mixed = mean_s xn[s] * sigmoid(gate[s])
         vk::Dispatch d; d.p = &pipe["hc_mix_collapse"];
         d.args = {vk::Arg::B(xn), vk::Arg::B(gatebuf), vk::Arg::B(mixed), vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
@@ -221,14 +234,15 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp"});  // leg170
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "f16_mv.comp"});  // leg170+leg176
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu"};  // leg170
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "f16_mv"};  // leg170+leg176 (cm2_gemm2 built per-shape on demand)
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
+    cm2_lib = lib; cm2_on = !std::getenv("Q4CM2");  // leg176
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
     streams = A(HID); xn = A(HID); loinj = A(LR + HC); gatebuf = A(HID);
@@ -428,7 +442,11 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         if (t.name == "per_layer_token_embd.weight") continue;
         const int ilayer = t.name.rfind("blk.", 0) == 0 ? std::atoi(t.name.c_str() + 4) : -1;
         if (ilayer >= nlay) continue;
-        vk::Buffer b = ctx.alloc((size_t)t.nbytes);
+        const bool cm2up = cm2_on && pack_segs.count(t.name) &&  // leg176: hc_up pack tensors keep ONE F16 copy (decode f16_mv, prefill cm2); BF16 original dropped (extra device copies spill pf staging to PCIe heap -- measured 114 vs 403 tok/s)
+            (t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, "hc_attn_up.weight") == 0 ||
+             t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, "hc_ffn_up.weight") == 0 ||
+             t.name.size() > 17 && t.name.compare(t.name.size() - 17, 17, "output_hc_up.weight") == 0);
+        vk::Buffer b = cm2up ? vk::Buffer{} : ctx.alloc((size_t)t.nbytes);  // leg176
         const uint8_t* src = (const uint8_t*)shard_base[t.shard] + t.file_off;
         if (t.name == "blk.1.ple_conv1d.weight") {
             // F16 -> F32 upload (kernel reads tap-major f32)
@@ -443,8 +461,24 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             up_bytes += n * 4;
         } else if (pack_segs.count(t.name)) {  // leg174: pack BF16 bytes (concat segments for fused GGUF tensors)
             size_t o = 0;
-            for (auto& sg : pack_segs[t.name]) { std::memcpy((uint8_t*)b.ptr + o, pack_base + sg.first, (size_t)sg.second); o += (size_t)sg.second; }
-            dev[t.name] = b;
+            for (auto& sg : pack_segs[t.name]) o += (size_t)sg.second;
+            if (cm2up) {  // leg176: single F16 copy; dev[] aliases it (decode f16_mv reads it, prefill cm2 reads dev16)
+                vk::Buffer b16 = ctx.alloc(o);
+                std::vector<uint16_t> tmp;
+                size_t doff = 0;
+                for (auto& sg : pack_segs[t.name]) {
+                    const uint16_t* sp = (const uint16_t*)(pack_base + sg.first);
+                    tmp.resize(sg.second / 2);
+                    for (size_t i = 0; i < sg.second / 2; ++i) tmp[i] = bf2h16(sp[i]);
+                    std::memcpy((uint8_t*)b16.ptr + doff, tmp.data(), (size_t)sg.second);
+                    doff += (size_t)sg.second;
+                }
+                dev[t.name] = b16; dev16[t.name] = b16;
+            } else {
+                size_t oo = 0;
+                for (auto& sg : pack_segs[t.name]) { std::memcpy((uint8_t*)b.ptr + oo, pack_base + sg.first, (size_t)sg.second); oo += (size_t)sg.second; }
+                dev[t.name] = b;
+            }
             up_bytes += o;
         } else {
             std::memcpy(b.ptr, src, (size_t)t.nbytes);
@@ -1106,10 +1140,18 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
 
 void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, const vk::Buffer& Y,
                     uint32_t K, uint32_t N, float scale, size_t xoff, size_t yoff, size_t woff, uint32_t M,
-                    uint32_t xstride, uint32_t ystride, bool reuse_q) {
+                    uint32_t xstride, uint32_t ystride, bool reuse_q, const vk::Buffer* W16) {  // leg176
     if (M == 0) M = pf_M;
     if (xstride == 0) xstride = K;
     if (ystride == 0) ystride = N;
+    if (type == 30 && scale == 1.0f && W16 && woff == 0 &&  // leg176: F16 weights have no BF16 copy; cm2-ineligible shapes take batched f16_mv (bf16_gemm would read F16 bits as BF16)
+        !(cm2_on && cm2_lib >= 0 && !std::getenv("PF_GEMV") && M % 128 == 0 && N % 128 == 0 && K % 32 == 0)) {
+        vk::Dispatch d; d.p = &pipe["f16_mv"];
+        d.args = {vk::Arg::B(*W16), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
+                  vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride), vk::Arg::V(scale)};
+        d.grid[0] = (N + 15) / 16; d.grid[1] = M; d.tg[0] = 256; run1(d);
+        return;
+    }
     const bool use_gemm = !std::getenv("PF_GEMV") &&
                           (type == 12 || type == 8 || type == 14 || type == 30) && (scale == 1.0f || type == 8);
     if (!use_gemm) {
@@ -1121,14 +1163,31 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
             return;
         }
         if (type == 30) {  // batched BF16 matvec over tokens (leg52): one dispatch
-            vk::Dispatch d; d.p = &pipe["bf16_mv"];
-            d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
+            vk::Dispatch d; d.p = &pipe[(W16 && woff == 0) ? "f16_mv" : "bf16_mv"];  // leg176: F16 hc_up tensors have no BF16 copy
+            d.args = {vk::Arg::B((W16 && woff == 0) ? *W16 : W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
                       vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride), vk::Arg::V(scale)};  // leg174: scale push
             d.grid[0] = (N + 15) / 16; d.grid[1] = M; d.tg[0] = 256; run1(d);  // leg159
             return;
         }
         for (uint32_t t = 0; t < M; ++t)
             gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
+        return;
+    }
+    if (type == 30 && scale == 1.0f && W16 && cm2_on && cm2_lib >= 0 && !std::getenv("PF_GEMV") && woff == 0 &&
+        M % 128 == 0 && N % 128 == 0 && K % 32 == 0) {  // leg176: cm2 GEMM (20 TFLOPS) vs bf16_gemm (2.9T)
+        if ((size_t)M * K * 2 > act16t.bytes) act16t = ctx.alloc((size_t)M * K * 2);
+        vk::Dispatch dq; dq.p = &pipe["act_f16t"];
+        dq.args = {vk::Arg::B(X, xoff), vk::Arg::B(act16t), vk::Arg::V(M), vk::Arg::V(K), vk::Arg::V(xstride)};
+        dq.grid[0] = (M * K + 255) / 256; dq.tg[0] = 256; run1(dq);
+        const std::array<uint32_t, 8> key{M, N, K, 128u, 128u, 64u, 0u, ystride};
+        auto pit = cm2_pipes.find(key);
+        if (pit == cm2_pipes.end()) {
+            vk::Constants cst; cst.u(0, M).u(1, N).u(2, K).u(3, 128).u(4, 128).u(5, 64).u(7, ystride);
+            pit = cm2_pipes.emplace(key, ctx.pipeline(cm2_lib, "cm2_gemm2", cst)).first;
+        }
+        vk::Dispatch d; d.p = &pit->second;
+        d.args = {vk::Arg::B(*W16), vk::Arg::B(act16t), vk::Arg::B(Y, yoff)};
+        d.grid[0] = N / 128; d.grid[1] = M / 128; d.tg[0] = 256; run1(d);
         return;
     }
     const uint32_t Mp = (M + 63) / 64 * 64;
@@ -1212,7 +1271,7 @@ void Runner::hc_mix_b(const std::string& norm, const std::string& down, const st
                   vk::Arg::V(head ? 0u : HC), vk::Arg::V(LR + HC)};
         d.grid[0] = (drows + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
     const q4gguf::Tensor* tu = T(up);
-    gemm_b(DW(up), tu->type, pf_loinj, pf_gate, LR, HID, 1.0f, 0, 0, 0, M, LR + HC);
+    { auto it16 = dev16.find(up); gemm_b(DW(up), tu->type, pf_loinj, pf_gate, LR, HID, 1.0f, 0, 0, 0, M, LR + HC, 0, false, it16 != dev16.end() ? &it16->second : nullptr); }  // leg176
     {   vk::Dispatch d; d.p = &pipe["hc_mix_collapse"];
         d.args = {vk::Arg::B(pf_xn), vk::Arg::B(pf_gate), vk::Arg::B(pf_mixed),
                   vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};

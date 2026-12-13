@@ -1,0 +1,42 @@
+// leg176: cm2 prefill GEMM computing C[N][M] = W[N][K] @ X^T[K][M], stored strided as Y[M][YS]=C^T.
+// A = W bf16 [N][K] plain, B = XT f16 [K][M] plain, D via layout (N,M) stride (1,YS).
+// Spec: 0=M 1=N 2=K 3=TILE_M 4=TILE_N 5=TILE_K 6=(unused) 7=YS
+#version 450
+#pragma use_vulkan_memory_model
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_NV_cooperative_matrix2 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+#extension GL_EXT_bfloat16 : enable
+layout(constant_id = 0) const uint M = 512;
+layout(constant_id = 1) const uint N = 8192;
+layout(constant_id = 2) const uint K = 2048;
+layout(constant_id = 3) const uint TILE_M = 128;
+layout(constant_id = 4) const uint TILE_N = 128;
+layout(constant_id = 5) const uint TILE_K = 64;
+layout(constant_id = 7) const uint YS = 8192;
+layout(set = 0, binding = 0) readonly buffer W { float16_t w[]; };  // leg176 v2: F16 A
+layout(set = 0, binding = 1) readonly buffer XT { float16_t a[]; };
+layout(set = 0, binding = 2) writeonly buffer D { float d[]; };
+layout(local_size_x = 256) in;
+void main() {
+    const uvec2 tileID = gl_WorkGroupID.xy;
+    coopmat<float, gl_ScopeWorkgroup, TILE_N, TILE_M, gl_MatrixUseAccumulator> result;
+    result = coopmat<float, gl_ScopeWorkgroup, TILE_N, TILE_M, gl_MatrixUseAccumulator>(float(0.0));
+    tensorLayoutNV<2> tA = createTensorLayoutNV(2);
+    tA = setTensorLayoutDimensionNV(tA, N, K);
+    tensorLayoutNV<2> tB = createTensorLayoutNV(2);
+    tB = setTensorLayoutDimensionNV(tB, K, M);
+    tensorLayoutNV<2> tC = createTensorLayoutNV(2);
+    tC = setTensorLayoutDimensionNV(tC, N, M);
+    tC = setTensorLayoutStrideNV(tC, 1, YS);
+    for (uint k0 = 0u; k0 < K; k0 += TILE_K) {
+        coopmat<float16_t, gl_ScopeWorkgroup, TILE_N, TILE_K, gl_MatrixUseA> mA;
+        coopMatLoadTensorNV(mA, w, 0, sliceTensorLayoutNV(tA, TILE_N * tileID.x, TILE_N, k0, TILE_K));
+        coopmat<float16_t, gl_ScopeWorkgroup, TILE_K, TILE_M, gl_MatrixUseB> mB;
+        coopMatLoadTensorNV(mB, a, 0, sliceTensorLayoutNV(tB, k0, TILE_K, TILE_M * tileID.y, TILE_M));
+        result = coopMatMulAdd(mA, mB, result);
+    }
+    coopMatStoreTensorNV(result, d, 0, sliceTensorLayoutNV(tC, TILE_N * tileID.x, TILE_N, TILE_M * tileID.y, TILE_M));
+}
