@@ -1,0 +1,53 @@
+// leg184: f32 acts [M][xstride] -> f16 TRANSPOSED [K][M], shared-mem tiled transpose (v2 of act_f16t).
+// Push {M, K, xstride}. Grid: x=ceil(K/32), y=ceil(M/32), tg=256 (1D local ids decomposed manually).
+// Pattern: CUDA-guide/NVIDIA-blog smem transpose: 32x32 tile, +1 pad kills bank conflicts, coalesced both sides.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Y { float16_t y[]; };
+layout(push_constant) uniform PC { uint M; uint K; uint xstride; } pc;
+shared float16_t sh[32 * 33];
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint m0 = gl_WorkGroupID.y * 32u;
+    const uint k0 = gl_WorkGroupID.x * 32u;
+    // load phase: thread = (ly=m lane 0..31, lx=k-group 0..7), vec4 along K
+    const uint ly = lid >> 3;
+    const uint lx = lid & 7u;
+    const uint m = m0 + ly;
+    const uint k = k0 + lx * 4u;
+    if (m < pc.M && k + 3u < pc.K) {
+        vec4 v = vec4(x[m * pc.xstride + k + 0u],
+                      x[m * pc.xstride + k + 1u],
+                      x[m * pc.xstride + k + 2u],
+                      x[m * pc.xstride + k + 3u]);
+        sh[(lx * 4u + 0u) * 33u + ly] = float16_t(v.x);
+        sh[(lx * 4u + 1u) * 33u + ly] = float16_t(v.y);
+        sh[(lx * 4u + 2u) * 33u + ly] = float16_t(v.z);
+        sh[(lx * 4u + 3u) * 33u + ly] = float16_t(v.w);
+    } else {
+        for (uint j = 0; j < 4u; ++j) {
+            const uint kk = k + j;
+            sh[(lx * 4u + j) * 33u + ly] = float16_t(0.0);
+            if (m < pc.M && kk < pc.K) sh[(lx * 4u + j) * 33u + ly] = float16_t(x[m * pc.xstride + kk]);
+        }
+    }
+    barrier();
+    // store phase: thread = (kg=k row 0..31, mg=m-group 0..7): one vec4-f16 store along M per thread.
+    const uint kg = lid >> 3;
+    const uint ml = (lid & 7u) * 4u;
+    const uint kk = k0 + kg;
+    if (kk < pc.K) {
+        const uint mm = m0 + ml;
+        const uint base = kg * 33u + ml;
+        if (mm + 3u < pc.M) {
+            y[kk * pc.M + mm + 0u] = sh[base + 0u];
+            y[kk * pc.M + mm + 1u] = sh[base + 1u];
+            y[kk * pc.M + mm + 2u] = sh[base + 2u];
+            y[kk * pc.M + mm + 3u] = sh[base + 3u];
+        } else {
+            for (uint q = 0; q < 4u; ++q) if (mm + q < pc.M) y[kk * pc.M + mm + q] = sh[base + q];
+        }
+    }
+}
