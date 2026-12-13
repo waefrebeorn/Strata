@@ -100,7 +100,7 @@ int main() {
     dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by));
     dg.args.push_back(vk::Arg::B(bsum));
     dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
-    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(N));
+    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(1.0f)); dg.args.push_back(vk::Arg::V(N));  // leg177: oscale=1
     dg.grid[0] = gx; dg.grid[1] = gy; dg.tg[0] = 256;
     ctx.run({dg});
     if (std::getenv("CMDBG")) {

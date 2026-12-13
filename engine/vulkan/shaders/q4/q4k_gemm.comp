@@ -17,7 +17,7 @@ layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
 layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
 shared int8_t bscr[1536];  // leg95p: padded stride 36 (was 1024/32)  // per-WG dequant tile [32k][32n] in shared (leg72: was global buffer)
 layout(set = 0, binding = 4) readonly buffer SUMA { int suma[]; };
-layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
+layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; float oscale; uint ys; } pc;  // leg177: oscale (hc down 1/HC)
 
 shared float dg[2][32];  // double-buffered (leg86 probe)            // per-col d*scale for current chunk
 shared float dm[2][32];            // per-col dmin*minscale for current chunk
@@ -139,7 +139,7 @@ void main() {
         for (uint a = 0u; a < 8u; ++a) {
             const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
             const uint col = (t & 15u) | ((a & 1u) << 4u);
-            if (m0 + row < pc.Mg && n0 + col < pc.N) y[(m0 + row) * pc.ys + n0 + col] = accr[a];
+            if (m0 + row < pc.Mg && n0 + col < pc.N) y[(m0 + row) * pc.ys + n0 + col] = accr[a] * pc.oscale;  // leg177
         }
     }
 }

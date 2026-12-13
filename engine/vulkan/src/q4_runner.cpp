@@ -1153,7 +1153,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         return;
     }
     const bool use_gemm = !std::getenv("PF_GEMV") &&
-                          (type == 12 || type == 8 || type == 14 || type == 30) && (scale == 1.0f || type == 8);
+                          (type == 12 || type == 8 || type == 14 || type == 30) && (scale == 1.0f || type == 8 || type == 30 || type == 12);  // leg177: scaled BF16 (hc down 1/HC) via bf16_gemm oscale -- batched MV at M=512 was latency-bound (ggml switches GEMV->GEMM above batch 8)
     if (!use_gemm) {
         if (type == 0) {  // batched F32 matvec over tokens (leg49): one dispatch
             vk::Dispatch d; d.p = &pipe["f32_mv"];
@@ -1205,7 +1205,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         d.p = &pipe["q4k_gemm"];
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
                   vk::Arg::B(pf_SUM),
-                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(ystride)};
+                  vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(gx), vk::Arg::V(scale), vk::Arg::V(ystride)};  // leg177: oscale
     } else if (type == 8) {
         d.p = &pipe["q8_gemm"];
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(Y, yoff),
