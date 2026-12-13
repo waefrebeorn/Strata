@@ -286,7 +286,7 @@ static float deq(const Blk& b, uint idx) {  // leg189: mirror ggml dequantFuncIQ
     return db * (float)(int8_t)(uint8_t)gv * sg;
 }
 static void shape_b(vk::Context& ctx, int lg, int la) {
-    const uint32_t N = 512, K = 2048, MP = 64, TM = 32, TN = 64, TKv = 256;  // leg183: 2 slices x 32rows
+    const uint32_t N = 512, K = 2048, MP = 64, TM = 32, TN = std::getenv("CM2IQ_TN") ? (uint32_t)atoi(std::getenv("CM2IQ_TN")) : 64, TKv = std::getenv("CM2IQ_TK") ? (uint32_t)atoi(std::getenv("CM2IQ_TK")) : 256;  // leg192 env sweep  // leg183: 2 slices x 32rows
     const uint32_t BPE = N * (K / 256);  // blocks per expert = 4096
     vk::Constants cst;
     cst.u(0, MP).u(1, N).u(2, K).u(3, TM).u(4, TN).u(5, TKv).u(7, N).u(9, MP);  // leg187: MX=MP (xstart=ystart in probe)

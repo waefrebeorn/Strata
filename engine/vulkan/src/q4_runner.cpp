@@ -1706,19 +1706,21 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const bool cm2gu = cm2gu16 || cm2gu17 || cm2gu22;
             const int gu_slot = cm2gu16 ? 16 : cm2gu22 ? 22 : 17;  // leg191: 16=iq2xxs_b 17=iq2b 22=iq2s_b  // leg189: DN22 cm2 (il24-31)  // leg188: GU16 cm2 (24 layers) DEFAULT-OFF (TG saves 46ms/2pass GPU but wall wash: host-staging-bound regime; Q4CM2GU_ON=1 enables)  // leg187: cm2_iq2b DN-only grouped IQ2_XS (24 layers il0-23; GU/DN types always differ in this GGUF so all-17 never fires — measured). GU stays incumbent 16-layout; DN reads 16-layout X via xstart16, writes 32-layout via ystart32.
             const uint32_t NP32B = NP + 7936;  // leg187: 32-layout row bound (pad <=31/expert)
+            static const uint32_t CM2TN = std::getenv("Q4CM2TN") ? (uint32_t)atoi(std::getenv("Q4CM2TN")) : 64;  // leg192 sweep
+            static const uint32_t CM2TK = std::getenv("Q4CM2TK") ? (uint32_t)atoi(std::getenv("Q4CM2TK")) : 256;  // leg192 sweep
             auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot) {
-                const std::array<uint32_t, 8> key{NP32B, N, K, 32u, 64u, MX, tag, N};  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
+                const std::array<uint32_t, 8> key{NP32B, N, K, 32u, CM2TN, MX, tag, N};  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
                 auto pit = cm2_pipes.find(key);
                 if (pit == cm2_pipes.end()) {
                     int& libref = (lib_slot == 16) ? cm2_lib_iq2xxs : (lib_slot == 22) ? cm2_lib_iq2s : (lib_slot == 18) ? cm2_lib_iq3xxs : cm2_lib_iq2b;  // leg188/189
                     const char* kname = (lib_slot == 16) ? "cm2_iq2xxs_b" : (lib_slot == 22) ? "cm2_iq2s_b" : (lib_slot == 18) ? "cm2_iq3xxs_b" : "cm2_iq2b";
                     if (libref < 0) libref = ctx.compile({(lib_slot == 16) ? "cm2_iq2xxs_b.comp" : (lib_slot == 22) ? "cm2_iq2s_b.comp" : (lib_slot == 18) ? "cm2_iq3xxs_b.comp" : "cm2_iq2b.comp"});
-                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, 64).u(5, 64).u(7, N).u(9, MX).u(10, (tag == 117u || tag == 122u || tag == 118u) ? 0u : 1u);  // leg191 tag118 too  // leg190: DN117/DN122 read .z (32-layout in)  // leg188: spec10 XSEL — DN117 reads .z(32-layout in), GU16/DN17/DN22 read .w(16-layout in)
+                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, CM2TN).u(5, CM2TK).u(7, N).u(9, MX).u(10, (tag == 117u || tag == 122u || tag == 118u) ? 0u : 1u);  // leg191 tag118 too  // leg190: DN117/DN122 read .z (32-layout in)  // leg188: spec10 XSEL — DN117 reads .z(32-layout in), GU16/DN17/DN22 read .w(16-layout in)
                     pit = cm2_pipes.emplace(key, ctx.pipeline(libref, kname, cst)).first;
                 }
                 vk::Dispatch d; d.p = &pit->second;
                 d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32)};
-                d.grid[0] = N / 64; d.grid[1] = 256 + NP / 32; d.tg[0] = 256; run1(d);  // leg188: grid.y = slices32 bound (256 + NP/32); nmeta32 guard inside exits empties
+                d.grid[0] = N / CM2TN; d.grid[1] = 256 + NP / 32; d.tg[0] = 256; run1(d);  // leg188: grid.y = slices32 bound (256 + NP/32); nmeta32 guard inside exits empties
             };
             if (cm2dn || cm2dn2 || cm2dn3) {  // leg187/189/191: sort32 tables now (segment A tape); DN consumes in segment B
                 vk::Dispatch d; d.p = &pipe["sort32"];

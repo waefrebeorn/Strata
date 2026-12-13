@@ -157,7 +157,7 @@ static float deq(const Blk& b, uint idx) {
     return dscale * (float)(int8_t)(uint8_t)gv * ((sign & (1u << (idx & 7))) ? -1.0f : 1.0f);
 }
 static void shape_b(vk::Context& ctx, int lg, int la) {
-    const uint32_t N = 512, K = 2048, MP = 64, TM = 32, TN = 64, TKv = 256;  // leg183: 2 slices x 32rows
+    const uint32_t N = 512, K = 2048, MP = 64, TM = 32, TN = std::getenv("CM2IQ_TN") ? (uint32_t)atoi(std::getenv("CM2IQ_TN")) : 64, TKv = std::getenv("CM2IQ_TK") ? (uint32_t)atoi(std::getenv("CM2IQ_TK")) : 256;  // leg192 env sweep  // leg183: 2 slices x 32rows
     const uint32_t BPE = N * (K / 256);  // blocks per expert = 4096
     vk::Constants cst;
     cst.u(0, MP).u(1, N).u(2, K).u(3, TM).u(4, TN).u(5, TKv).u(7, N).u(9, MP);  // leg187: MX=MP (xstart=ystart in probe)
@@ -188,6 +188,12 @@ static void shape_b(vk::Context& ctx, int lg, int la) {
     d.args = {vk::Arg::B(bw), vk::Arg::B(bx16), vk::Arg::B(bd), vk::Arg::B(bg), vk::Arg::B(bn)};
     d.grid[0] = N / TN; d.grid[1] = 2; d.tg[0] = 256;
     ctx.run({da, d});
+    {  // leg192: timing (tape x20, net of act)
+        std::vector<vk::Dispatch> tape;
+        for (int i = 0; i < 20; ++i) { tape.push_back(da); tape.push_back(d); }
+        double ms = ctx.run_graph(tape);
+        std::fprintf(stderr, "leg192 TN=%u TK=%u grouped=%.3fms TFLOPS=%.2f\n", TN, TKv, ms / 20, 2.0 * 64 * N * K / (ms / 20) / 1e9);
+    }
     double se = 0, sa = 0;
     const float* bd_f = bd.as<float>();
     for (uint32_t e = 0; e < 2; ++e) for (uint32_t mm = 0; mm < 16; ++mm) {
