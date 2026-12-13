@@ -321,7 +321,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     q4idot = std::getenv("Q4IDOT") != nullptr;  // leg147
     gu_fused = std::getenv("Q4GU_FUSED") != nullptr;  // leg170
     q5k_pk = std::getenv("Q5K_PACKED") != nullptr;  // leg151
-    pfsets = std::getenv("Q4PF2SETS") ? 2 : 3;  // leg155
+    pfsets = std::getenv("Q4PFSETS") ? std::max(2, std::min(3, std::atoi(std::getenv("Q4PFSETS")))) : 2;  // leg155 (was 3); leg186: 2 measured +3.4% under DMA2 (577 vs 558), pack neutral; clamp [2,3]: pf_exp* arrays are [3] (SETS=4 segfaulted), SETS=1 wrong (last=0)
     if (q4idot) { xq_scratch = ctx.alloc(1 << 16); xs_scratch = ctx.alloc((1 << 16) / 32 * 4); }
     const char* arena_env = std::getenv("Q4ARENA");  // leg135/136: 1=full arena, 2=hybrid pool+arena
             if (arena_env && arena_env[0] != '0') {
