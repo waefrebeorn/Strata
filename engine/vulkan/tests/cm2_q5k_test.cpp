@@ -168,7 +168,7 @@ static float deq(const Blk& b, uint idx) {
     return d * (float)q - m;
 }
 static void shape(vk::Context& ctx, int lg, int la, uint32_t M, uint32_t N, uint32_t K) {
-    uint32_t TM = 128, TN = 128; const uint32_t TK = 256;
+    uint32_t TM = 128, TN = 128; uint32_t TK = 256; if (const char* e = std::getenv("CM2IQ_TK")) TK = (uint32_t)std::atoi(e);  // leg201 TK sweep
     if (const char* e = std::getenv("CM2IQ_TM")) TM = (uint32_t)std::atoi(e);
     if (const char* e = std::getenv("CM2IQ_TN")) TN = (uint32_t)std::atoi(e);  // leg178 tile sweep
     vk::Constants cst;
@@ -216,7 +216,7 @@ static void shape(vk::Context& ctx, int lg, int la, uint32_t M, uint32_t N, uint
 int main() {
     vk::Context ctx; ctx.kernel_dir = "shaders/q4";
     int lg = ctx.compile({"cm2_q5k.comp"}), la = ctx.compile({"act_f16t.comp"});
-    shape(ctx, lg, la, 512, 8192, 2048);
+    shape(ctx, lg, la, 512, std::getenv("CM2IQ_N1") ? (uint32_t)atoi(std::getenv("CM2IQ_N1")) : 8192, 2048);  // leg201 lm_head sweep
     if (!std::getenv("CM2IQ_ONLY1")) shape(ctx, lg, la, 512, 2048, 2048);  // leg178
     std::printf("%s cm2_q5k\n", fails ? "FAIL" : "PASS");
     return fails != 0;
