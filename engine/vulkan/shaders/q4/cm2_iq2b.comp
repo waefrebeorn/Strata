@@ -24,7 +24,8 @@ layout(set = 0, binding = 2) writeonly buffer D { float d[]; };
 layout(set = 0, binding = 3) readonly buffer GTAB { uvec4 gtab[]; };  // leg187: {expert_blocks, ystart32, xstart_in, 0} per slice (DN: xstart=pst16-based, ystart=pst32-based)
 layout(set = 0, binding = 4) readonly buffer NMETA { uint nmeta[]; };  // leg187: {np32, nslices32} — grid.y over-dispatch guard
 layout(constant_id = 8) const uint POSMODE = 0;  // leg183: 0=pos in blocks, 1=pos in bytes/elems, 2=ptr arith
-layout(constant_id = 9) const uint MX = 64;  // leg187: XT row dim (DN: NPpad 16-layout bound; GU-future: = M)
+layout(constant_id = 9) const uint MX = 64;
+layout(constant_id = 10) const uint XSEL = 0;  // leg188: 0=xstart32 (.z), 1=xstart16 (.w)  // leg187: XT row dim (DN: NPpad 16-layout bound; GU-future: = M)
 layout(local_size_x = 256) in;
 const uint IQ2XS_GRID_LO[512] = uint[512](
         0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -306,9 +307,9 @@ float16_t dequantFuncIQ2_XS(const in decodeBufIQ2_XS bl, const in uint blockCoor
     return float16_t(ret[idx & 1]);
 }
 void main() {
-    for (uint i = gl_LocalInvocationID.x; i < 512u; i += 256u) iq2xs_grid[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);
+    if (gl_WorkGroupID.y >= nmeta[1]) return;  // leg188: empties exit BEFORE shared init (grid.y dispatched at slices bound)
+    for (uint i = gl_LocalInvocationID.x; i < 512u; i += 256u) iq2xs_grid[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);  // leg188
     barrier();
-    if (gl_WorkGroupID.y >= nmeta[1]) return;  // leg187: host dispatches grid.y=256 max slices; empties exit (uniform per WG)
     const uvec2 tileID = gl_WorkGroupID.xy;
     coopmat<float, gl_ScopeWorkgroup, TILE_N, TILE_M, gl_MatrixUseAccumulator> result;
     result = coopmat<float, gl_ScopeWorkgroup, TILE_N, TILE_M, gl_MatrixUseAccumulator>(float(0.0));
@@ -323,7 +324,7 @@ void main() {
     const uint sl = tileID.y;
     const uint eblk = gtab[sl].x;
     const uint ystart = gtab[sl].y;  // leg187: store row (32-layout)
-    const uint xstart = gtab[sl].z;  // leg187: B-load row in XT (DN: 16-layout pst; GU: = ystart)
+    const uint xstart = XSEL != 0u ? gtab[sl].w : gtab[sl].z;  // leg188: B-load row in XT by spec10
     for (uint k0 = 0u; k0 < K; k0 += TILE_K) {
         coopmat<float16_t, gl_ScopeWorkgroup, TILE_N, TILE_K, gl_MatrixUseA> mA;
         if (POSMODE == 0) coopMatLoadTensorNV(mA, w, eblk, sliceTensorLayoutNV(tA, TILE_N * tileID.x, TILE_N, k0, TILE_K), dequantFuncIQ2_XS);

@@ -1,0 +1,213 @@
+// leg178: cm2 IQ2_XS GEMM (runner orientation): C[N][M] = W[N][K] @ X^T[K][M], stored Y[M][YS].
+// A = IQ2_XS W via decode callback (ggml dequantFuncIQ2_XXS verbatim, PR #11360/#11521: 17-18 TFLOPS RTX4070).
+// Spec: 0=M 1=N 2=K 3=TILE_M 4=TILE_N 5=TILE_K(=256) 7=YS. Bindings: 0=W(iq2xs bytes) 1=XT f16 2=D.
+#version 450
+#pragma use_vulkan_memory_model
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_NV_cooperative_matrix2 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_buffer_reference : enable
+layout(constant_id = 0) const uint M = 512;
+layout(constant_id = 1) const uint N = 8192;
+layout(constant_id = 2) const uint K = 2048;
+layout(constant_id = 3) const uint TILE_M = 128;
+layout(constant_id = 4) const uint TILE_N = 128;
+layout(constant_id = 5) const uint TILE_K = 256;
+layout(constant_id = 7) const uint YS = 8192;
+struct block_iq2_xxs { float16_t d; uint8_t qs[64]; };  // leg188: IQ2_XXS 66B (ggml dequantFuncIQ2_XXS)
+struct block_iq2_xxs_packed16 { float16_t d; uint16_t qs[32]; };
+layout(set = 0, binding = 0) readonly buffer W { block_iq2_xxs w[]; };  // leg178: ggml form (block-struct array SSBO)
+layout(set = 0, binding = 1) readonly buffer XT { float16_t a[]; };
+layout(set = 0, binding = 2) writeonly buffer D { float d[]; };
+layout(set = 0, binding = 3) readonly buffer GTAB { uvec4 gtab[]; };  // leg187: {expert_blocks, ystart32, xstart_in, 0} per slice (DN: xstart=pst16-based, ystart=pst32-based)
+layout(set = 0, binding = 4) readonly buffer NMETA { uint nmeta[]; };  // leg187: {np32, nslices32} — grid.y over-dispatch guard
+layout(constant_id = 8) const uint POSMODE = 0;  // leg183: 0=pos in blocks, 1=pos in bytes/elems, 2=ptr arith
+layout(constant_id = 9) const uint MX = 64;
+layout(constant_id = 10) const uint XSEL = 0;  // leg188: 0=xstart32 (.z), 1=xstart16 (.w)  // leg187: XT row dim (DN: NPpad 16-layout bound; GU-future: = M)
+layout(local_size_x = 256) in;
+const uint IQ2XXS_GRID_LO[256] = uint[256](
+        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
+        0x08082b2bu,0x08190819u,0x08191908u,0x082b0808u,
+        0x082b082bu,0x082b2b08u,0x082b2b2bu,0x19080819u,
+        0x19081908u,0x19190808u,0x19192b08u,0x192b0819u,
+        0x192b1908u,0x2b080808u,0x2b08082bu,0x2b082b2bu,
+        0x2b2b082bu,0x08080819u,0x08081908u,0x08190808u,
+        0x08191919u,0x19080808u,0x2b081908u,0x2b192b08u,
+        0x08080808u,0x0808082bu,0x082b082bu,0x2b08082bu,
+        0x08080819u,0x08081908u,0x08190808u,0x082b0819u,
+        0x082b1908u,0x19080808u,0x1908082bu,0x19082b08u,
+        0x192b0808u,0x2b080819u,0x2b081908u,0x2b190808u,
+        0x2b2b1908u,0x08080808u,0x0808082bu,0x08082b08u,
+        0x082b0808u,0x1908192bu,0x192b2b19u,0x2b080808u,
+        0x2b190819u,0x08082b19u,0x08190808u,0x19080808u,
+        0x2b081908u,0x2b2b1908u,0x08080808u,0x08081919u,
+        0x08082b08u,0x08191908u,0x082b2b08u,0x19080819u,
+        0x19081908u,0x19190808u,0x1919082bu,0x2b082b08u,
+        0x08081908u,0x19080808u,0x0808082bu,0x08191908u,
+        0x08080819u,0x08081908u,0x08190808u,0x082b0819u,
+        0x19080808u,0x192b0808u,0x2b081908u,0x2b190808u,
+        0x2b191919u,0x08080808u,0x08082b08u,0x082b0808u,
+        0x19190808u,0x19192b2bu,0x2b080808u,0x082b1908u,
+        0x19081919u,0x08080808u,0x08082b08u,0x082b0808u,
+        0x082b1919u,0x19082b19u,0x2b080808u,0x08192b08u,
+        0x192b082bu,0x08080808u,0x0819192bu,0x08080819u,
+        0x08081908u,0x08190808u,0x19080808u,0x2b080819u,
+        0x08080808u,0x08081919u,0x2b2b0808u,0x19190819u,
+        0x08080808u,0x0808082bu,0x08082b2bu,0x19081908u,
+        0x192b0819u,0x2b080808u,0x2b08082bu,0x082b2b19u,
+        0x19082b08u,0x08080808u,0x0808082bu,0x08080819u,
+        0x08081908u,0x08190808u,0x19080808u,0x1919192bu,
+        0x08080808u,0x19080819u,0x192b1908u,0x2b190808u,
+        0x08082b08u,0x082b0808u,0x2b191908u,0x19081908u,
+        0x08080819u,0x08081908u,0x08190808u,0x08192b08u,
+        0x082b0819u,0x082b1908u,0x19080808u,0x19082b08u,
+        0x1919192bu,0x192b0808u,0x2b080819u,0x2b081908u,
+        0x2b190808u,0x08080808u,0x082b0808u,0x192b0819u,
+        0x2b080808u,0x2b081919u,0x08080819u,0x08190808u,
+        0x19082b08u,0x1919192bu,0x192b2b08u,0x08080808u,
+        0x08082b08u,0x082b0808u,0x2b080808u,0x2b192b19u,
+        0x0819082bu,0x082b1908u,0x08080808u,0x08080819u,
+        0x08081908u,0x08190808u,0x19080808u,0x19081919u,
+        0x08080808u,0x19192b08u,0x192b0819u,0x2b08082bu,
+        0x19081919u,0x2b190808u,0x08080808u,0x08082b08u,
+        0x08190819u,0x08192b19u,0x082b0808u,0x2b080808u,
+        0x2b082b08u,0x08081908u,0x1908082bu,0x2b2b1908u,
+        0x2b190819u,0x2b190808u,0x2b19082bu,0x08082b2bu,
+        0x08080819u,0x19191908u,0x08080808u,0x08190819u,
+        0x08192b19u,0x192b1908u,0x19080808u,0x08082b08u,
+        0x08081908u,0x08190808u,0x19080808u,0x192b2b08u,
+        0x08080808u,0x19191919u,0x08192b08u,0x192b0808u,
+        0x08080808u,0x08081919u,0x08190808u,0x0819082bu,
+        0x2b081908u,0x1908082bu,0x08080808u,0x0808082bu,
+        0x08082b2bu,0x19080819u,0x2b08082bu,0x08081908u,
+        0x08192b08u,0x19080808u,0x08190819u,0x08080819u,
+        0x08081908u,0x08190808u,0x08191919u,0x19080808u,
+        0x192b0808u,0x08080808u,0x1908192bu,0x2b191908u,
+        0x08082b19u,0x19080808u,0x192b0808u,0x0808082bu,
+        0x08081908u,0x08190819u,0x08081908u,0x08190808u,
+        0x082b1908u,0x19080808u,0x2b2b0819u,0x0819192bu,
+        0x2b080808u,0x19081919u,0x08080808u,0x082b082bu,
+        0x19081908u,0x19190819u,0x2b080819u,0x082b0808u,
+        0x0808082bu,0x19190808u,0x2b081919u,0x08082b19u,
+        0x08080808u,0x08192b08u,0x19190808u,0x08081908u
+);
+const uint IQ2XXS_GRID_HI[256] = uint[256](
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080808u,0x08080808u,0x08080808u,
+        0x08080808u,0x08080819u,0x08080819u,0x08080819u,
+        0x08080819u,0x08080819u,0x08080819u,0x08080819u,
+        0x0808082bu,0x0808082bu,0x0808082bu,0x0808082bu,
+        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
+        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
+        0x08081908u,0x08081908u,0x08081908u,0x08081908u,
+        0x08081908u,0x08081919u,0x08081919u,0x08081919u,
+        0x08081919u,0x08081919u,0x08081919u,0x08081919u,
+        0x08081919u,0x0808192bu,0x0808192bu,0x0808192bu,
+        0x0808192bu,0x0808192bu,0x08082b08u,0x08082b08u,
+        0x08082b08u,0x08082b08u,0x08082b08u,0x08082b08u,
+        0x08082b08u,0x08082b08u,0x08082b08u,0x08082b08u,
+        0x08082b19u,0x08082b19u,0x08082b2bu,0x08082b2bu,
+        0x08190808u,0x08190808u,0x08190808u,0x08190808u,
+        0x08190808u,0x08190808u,0x08190808u,0x08190808u,
+        0x08190808u,0x08190819u,0x08190819u,0x08190819u,
+        0x08190819u,0x08190819u,0x08190819u,0x0819082bu,
+        0x0819082bu,0x08191908u,0x08191908u,0x08191908u,
+        0x08191908u,0x08191908u,0x08191908u,0x08191919u,
+        0x08191919u,0x0819192bu,0x0819192bu,0x08192b08u,
+        0x08192b08u,0x08192b08u,0x08192b08u,0x08192b08u,
+        0x08192b19u,0x08192b19u,0x08192b19u,0x08192b2bu,
+        0x082b0808u,0x082b0808u,0x082b0808u,0x082b0808u,
+        0x082b0808u,0x082b0808u,0x082b0808u,0x082b0819u,
+        0x082b0819u,0x082b082bu,0x082b082bu,0x082b1908u,
+        0x082b1908u,0x082b1908u,0x082b1908u,0x082b1908u,
+        0x082b1919u,0x082b1919u,0x082b1919u,0x082b192bu,
+        0x082b2b08u,0x082b2b08u,0x082b2b08u,0x082b2b2bu,
+        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
+        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
+        0x19080808u,0x19080808u,0x19080808u,0x19080808u,
+        0x19080808u,0x19080819u,0x19080819u,0x19080819u,
+        0x19080819u,0x19080819u,0x1908082bu,0x1908082bu,
+        0x1908082bu,0x1908082bu,0x1908082bu,0x19081908u,
+        0x19081908u,0x19081908u,0x19081908u,0x19081908u,
+        0x19081919u,0x19081919u,0x1908192bu,0x19082b08u,
+        0x19082b08u,0x19082b08u,0x19082b08u,0x19082b08u,
+        0x19082b19u,0x19082b19u,0x19082b19u,0x19082b19u,
+        0x19082b2bu,0x19082b2bu,0x19190808u,0x19190808u,
+        0x19190808u,0x19190808u,0x19190808u,0x19190808u,
+        0x19190808u,0x19190819u,0x19190819u,0x19190819u,
+        0x1919082bu,0x19191908u,0x19191908u,0x19191919u,
+        0x1919192bu,0x1919192bu,0x19192b08u,0x19192b08u,
+        0x19192b08u,0x19192b08u,0x19192b19u,0x19192b2bu,
+        0x192b0808u,0x192b0808u,0x192b0808u,0x192b0808u,
+        0x192b0819u,0x192b0819u,0x192b082bu,0x192b082bu,
+        0x192b1908u,0x192b1908u,0x192b1919u,0x192b1919u,
+        0x192b1919u,0x192b2b08u,0x2b080808u,0x2b080808u,
+        0x2b080808u,0x2b080808u,0x2b080808u,0x2b080819u,
+        0x2b080819u,0x2b080819u,0x2b08082bu,0x2b081908u,
+        0x2b081908u,0x2b081908u,0x2b081908u,0x2b081908u,
+        0x2b081908u,0x2b081919u,0x2b081919u,0x2b081919u,
+        0x2b08192bu,0x2b08192bu,0x2b08192bu,0x2b082b08u,
+        0x2b082b19u,0x2b082b2bu,0x2b190808u,0x2b190808u,
+        0x2b190808u,0x2b190808u,0x2b190808u,0x2b190819u,
+        0x2b190819u,0x2b19082bu,0x2b191908u,0x2b191908u,
+        0x2b191908u,0x2b191919u,0x2b192b08u,0x2b192b19u,
+        0x2b2b0808u,0x2b2b0808u,0x2b2b0808u,0x2b2b0819u,
+        0x2b2b082bu,0x2b2b1908u,0x2b2b2b08u,0x2b2b2b19u
+);
+
+shared uvec2 iq2xxs_grid[256];  // leg188
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufIQ2_XXS { readonly block_iq2_xxs block; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufIQ2_XXS_packed16 { readonly block_iq2_xxs_packed16 block; };
+float16_t dequantFuncIQ2_XXS(const in decodeBufIQ2_XXS bl, const in uint blockCoords[2], const in uint coordInBlock[2]) {
+    decodeBufIQ2_XXS_packed16 bl16 = decodeBufIQ2_XXS_packed16(bl);
+    const uint idx = coordInBlock[1];
+    const uint ib32 = (idx & 0xE0) >> 5;
+    const uint ib8 = (idx & 0x18) >> 3;
+    const uint iqs = 8 * ib32 + ib8;
+    const uint qs = bl.block.qs[iqs];
+    const uint signscale = pack32(u16vec2(bl16.block.qs[4*ib32+2], bl16.block.qs[4*ib32+3]));
+    const float dscale = float(bl.block.d) * 0.25 * (0.5 + float(signscale >> 28));
+    uint sign = bitfieldExtract(signscale, 7 * int(ib8), 7);
+    sign |= bitCount(sign) << 7;
+    uint g2 = iq2xxs_grid[qs][(idx & 4) >> 2];
+    g2 >>= (idx & 2) * 8;
+    const vec2 g = vec2(unpack8(g2));
+    vec2 ret = dscale * g * ((sign & (1 << (idx & 7))) != 0 ? -1.0hf : 1.0hf);
+    return float16_t(ret[idx & 1]);
+}
+void main() {
+    if (gl_WorkGroupID.y >= nmeta[1]) return;  // leg188: empties exit BEFORE shared init
+    for (uint i = gl_LocalInvocationID.x; i < 256u; i += 256u) iq2xxs_grid[i] = uvec2(IQ2XXS_GRID_LO[i], IQ2XXS_GRID_HI[i]);  // leg188
+    barrier();
+    const uvec2 tileID = gl_WorkGroupID.xy;
+    coopmat<float, gl_ScopeWorkgroup, TILE_N, TILE_M, gl_MatrixUseAccumulator> result;
+    result = coopmat<float, gl_ScopeWorkgroup, TILE_N, TILE_M, gl_MatrixUseAccumulator>(float(0.0));
+    tensorLayoutNV<2> tA = createTensorLayoutNV(2);
+    tA = setTensorLayoutBlockSizeNV(tA, 1, 256u);  // leg178: block=256 elems (ggml order: blocksize BEFORE dims)
+    tA = setTensorLayoutDimensionNV(tA, N, K);
+    tensorLayoutNV<2> tB = createTensorLayoutNV(2);
+    tB = setTensorLayoutDimensionNV(tB, K, MX);  // leg187: XT rows (16-layout bound for DN)
+    tensorLayoutNV<2> tC = createTensorLayoutNV(2);
+    tC = setTensorLayoutDimensionNV(tC, N, M);
+    tC = setTensorLayoutStrideNV(tC, 1, YS);
+    const uint sl = tileID.y;
+    const uint eblk = gtab[sl].x;
+    const uint ystart = gtab[sl].y;  // leg187: store row (32-layout)
+    const uint xstart = XSEL != 0u ? gtab[sl].w : gtab[sl].z;  // leg188: B-load row in XT by spec10
+    for (uint k0 = 0u; k0 < K; k0 += TILE_K) {
+        coopmat<float16_t, gl_ScopeWorkgroup, TILE_N, TILE_K, gl_MatrixUseA> mA;
+        if (POSMODE == 0) coopMatLoadTensorNV(mA, w, eblk, sliceTensorLayoutNV(tA, TILE_N * tileID.x, TILE_N, k0, TILE_K), dequantFuncIQ2_XXS);
+        else if (POSMODE == 1) coopMatLoadTensorNV(mA, w, eblk * 256u, sliceTensorLayoutNV(tA, TILE_N * tileID.x, TILE_N, k0, TILE_K), dequantFuncIQ2_XXS);
+        else coopMatLoadTensorNV(mA, w, eblk * 256u * 66u, sliceTensorLayoutNV(tA, TILE_N * tileID.x, TILE_N, k0, TILE_K), dequantFuncIQ2_XXS);  // leg183 mode2: pos in bytes (104B/block)
+        coopmat<float16_t, gl_ScopeWorkgroup, TILE_K, TILE_M, gl_MatrixUseB> mB;
+        coopMatLoadTensorNV(mB, a, 0, sliceTensorLayoutNV(tB, k0, TILE_K, xstart, TILE_M));  // leg183
+        result = coopMatMulAdd(mA, mB, result);
+    }
+    coopMatStoreTensorNV(result, d, 0, sliceTensorLayoutNV(tC, TILE_N * tileID.x, TILE_N, ystart, TILE_M));  // leg183+187
+}

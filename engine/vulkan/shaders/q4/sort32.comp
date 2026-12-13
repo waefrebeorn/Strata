@@ -13,7 +13,7 @@ layout(set = 0, binding = 4) buffer GTAB32 { uvec4 gtab[]; };  // leg187 v2: {eb
 layout(set = 0, binding = 5) buffer OSCD { uint osc[]; };
 layout(set = 0, binding = 6) buffer TOKD { uint tok[]; };
 layout(set = 0, binding = 7) buffer NMETA32 { uint nmeta[]; };
-layout(push_constant) uniform PC { uint bound; uint bpe; } pc;
+layout(push_constant) uniform PC { uint bound; uint bpe; uint x32; } pc;  // leg188: x32=1 -> gtab.z = ystart32 (GU cm2 32-layout out); 0 -> pst16-based
 void main() {
     if (gl_LocalInvocationID.x != 0u) return;
     uint pos = 0u, nent = 0u;
@@ -23,7 +23,7 @@ void main() {
         const uint pad = c != 0u ? ((c + 31u) & ~31u) : 0u;
         const uint tk0 = c != 0u ? tok[s16] : 0u;
         for (uint off = 0u; off < pad; off += 32u) {
-            gtab[nent] = uvec4(e * pc.bpe, pos + off, s16 + off, 0u);  // leg187 v2: ystart32=pos+off, xstart16=pst16+off
+            gtab[nent] = uvec4(e * pc.bpe, pos + off, pos + off, s16 + off);  // leg188: y=ystart32, z=xstart32, w=xstart16 (kernel spec10 XSEL picks z/w)
             ++nent;
         }
         for (uint r = 0u; r < pad; ++r) {

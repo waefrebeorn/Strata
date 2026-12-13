@@ -1361,8 +1361,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_Ae = A((size_t)(M * KUSE + 4096) * NE); pf_SXe = A((size_t)(M * KUSE + 4096) * (NE / 32) * 4);
         pf_gtab = A(4096 * 16);
         pf_cnt = A(1024); pf_cur = A(1024); pf_pst = A(1024); pf_nmeta = A(16);
-        pf_gtab32 = A(256 * 16); pf_osc32 = A((size_t)(M * KUSE + 7936) * 4); pf_tok32 = A((size_t)(M * KUSE + 7936) * 4); pf_nmeta32 = A(16);  // leg187: NP32 bound = NP + 31*256; gtab32 uvec4 x256 (was 256*8 uvec2-era -> overflow corruption)
-        pf_gx32 = A((size_t)(M * KUSE + 7936) * NE);  // leg187: DN out [NP32][NE] (egu32/euu32 allocs removed leg187b: GU stays incumbent)
+        pf_gtab32 = A((256 + (size_t)(M * KUSE) / 32) * 16); pf_osc32 = A((size_t)(M * KUSE + 7936) * 4); pf_tok32 = A((size_t)(M * KUSE + 7936) * 4); pf_nmeta32 = A(16);  // leg187/188: gtab32 slices bound = 256+NP/32 entries (was 256: overflow+truncation)
+        pf_gx32 = A((size_t)(M * KUSE + 7936) * NE);  // leg187 DN out; leg188: pf_egu32/pf_euu32 allocated lazily at first cm2gu use (pack aperture pressure: eager allocs cost pack 40% wall)
         pf_xt32 = A((size_t)(M * KUSE + 7936) * NE * 2);  // leg187: f16 transposed activations [K][NP32], GU K=NE dominates DN K=FF
         pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
         std::memset(pf_A.ptr, 0, pf_A.bytes);
@@ -1697,23 +1697,25 @@ int Runner::prefill(const int32_t* toks, int M_) {
             {   vk::Dispatch d; d.p = &pipe["sort_pad"];
                 d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_tokof), vk::Arg::B(pf_osc), vk::Arg::B(pf_eorder), vk::Arg::B(pf_nmeta), vk::Arg::V(NPpad)};
                 d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-            const bool cm2dn = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 17;  // leg187: cm2_iq2b DN-only grouped IQ2_XS (24 layers il0-23; GU/DN types always differ in this GGUF so all-17 never fires — measured). GU stays incumbent 16-layout; DN reads 16-layout X via xstart16, writes 32-layout via ystart32.
+            const bool cm2dn = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 17;
+            const bool cm2gu = cm2dn && std::getenv("Q4CM2GU_ON") && tg_all->type == 16 && tu_all->type == 16;  // leg188: GU16 cm2 (24 layers) DEFAULT-OFF (TG saves 46ms/2pass GPU but wall wash: host-staging-bound regime; Q4CM2GU_ON=1 enables)  // leg187: cm2_iq2b DN-only grouped IQ2_XS (24 layers il0-23; GU/DN types always differ in this GGUF so all-17 never fires — measured). GU stays incumbent 16-layout; DN reads 16-layout X via xstart16, writes 32-layout via ystart32.
             const uint32_t NP32B = NP + 7936;  // leg187: 32-layout row bound (pad <=31/expert)
-            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K) {
-                const std::array<uint32_t, 8> key{NP32B, N, K, 32u, 64u, 64u, 17u, N};  // leg187: key[6]=type tag 17
+            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot) {
+                const std::array<uint32_t, 8> key{NP32B, N, K, 32u, 64u, MX, tag, N};  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
                 auto pit = cm2_pipes.find(key);
                 if (pit == cm2_pipes.end()) {
-                    if (cm2_lib_iq2b < 0) cm2_lib_iq2b = ctx.compile({"cm2_iq2b.comp"});
-                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, 64).u(5, 64).u(7, N).u(9, NPpad);  // leg187: MX=NPpad (XT is 16-layout pf_egu transposed)
-                    pit = cm2_pipes.emplace(key, ctx.pipeline(cm2_lib_iq2b, "cm2_iq2b", cst)).first;
+                    int& libref = (lib_slot == 16) ? cm2_lib_iq2xxs : cm2_lib_iq2b;  // leg188
+                    if (libref < 0) libref = ctx.compile({(lib_slot == 16) ? "cm2_iq2xxs_b.comp" : "cm2_iq2b.comp"});
+                    vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, 64).u(5, 64).u(7, N).u(9, MX).u(10, (tag == 117u) ? 0u : 1u);  // leg188: spec10 XSEL — DN117 reads .z(32-layout in), GU16/DN17 read .w(16-layout in)
+                    pit = cm2_pipes.emplace(key, ctx.pipeline(libref, (lib_slot == 16) ? "cm2_iq2xxs_b" : "cm2_iq2b", cst)).first;
                 }
                 vk::Dispatch d; d.p = &pit->second;
                 d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32)};
-                d.grid[0] = N / 64; d.grid[1] = 256; d.tg[0] = 256; run1(d);  // grid.y=256 max slices; nmets32 guard inside
+                d.grid[0] = N / 64; d.grid[1] = 256 + NP / 32; d.tg[0] = 256; run1(d);  // leg188: grid.y = slices32 bound (256 + NP/32); nmeta32 guard inside exits empties
             };
             if (cm2dn) {  // leg187: sort32 tables now (segment A tape); DN consumes in segment B
                 vk::Dispatch d; d.p = &pipe["sort32"];
-                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_osc), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_osc32), vk::Arg::B(pf_tok32), vk::Arg::B(pf_nmeta32), vk::Arg::V(NP32B), vk::Arg::V((uint32_t)(FF * NE / 256))};
+                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_osc), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_osc32), vk::Arg::B(pf_tok32), vk::Arg::B(pf_nmeta32), vk::Arg::V(NP32B), vk::Arg::V((uint32_t)(FF * NE / 256)), vk::Arg::V(cm2gu ? 1u : 0u)};  // leg188 x32
                 d.grid[0] = 1; d.tg[0] = 256; run1(d); }
             if (true) { vk::Dispatch d; d.p = &pipe["gather_idx_rows"];  // leg187: GU always incumbent 16-layout gather
                 d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gx), vk::Arg::V(NE)};
@@ -1736,7 +1738,14 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent_b; d.tg[0] = 256; run1(d);
             };
             pf_wait_dma(il % pfsets);  // leg142
-            if (pf_exact) {
+            if (cm2gu) {  // leg188: act_f16t2(pf_gx 16-layout) + cm2_iq2xxs_b GU x2 into 32-layout outs (MX=NPpad in, NP32B out)
+                if (!pf_egu32.bytes) { pf_egu32 = A((size_t)(M * KUSE + 7936) * FF); pf_euu32 = A((size_t)(M * KUSE + 7936) * FF); }  // leg188 lazy (see alloc note)
+                vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
+                dq.args = {vk::Arg::B(pf_gx), vk::Arg::B(pf_xt32), vk::Arg::V(NPpad), vk::Arg::V(NE), vk::Arg::V(NE)};
+                dq.grid[0] = (NE + 31) / 32; dq.grid[1] = (NPpad + 31) / 32; dq.tg[0] = 256; run1(dq);
+                cm2iq_gemm(pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, 16u, 16);
+                cm2iq_gemm(pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, 16u, 16);
+            } else if (pf_exact) {
             gemv_x(pf_expg[il % pfsets], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
             gemv_x(pf_expu[il % pfsets], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
             } else {
@@ -1744,17 +1753,18 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 gemm_all(gu_kern, pf_expg[il % pfsets], pf_egu, FF, NE);
                 gemm_all(gu_kern, pf_expu[il % pfsets], pf_euu, FF, NE);
             }
-            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
-                d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NPpad)};
-                d.grid[0] = (FF * NPpad + 255) / 256; d.tg[0] = 256; run1(d); }
+            {   vk::Dispatch d; d.p = &pipe["silu_mul"];  // leg188: cm2gu silus 32-layout outs
+                d.args = {vk::Arg::B(cm2gu ? pf_egu32 : pf_egu), vk::Arg::B(cm2gu ? pf_euu32 : pf_euu), vk::Arg::V(FF * (cm2gu ? NP32B : NPpad))};
+                d.grid[0] = (FF * (cm2gu ? NP32B : NPpad) + 255) / 256; d.tg[0] = 256; run1(d); }
             if (pf_dma2) { ctx.set_pre_wait(ctx.xfer_event(il % pfsets)); flush(); }  // leg157: segment A (GU+silu) waits GU DMA at tape head
             if (il + 1 < nlay) { if (!pf_nodrain) wait_set((il + 1) % pfsets); stage_dn(il + 1, (il + 1) % pfsets); }  // leg79: overlaps attn/mix/gu GPU work; leg155 per-set wait
             pf_wait_dma(il % pfsets);  // leg142
-            if (cm2dn) {  // leg187: act_f16t2(pf_egu 16-layout) + cm2_iq2b DN (xstart16 in, ystart32 out) into pf_gx32
+            if (cm2dn) {  // leg187/188: act_f16t2(pf_egu[32] per cm2gu) + cm2_iq2b DN into pf_gx32; MX follows input layout
+                const uint32_t dnrows = cm2gu ? NP32B : NPpad;
                 vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
-                dq.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_xt32), vk::Arg::V(NPpad), vk::Arg::V(FF), vk::Arg::V(FF)};
-                dq.grid[0] = (FF + 31) / 32; dq.grid[1] = (NPpad + 31) / 32; dq.tg[0] = 256; run1(dq);
-                cm2iq_gemm(pf_expd[il % pfsets], pf_gx32, NE, FF);
+                dq.args = {vk::Arg::B(cm2gu ? pf_egu32 : pf_egu), vk::Arg::B(pf_xt32), vk::Arg::V(dnrows), vk::Arg::V(FF), vk::Arg::V(FF)};
+                dq.grid[0] = (FF + 31) / 32; dq.grid[1] = (dnrows + 31) / 32; dq.tg[0] = 256; run1(dq);
+                cm2iq_gemm(pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2gu ? 117u : 17u, 17);
             } else if (pf_exact) {
             gemv_x(pf_expd[il % pfsets], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
