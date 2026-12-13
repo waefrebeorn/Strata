@@ -234,13 +234,13 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
                            "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "f16_mv.comp"});  // leg170+leg176
+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "f16_mv"};  // leg170+leg176 (cm2_gemm2 built per-shape on demand)
+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "f16_mv"};  // leg170+leg176+leg179 (cm2_gemm2/cm2_q5k built per-shape on demand)
     for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
     cm2_lib = lib; cm2_on = !std::getenv("Q4CM2");  // leg176
 
@@ -1747,6 +1747,26 @@ int Runner::prefill(const int32_t* toks, int M_) {
             flushsync();
             pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
         }
+    } else if (cm2_on && !std::getenv("Q4CM2Q5") && M % 256 == 0 && ROWS % 64 == 0 && NE % 256 == 0) {  // leg179: cm2 Q5_K lm_head (probe 12.35 TFLOPS vs q5_gemm 5.6)
+        const std::array<uint32_t, 8> key = {M, ROWS, NE, 256, 64, 256, 0, ROWS};
+        auto itp = cm2_pipes.find(key);
+        if (itp == cm2_pipes.end()) {
+            if (cm2_lib < 0) cm2_lib = ctx.compile({"cm2_q5k.comp"});
+            vk::Constants cst; cst.u(0, M).u(1, ROWS).u(2, NE).u(3, 256).u(4, 64).u(5, 256).u(7, ROWS);
+            itp = cm2_pipes.emplace(key, ctx.pipeline(cm2_lib, "cm2_q5k", cst)).first;
+        }
+        if ((size_t)M * NE * 2 > act16t.bytes) act16t = ctx.alloc((size_t)M * NE * 2);
+        {   vk::Dispatch d; d.p = &pipe["act_f16t"];
+            d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(act16t), vk::Arg::V(M), vk::Arg::V(NE), vk::Arg::V(NE)};
+            d.grid[0] = (M * NE + 255) / 256; d.tg[0] = 256; run1(d); }
+        {   vk::Dispatch d; d.p = &itp->second;
+            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(act16t), vk::Arg::B(pf_headlog)};
+            d.grid[0] = (ROWS + 63) / 64; d.grid[1] = (M + 255) / 256; d.tg[0] = 256; run1(d); }
+        {   vk::Dispatch d; d.p = &pipe["argmax_rows"];
+            d.args = {vk::Arg::B(pf_headlog), vk::Arg::B(pf_outidx), vk::Arg::V(ROWS)};
+            d.grid[0] = M; d.tg[0] = 256; run1(d); }
+        flushsync();
+        for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
     } else {  // GEMM head (leg54): q8_act + q5_gemm + argmax_rows, 3 dispatches
         const uint32_t Mp = (M + 63) / 64 * 64;
         const uint32_t gx = (ROWS + 31) / 32, gy = (Mp + 63) / 64;
