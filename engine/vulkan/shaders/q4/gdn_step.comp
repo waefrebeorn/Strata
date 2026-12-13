@@ -33,6 +33,7 @@ const uint DK4MAX = 32u;  // dk <= 128
 shared vec4 Ksh[16][32];
 shared vec4 Qsh[16][32];
 shared float Ush[16][128];
+shared float Dsh[16][16];  // leg193: exp(G_t-G_s) hoisted (was per-thread exp in U/output loops)
 shared float Gkk[16][16];
 shared float Gqk[16][16];
 shared float sh_beta[16];
@@ -101,6 +102,7 @@ void main() {
                 aqk += dot(Ksh[s][i4], Qsh[t][i4]);
             }
             Gkk[t][s] = akk; Gqk[t][s] = aqk;
+            Dsh[t][s] = exp(sh_G[t] - sh_G[s]);  // leg193
         }
         barrier();
         // RHS_t = beta_t*(v_t[j] - g_t * (S0.k_t)[j])  into Ush[t][j]; solve in place
@@ -120,7 +122,7 @@ void main() {
                     const float vj = v[tok * pc.qstride + 2u * pc.dk * pc.nkh + h * pc.dv + j];
                     u = sh_beta[t] * (vj - sh_g[t] * s0k[t]);
                     for (uint s = 0u; s < t; ++s)
-                        u -= Gkk[t][s] * sh_beta[t] * exp(sh_G[t] - sh_G[s]) * Ush[s][j];  // leg106: direct exp (reciprocal underflowed fp32 for |G|>88)
+                        u -= Gkk[t][s] * sh_beta[t] * Dsh[t][s] * Ush[s][j];  // leg193 (leg106 direct-exp semantics kept via Dsh)
                 }
                 Ush[t][j] = u;
             }
@@ -131,7 +133,7 @@ void main() {
                 const uint tok = t0 + t;
                 float acc = sh_g[t] * s0q[t];
                 for (uint s = 0u; s <= t; ++s)
-                    acc += Gqk[t][s] * exp(sh_G[t] - sh_G[s]) * Ush[s][j];  // leg106
+                    acc += Gqk[t][s] * Dsh[t][s] * Ush[s][j];  // leg193
                 const float yv = acc * pc.qscale;
                 const uint ooff = tok * vtot + h * pc.dv + j;
                 y[ooff] = yv;
