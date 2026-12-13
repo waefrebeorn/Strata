@@ -1375,7 +1375,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             auto rnd = [](size_t v) { return (v + (1 << 20) - 1) & ~((size_t)(1 << 20) - 1); };
             if (std::getenv("PFSETS_DBG")) std::fprintf(stderr, "pfsets sizes g=%zu u=%zu d=%zu (x%d)\n", mxg, mxu, mxd, pfsets);
             for (int i = 0; i < pfsets; ++i) {  // rotating expert staging sets (leg51; leg155: 3 default)
-                if (std::getenv("Q4PF_DMA") || std::getenv("Q4PF_DMA2")) {  // leg142: DMA staging needs unmapped device-local dst; leg157 DMA2
+                if (std::getenv("Q4PF_DMA2") || (!pack_mode && !std::getenv("Q4PF_MEMCPY"))) {  // leg142: DMA staging needs unmapped device-local dst; leg157 DMA2; leg185 DMA2 default GGUF (keep predicate in sync with pf_dma2 below)
                     pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd));
                 } else if (std::getenv("Q4PF_STAGING")) {  // leg149 REJECTED (102 vs 458 tok/s): staging-heap memcpy 2x faster (22 vs 11 GB/s) but GEMM reads over PCIe collapse; aperture stays
                     pf_expg[i] = ctx.alloc_staging(rnd(mxg)); pf_expu[i] = ctx.alloc_staging(rnd(mxu)); pf_expd[i] = ctx.alloc_staging(rnd(mxd));
@@ -1416,8 +1416,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
     // Reuse safety: per-layer route flushsync drains GPU before experts of
     // layer il read set[il%2]; staging set[(il+1)%2] touches only the set
     // last read by layer il-1 (already drained).
-    const bool pf_dma2 = std::getenv("Q4PF_DMA2") != nullptr;  // leg157: async DMA + tape pre_wait (no host spin)
-    const bool pf_dma = pf_dma2 || std::getenv("Q4PF_DMA") != nullptr;  // leg142
+    const bool pf_dma2 = std::getenv("Q4PF_DMA2") != nullptr || (!pack_mode && !std::getenv("Q4PF_MEMCPY"));  // leg185: DMA2 default-on in GGUF mode (557-559 vs 527 memcpy, x3 correct); pack_mode measured -11% (457 vs 515) -> memcpy default there. Q4PF_DMA2 forces on either mode; Q4PF_MEMCPY forces memcpy in GGUF.
+    const bool pf_dma = pf_dma2;  // leg142 DMA1 path (Q4PF_DMA env) retired leg185: measured WRONG last=82 + slower; DMA2 supersedes
     auto pf_wait_dma = [&](int set) {  // leg142: host-join DMA before GEMM submit reads staged set
         if (!pf_dma || pf_dma2) return;  // leg157: dma2 waits via tape-head events instead
         while (!ctx.xfer_event_set(set)) sched_yield();
