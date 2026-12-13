@@ -157,11 +157,13 @@ static float deq(const Blk& b, uint idx) {
     return dscale * (float)(int8_t)(uint8_t)gv * ((sign & (1u << (idx & 7))) ? -1.0f : 1.0f);
 }
 static void shape(vk::Context& ctx, int lg, int la, uint32_t M, uint32_t N, uint32_t K) {
-    uint32_t TM = 128, TN = 128; const uint32_t TK = 256;
+    uint32_t TM = 128, TN = 128;
     if (const char* e = std::getenv("CM2IQ_TM")) TM = (uint32_t)std::atoi(e);
     if (const char* e = std::getenv("CM2IQ_TN")) TN = (uint32_t)std::atoi(e);  // leg178 tile sweep
+    uint32_t TKv = 256;
+    if (const char* e = std::getenv("CM2IQ_TK")) TKv = (uint32_t)std::atoi(e);  // leg180 TK probe
     vk::Constants cst;
-    cst.u(0, M).u(1, N).u(2, K).u(3, TM).u(4, TN).u(5, TK).u(7, N);
+    cst.u(0, M).u(1, N).u(2, K).u(3, TM).u(4, TN).u(5, TKv).u(7, N);
     if (const char* e = std::getenv("CM2IQ_DBG")) cst.u(8, (uint32_t)std::atoi(e));  // leg178
     vk::Pipeline pg = ctx.pipeline(lg, "cm2_iq2xs", cst);
     vk::Pipeline pa = ctx.pipeline(la, "act_f16t");
