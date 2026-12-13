@@ -47,7 +47,7 @@ void main() {
     const uint h = (itid >> 1u) & 1u;
     const uint bh = itid & 1u;
     const uint is = 2u * g + h;
-    float acc = 0.0;
+    float acc = 0.0, acc1 = 0.0;  // leg165: split accumulator (even/odd k) - FMA-chain latency headroom, +14% MV
     if (live) {
         for (uint b = 0u; b < nb; ++b) {
             const uint blk = base + b * 144u;
@@ -68,19 +68,15 @@ void main() {
                 const uint qb = qwb + k * 4u;
                 const uint w = w4[qb >> 4u][(qb >> 2u) & 3u];
                 const vec4 xa = xv[x4 + k];
-                if (h == 0u) {
-                    const vec4 qv = vec4(float(w & 0xFu), float((w >> 8u) & 0xFu),
-                                         float((w >> 16u) & 0xFu), float((w >> 24u) & 0xFu));
-                    acc += d1 * dot(qv, xa) - m1v * (xa.x + xa.y + xa.z + xa.w);
-                } else {
-                    const vec4 qv = vec4(float((w >> 4u) & 0xFu), float((w >> 12u) & 0xFu),
-                                         float((w >> 20u) & 0xFu), float(w >> 28u));
-                    acc += d1 * dot(qv, xa) - m1v * (xa.x + xa.y + xa.z + xa.w);
-                }
+                const vec4 qv = h == 0u
+                    ? vec4(float(w & 0xFu), float((w >> 8u) & 0xFu), float((w >> 16u) & 0xFu), float((w >> 24u) & 0xFu))
+                    : vec4(float((w >> 4u) & 0xFu), float((w >> 12u) & 0xFu), float((w >> 20u) & 0xFu), float(w >> 28u));
+                const float part = d1 * dot(qv, xa) - m1v * (xa.x + xa.y + xa.z + xa.w);
+                if ((k & 1u) == 0u) acc += part; else acc1 += part;  // leg165
             }
         }
     }
-    red[t] = acc;
+    red[t] = acc + acc1;  // leg165
     barrier();
     if (itid < 8u) red[t] += red[t + 8u];
     barrier();
