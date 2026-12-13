@@ -14,6 +14,7 @@
 #include <execinfo.h>
 #endif
 #include <cstdio>
+#include <execinfo.h>  // leg202 alloc backtrace
 #include <cstdlib>
 #include <fstream>
 #include <thread>
@@ -58,6 +59,7 @@ struct BufferImpl {
     VkDeviceSize alloc_size = 0;    // vkAllocateMemory size (req.size, >= size)
     uint32_t mem_type = UINT32_MAX; // memory type index for owned+imported mem
     bool pool_sub = false;          // mem is the shared spill pool: never freed here
+    bool mirrored = false;          // leg202: sysmem-mirror fallback (alloc_device VRAM exhausted)
     std::vector<BufferImpl*> subs;  // chunked wrap > maxStorageBufferRange
     VkDeviceSize base_off = 0;      // arena_view: descriptor offset of this view
 };
@@ -627,6 +629,7 @@ Context::~Context() {
 }
 
 std::string Context::device_name() const { return impl_->props.deviceName; }
+bool Context::mirrored(const Buffer& b) const { return b.handle && ((BufferImpl*)b.handle)->mirrored; }  // leg202
 bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
 bool Context::has_cooperative_vector() const { return impl_->coopvec; }  // leg175
 
@@ -1348,6 +1351,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
     {
         uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
         if (h < i.heap_used.size()) i.heap_used[h] += req.size;
+        if (std::getenv("VK_RT_ALLOC_LOG") && req.size >= (16ull << 20)) { std::fprintf(stderr, "strata-vk: alloc %llu -> heap %u used=%llu\n", (unsigned long long)req.size, h, (unsigned long long)(h < i.heap_used.size() ? i.heap_used[h] : 0)); if (std::getenv("VK_RT_ALLOC_BT") && req.size >= (256ull << 20)) { void* bt[8]; int n = backtrace(bt, 8); backtrace_symbols_fd(bt + 2, n - 2, 2); } }  // leg202 inventory
     }
     vk_check(vkMapMemory(i.dev, b->mem, 0, bytes, 0, &b->mapped), "vkMapMemory");
     std::memset(b->mapped, 0, bytes);  // alloc() zeroes, matching Metal shared storage
@@ -1610,6 +1614,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
         std::fflush(stderr);
         BufferImpl* top = new BufferImpl;
         top->size = bytes;
+        top->mirrored = true;  // leg202
         Buffer r;
         r.handle = top;
         r.ptr = nullptr;

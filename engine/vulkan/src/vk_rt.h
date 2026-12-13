@@ -169,6 +169,7 @@ public:
     Context& operator=(const Context&) = delete;
 
     std::string device_name() const;
+    bool mirrored(const Buffer& b) const;  // leg202: true if alloc fell back to sysmem mirror
     // VK_KHR_cooperative_matrix + supported types, queried at Context() time.
     // Phase 3's prefill GEMM (the mpp_mm equivalent) keys off this.
     bool has_cooperative_matrix() const;

@@ -312,7 +312,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     gu_fused = std::getenv("Q4GU_FUSED") != nullptr;  // leg170
     q5k_pk = std::getenv("Q5K_PACKED") != nullptr;  // leg151
     pfsets = std::getenv("Q4PFSETS") ? std::max(2, std::min(3, std::atoi(std::getenv("Q4PFSETS")))) : 2;
-    resmod = std::getenv("Q4RESIDENT") ? std::atoi(std::getenv("Q4RESIDENT")) : 4; if (resmod < 2 || resmod > 16) resmod = 0;  // leg199: every Nth expert GPU-resident, default 4 (25% pinned; interleaved +2.5% 652 vs 637); Q4RESIDENT=0 off  // leg155 (was 3); leg186: 2 measured +3.4% under DMA2 (577 vs 558), pack neutral; clamp [2,3]: pf_exp* arrays are [3] (SETS=4 segfaulted), SETS=1 wrong (last=0)
+    resmod = std::getenv("Q4RESIDENT") ? std::atoi(std::getenv("Q4RESIDENT")) : 3; if (resmod < 2 || resmod > 16) resmod = 0;  // leg199 default 4; leg202 default 3 (dead pf_pval/pf_edn2 reclaimed; interleaved 731 vs 719)  // leg155 (was 3); leg186: 2 measured +3.4% under DMA2 (577 vs 558), pack neutral; clamp [2,3]: pf_exp* arrays are [3] (SETS=4 segfaulted), SETS=1 wrong (last=0)
     if (q4idot) { xq_scratch = ctx.alloc(1 << 16); xs_scratch = ctx.alloc((1 << 16) / 32 * 4); }
     const char* arena_env = std::getenv("Q4ARENA");  // leg135/136: 1=full arena, 2=hybrid pool+arena
             if (arena_env && arena_env[0] != '0') {
@@ -437,6 +437,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             (t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, "hc_attn_up.weight") == 0 ||
              t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, "hc_ffn_up.weight") == 0 ||
              t.name.size() > 17 && t.name.compare(t.name.size() - 17, 17, "output_hc_up.weight") == 0);
+        if (std::getenv("Q4DW_LOG") && t.nbytes >= (16ull << 20)) std::fprintf(stderr, "dw %s type=%u %.1fMiB\n", t.name.c_str(), t.type, t.nbytes / 1048576.0);  // leg202 inventory
         vk::Buffer b = cm2up ? vk::Buffer{} : ctx.alloc((size_t)t.nbytes);  // leg176
         const uint8_t* src = (const uint8_t*)shard_base[t.shard] + t.file_off;
         if (t.name == "blk.1.ple_conv1d.weight") {
@@ -1363,11 +1364,11 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_ple_emb = A((size_t)M * 2048); pf_ple_key = A((size_t)M * HID); pf_ple_val = A((size_t)M * NE);
         pf_ple_kn = A((size_t)M * HID); pf_ple_qn = A((size_t)M * HID); pf_ple_gate = A((size_t)M * HC);
         pf_ple_gated = A((size_t)M * HID); pf_ple_nrm = A((size_t)M * HID);
-        pf_pval = A((size_t)M * 31040 * 4); pf_pidx = A((size_t)M * 31040 * 4); pf_outidx = A((size_t)M * 4); pf_outval = A((size_t)M * 4);
+        pf_outidx = A((size_t)M * 4); pf_outval = A((size_t)M * 4);  // leg202: pf_pval/pf_pidx allocs REMOVED (dead leg52 buffers, zero reads tree-wide; freed 508MiB heap0 for arena)
         pf_headlog = ctx.alloc_device((size_t)M * 248320 * 4);  // VRAM: HV logits write+read measured slow @512
         pf_gx = A((size_t)(M * KUSE + 4096) * NE);  // gathered expert-major rows (leg55, padded)
         pf_eorder = A((size_t)(M * KUSE + 4096) * 4); pf_osc = A((size_t)(M * KUSE + 4096) * 4); pf_tokof = A((size_t)(M * KUSE + 4096) * 4);
-        pf_edn2 = A((size_t)(M * KUSE + 4096) * NE * 4);  // expert-major dn rows before scatter
+        // leg202: pf_edn2 alloc moved lazy to incumbent-DN branch (dead under cm2 DN; freed 268MiB heap0)
         pf_Ae = A((size_t)(M * KUSE + 4096) * NE); pf_SXe = A((size_t)(M * KUSE + 4096) * (NE / 32) * 4);
         pf_gtab = A(4096 * 16);
         pf_cnt = A(1024); pf_cur = A(1024); pf_pst = A(1024); pf_nmeta = A(16);
@@ -1431,6 +1432,16 @@ int Runner::prefill(const int32_t* toks, int M_) {
                     const uint64_t set_bytes = aln(arena_soff[2] + (uint64_t)res_nmiss * (mxd / 256), LALIGN);
                     for (int s2 = 0; s2 < 3; ++s2) arena_stage_off[s2] = arena_res_total + (uint64_t)s2 * set_bytes;
                     exp_arena = ctx.alloc_device(rnd((size_t)(arena_res_total + (uint64_t)pfsets * set_bytes)));
+                    if (ctx.mirrored(exp_arena)) {  // leg202: alloc_device mirrored to sysmem (heap budget) - measured wrong output (RES2 349 last=0); restore pf sets, resident off
+                        std::fprintf(stderr, "leg202 arena mirrored -> fallback pf sets (resident off)\n");
+                        ctx.free(exp_arena); exp_arena = {}; resmod = 0; all_res = false;
+                        for (int i = 0; i < pfsets; ++i) {
+                            if (std::getenv("Q4PF_DMA2") || (!pack_mode && !std::getenv("Q4PF_MEMCPY"))) { pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd)); }
+                            else if (std::getenv("Q4PF_STAGING")) { pf_expg[i] = ctx.alloc_staging(rnd(mxg)); pf_expu[i] = ctx.alloc_staging(rnd(mxu)); pf_expd[i] = ctx.alloc_staging(rnd(mxd)); }
+                            else { pf_expg[i] = ctx.alloc(rnd(mxg)); pf_expu[i] = ctx.alloc(rnd(mxu)); pf_expd[i] = ctx.alloc(rnd(mxd)); }
+                        }
+                    }
+                    if (resmod > 0) {
                     std::vector<vk::Context::Transfer> ops;  // fill residents via DMA on dedicated xslot 4, host-joined pre-loop
                     for (int l2 = 0; l2 < nlay; ++l2) for (int k = 0; k < 3; ++k) {
                         const q4gguf::Tensor* t2 = T(blk(l2, tn[k]));
@@ -1442,6 +1453,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                     ctx.transfer_async_slot(ops, 4);
                     while (!ctx.xfer_event_set(4)) sched_yield();  // one-time ~150ms stall, before any tape submit
                     std::fprintf(stderr, "leg199 arena: resmod=%d resident=%.0fMiB total=%.0fMiB\n", resmod, arena_res_total / 1048576.0, exp_arena.bytes / 1048576.0);
+                    }  // leg202 resmod>0 guard (fallback path)
                 } else resmod = 0;
             }
         }
@@ -1890,8 +1902,10 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 dq.grid[0] = (FF + 31) / 32; dq.grid[1] = (dnrows + 31) / 32; dq.tg[0] = 256; run1(dq); }
                 cm2iq_gemm(res_layer ? exp_arena : pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu16 ? 117u : 17u) : cm2dn2 ? (cm2gu17 ? 122u : 22u) : (cm2gu22 ? 118u : 18u), cm2dn ? 17 : cm2dn2 ? 22 : 18, res_layer ? (uint32_t)(res_off[il][2] / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[2]) / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u, CM2TN_DN, CM2TK_DN);  // leg189-191+199+200: slot18=iq3xxs_b; tag+100 when GU cm2 feeds 32-layout
             } else if (pf_exact) {
+            if (!pf_edn2.bytes) pf_edn2 = A((size_t)(M * KUSE + 4096) * NE * 4);  // leg202 lazy
             gemv_x(pf_expd[il % pfsets], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
+                if (!pf_edn2.bytes) pf_edn2 = A((size_t)(M * KUSE + 4096) * NE * 4);  // leg202 lazy
                 q8act_x(pf_egu, FF, FF);
                 gemm_all(dn_kern, pf_expd[il % pfsets], pf_edn2, NE, FF);
             }
