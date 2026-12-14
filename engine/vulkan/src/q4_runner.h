@@ -87,6 +87,9 @@ struct Runner {
     // One decode token. Returns next-token id when nlay==40, else -1.
     int step(int32_t tok);
     void ensure_pool();  // leg199 lazy pool alloc
+    void hot_preload(std::unordered_map<uint32_t, uint32_t>& cnt, uint32_t keep);  // leg234
+    std::vector<uint32_t> hot_cnt;   // leg234: per-(layer,expert) access counts for self-calibration
+    bool hot_auto = false;
     int step_impl(int32_t tok);  // leg163: raw step body (graph recording target)
     int replay_step(int32_t tok);  // leg163: persistent-tape replay
     // Prefill M tokens (leg44): dense projections via int8 coopmat GEMMs over

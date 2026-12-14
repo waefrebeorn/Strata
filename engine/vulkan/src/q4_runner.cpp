@@ -728,6 +728,43 @@ int Runner::step(int32_t tok) {  // leg163 wrapper
     }
     return replay_step(tok);
 }
+void Runner::hot_preload(std::unordered_map<uint32_t, uint32_t>& cnt, uint32_t keep) {  // leg233/234
+    if (!pool_mapped || !pool_g.bytes) return;
+    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> per;
+    for (auto& kv : cnt) if (kv.second) per[kv.first / NEXP].push_back({kv.second, kv.first % NEXP});
+    uint32_t staged = 0;
+    for (auto& lay : per) {
+        auto& v = lay.second;
+        std::sort(v.begin(), v.end(), [](const auto& a_, const auto& b_) { return a_.first > b_.first; });
+        if (v.size() > keep) v.resize(keep);
+        const int il = (int)lay.first;
+        const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
+        const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
+        const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
+        if (!tg || !tu || !td) continue;
+        const size_t ebg = (size_t)tg->nbytes / NEXP, ebu = (size_t)tu->nbytes / NEXP, ebd = (size_t)td->nbytes / NEXP;
+        for (auto& ent : v) {
+            const uint32_t e = ent.second, k = (uint32_t)il * NEXP + e;
+            if (pool_map.size() >= pool_cap) break;
+            auto itp = pool_map.find(k);
+            if (itp != pool_map.end()) {   // already resident: touch to MRU so the hot set is PROTECTED from LRU churn
+                // Without this the self-calibrating path preloads 0 bytes and gains nothing (measured 32.1 vs 31.9):
+                // the experts are already there, they just get evicted. Protection, not insertion, is the lever.
+                pool_lru.erase(itp->second.second);
+                itp->second.second = pool_lru.insert(pool_lru.begin(), k);
+                continue;
+            }
+            const uint32_t slot = (uint32_t)pool_map.size();
+            std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg, (const uint8_t*)shard_base[tg->shard] + tg->file_off + (size_t)e * ebg, ebg);
+            std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu, (const uint8_t*)shard_base[tu->shard] + tu->file_off + (size_t)e * ebu, ebu);
+            std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd, (const uint8_t*)shard_base[td->shard] + td->file_off + (size_t)e * ebd, ebd);
+            pool_map[k] = {slot, pool_lru.insert(pool_lru.begin(), k)};   // front = MRU, survives longest
+            ++staged;
+        }
+    }
+    std::fprintf(stderr, "hot: preloaded %u experts (%u per layer max) into %zu/%zu slots\n",
+                 staged, keep, pool_map.size(), pool_cap);
+}
 void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time; frees heap0 for prefill arena)
     if (pool_g.bytes || !pool_cap) return;
     if (std::getenv("Q4STAGE_DMA")) {
@@ -742,9 +779,11 @@ void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time;
         pool_dn = ctx.alloc(pool_cap * pool_ebd);
         pool_mapped = true;
     }
-    // leg233: hot-expert preload. Measured (leg232): per-layer top-32 covers 89.9% of accesses, and staging
-    // costs 8.3 ms of a 33 ms token (Q4SKIPSTAGE delta). Pre-registering the hot set converts those first-touch
-    // copies into a one-time load. Keys come from a Q4HOTDUMP run: one "layer*NEXP+expert" per access.
+    // leg233/234: hot-expert preload. Measured (leg232): per-layer top-32 covers 89.9% of accesses, and
+    // staging costs 8.3 ms of a 33 ms token (Q4SKIPSTAGE delta). Two sources for the hot set: a Q4HOTDUMP file
+    // from an earlier run (Q4HOTLOAD), or counts gathered live (Q4HOT_AUTO, leg234 - removes the two-pass need).
+    // sized by nlay+1: nl_state is a local in init, and +1 covers the MTP layer
+    if (std::getenv("Q4HOT_AUTO")) { hot_auto = true; hot_cnt.assign(((size_t)nlay + 1u) * NEXP, 0u); }
     if (const char* hl = std::getenv("Q4HOTLOAD")) {
         if (!pool_mapped) { std::fprintf(stderr, "hot: pool is device-local; preload needs the BAR path, skipped\n"); return; }
         std::FILE* hf = std::fopen(hl, "r");
@@ -754,39 +793,18 @@ void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time;
         while (std::fscanf(hf, "%u", &key) == 1) ++cnt[key];
         std::fclose(hf);
         const char* kp = std::getenv("Q4HOT_KEEP");
-        const uint32_t keep = kp ? (uint32_t)std::atoi(kp) : 32u;
-        // top-`keep` per layer
-        std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> per;
-        for (auto& kv : cnt) per[kv.first / NEXP].push_back({kv.second, kv.first % NEXP});
-        uint32_t staged = 0;
-        for (auto& lay : per) {
-            auto& v = lay.second;
-            std::sort(v.begin(), v.end(), [](const auto& a_, const auto& b_) { return a_.first > b_.first; });
-            if (v.size() > keep) v.resize(keep);
-            const int il = (int)lay.first;
-            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
-            const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
-            const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
-            if (!tg || !tu || !td) continue;
-            const size_t ebg = (size_t)tg->nbytes / NEXP, ebu = (size_t)tu->nbytes / NEXP, ebd = (size_t)td->nbytes / NEXP;
-            for (auto& ent : v) {
-                const uint32_t e = ent.second, k = (uint32_t)il * NEXP + e;
-                if (pool_map.size() >= pool_cap) break;
-                if (pool_map.count(k)) continue;
-                const uint32_t slot = (uint32_t)pool_map.size();
-                std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg, (const uint8_t*)shard_base[tg->shard] + tg->file_off + (size_t)e * ebg, ebg);
-                std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu, (const uint8_t*)shard_base[tu->shard] + tu->file_off + (size_t)e * ebu, ebu);
-                std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd, (const uint8_t*)shard_base[td->shard] + td->file_off + (size_t)e * ebd, ebd);
-                pool_map[k] = {slot, pool_lru.insert(pool_lru.begin(), k)};   // front = MRU, survives longest
-                ++staged;
-            }
-        }
-        std::fprintf(stderr, "hot: preloaded %u experts (%u per layer max) into %zu/%zu slots\n",
-                     staged, keep, pool_map.size(), pool_cap);
+        hot_preload(cnt, kp ? (uint32_t)std::atoi(kp) : 32u);
     }
 }
 int Runner::step_impl(int32_t tok) {
     ensure_pool();  // leg199
+    static const uint32_t hot_cal = std::getenv("Q4HOT_CAL") ? (uint32_t)std::atoi(std::getenv("Q4HOT_CAL")) : 16u;
+    if (hot_auto && pos == hot_cal) {   // leg234: N tokens of live counts, then make the hot set resident
+        std::unordered_map<uint32_t, uint32_t> cnt;
+        for (size_t i = 0; i < hot_cnt.size(); ++i) if (hot_cnt[i]) cnt[(uint32_t)i] = hot_cnt[i];
+        const char* kp = std::getenv("Q4HOT_KEEP");
+        hot_preload(cnt, kp ? (uint32_t)std::atoi(kp) : 32u);
+    }
     cur_seg = "embed";
     // embed broadcast
     {
@@ -1163,6 +1181,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 // slot may have a recorded-but-not-run GEMV in the tape).
                 uint32_t keys[KUSE];
                 for (uint32_t s = 0; s < KUSE; ++s) keys[s] = (uint32_t)il * NEXP + eidx[s] % NEXP;
+                if (!hot_cnt.empty()) for (uint32_t s_ = 0; s_ < KUSE; ++s_) if (keys[s_] < hot_cnt.size()) ++hot_cnt[keys[s_]];   // leg234 self-calibration
                 if (const char* hd = std::getenv("Q4HOTDUMP")) {   // leg232: is expert usage skewed enough to preload?
                     static std::FILE* hf = std::fopen(hd, "a");
                     if (hf) for (uint32_t s = 0; s < KUSE; ++s) std::fprintf(hf, "%u\n", keys[s]);
