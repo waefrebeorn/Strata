@@ -114,7 +114,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(xq_scratch), vk::Arg::B(xs_scratch), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
     } else
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
-    if (type == 8) d.args.push_back(vk::Arg::V(scale));
+    if (type == 8 || type == 12) d.args.push_back(vk::Arg::V(scale));   // leg221: q4k_mv has out_scale too; dropping it made every Q4_K down-projection hc times too large
     if (type == 0) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // f32 xstride/ystride (decode M=1)
     if (type == 30) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); d.args.push_back(vk::Arg::V(scale)); }  // leg174: bf16 xstride/ystride/scale (decode M=1)
     if (type == 16 || type == 17 || type == 22 || type == 18) {
@@ -770,7 +770,10 @@ int Runner::step_impl(int32_t tok) {
     }
 
     vk::Buffer trunk_streams = streams;   // leg220: the draft block runs on its own stream buffer
-    const int nl_dec = nlay + (mtp_on && std::getenv("Q4MTP_DRAFT") ? 1 : 0);   // leg220: draft block enabled by Q4MTP_DRAFT
+    // Q4MTP_SKIPBLOCK=1: A/B against the C oracle's IN2_Q4_SKIP_BLOCK. Head on the block INPUT, no block.
+    // Same D, so agreement here isolates the fault to the block; disagreement puts it in the head.
+    const bool mtp_skipblk = std::getenv("Q4MTP_SKIPBLOCK") != nullptr;
+    const int nl_dec = nlay + (mtp_on && std::getenv("Q4MTP_DRAFT") && !mtp_skipblk ? 1 : 0);   // leg220: draft block enabled by Q4MTP_DRAFT
     for (int il = 0; il < nl_dec; ++il) {
         cur_seg = il < nlay ? "dense" : "mtp";
         // leg217: blk.<nlay> (the MTP block) is a FULL ATTENTION layer, not GDN - il%4==3 would put it
@@ -1396,9 +1399,19 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
     flushsync();  // argmax result read below
     const int trunk_nxt = (int)outidx.as<uint32_t>()[0];
     if (mtp_on && std::getenv("Q4MTP_DRAFT")) {   // leg220: draft head from the block output
+        if (mtp_skipblk) {   // block skipped: rebuild the input so the head still has a defined state
+            mtp_in_build(tok);
+            std::fprintf(stderr, "mtp draft: block SKIPPED (head reads the block input)\n");
+        }
         streams = mtp_z;   // the draft block wrote here (layer <nlay> ran on mtp_z); head must read it
         hc_mix(blk(nlay, "nextn.hc_head_norm.weight"), blk(nlay, "nextn.hc_head_down.weight"),
                blk(nlay, "nextn.hc_head_up.weight"), true);
+        flushsync();
+        if (std::getenv("Q4MTP_TRACE")) {   // oracle prints |mixed| for the same D: compare magnitudes first
+            const float* mx = mixed.as<float>(); double s2 = 0;
+            for (uint32_t i = 0; i < NE; ++i) s2 += (double)mx[i] * mx[i];
+            std::fprintf(stderr, "mtp draft head: |mixed|=%.6f\n", std::sqrt(s2));
+        }
         { vk::Dispatch d; d.p = &pipe[q5k_pk ? "q5k_logits_pk" : "q5k_logits"];
           d.args = {vk::Arg::B(DWd("output.weight", 13)), vk::Arg::B(mixed), vk::Arg::B(pval), vk::Arg::B(pidx),
                     vk::Arg::V(NE), vk::Arg::V(ROWS)};

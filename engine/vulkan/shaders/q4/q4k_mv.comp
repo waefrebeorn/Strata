@@ -10,7 +10,11 @@ layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
 layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 
-layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+// leg221: out_scale. hc_mix's down projection passes 1/hc, and q8_0_mv has always applied it - but
+// Q4_K is the one type where the runner dropped it (gemv pushed scale only for type 8), so every Q4_K
+// caller quietly got a 4x-too-large result. The draft head (nextn.hc_head_down, Q4_K) is exactly such a
+// caller: measured against the C oracle on identical input it returned the oracle's rank-2 token.
+layout(push_constant) uniform PC { uint n_in; uint rows; float out_scale; } pc;
 
 shared float red[256];
 
@@ -84,5 +88,5 @@ void main() {
     barrier();
     if (itid < 2u) red[t] += red[t + 2u];
     barrier();
-    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
+    if (itid == 0u && live) y[row] = (red[t] + red[t + 1u]) * pc.out_scale;
 }
