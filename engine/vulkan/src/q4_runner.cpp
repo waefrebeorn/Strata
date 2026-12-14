@@ -1900,10 +1900,14 @@ int Runner::prefill(const int32_t* toks, int M_) {
                               vk::Arg::V(1u), vk::Arg::V(fa_kv), vk::Arg::V(1u)};
                     d.grid[0] = (M + fa_br - 1) / fa_br; d.grid[1] = NH; d.tg[0] = 128; run1(d);
                     if (std::getenv("Q4FA_UPSTREAM")) {  // leg212: ported upstream FA, 33-field push
+                        static vk::Buffer faki{};
+                        if (!faki.bytes) {  // leg212 DIAG: zeroed KV-index buffer (rows -> 0).
+                            // We were aliasing pf_attnout here = arbitrary floats read as indices.
+                            faki = ctx.alloc((size_t)M * 4 + 65536); memset(faki.as<void>(), 0, faki.bytes); }
                         vk::Dispatch u; u.p = &pipe["fa_up"];
                         u.args = {vk::Arg::B(pf_qq), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]), vk::Arg::B(pf_famask),
-                                  vk::Arg::B(pf_qq), vk::Arg::B(pf_attnout), vk::Arg::B(pf_famask), vk::Arg::B(pf_attnout),
-                                  vk::Arg::B(pf_famask), vk::Arg::B(pf_attnout),  // 8,9: declared but unused paths
+                                  vk::Arg::B(pf_qq), vk::Arg::B(pf_attnout), vk::Arg::B(pf_famask), vk::Arg::B(faki),
+                                  vk::Arg::B(faki), vk::Arg::B(faki),  // 8,9 BT/BI: zeroed too
                                   vk::Arg::V(M), vk::Arg::V(fa_kv),
                                   vk::Arg::V(M), vk::Arg::V(NH), vk::Arg::V(1u),
                                   vk::Arg::V(NH), vk::Arg::V(fa_kv), vk::Arg::V(NKV), vk::Arg::V(1u), vk::Arg::V(NKV), vk::Arg::V(1u),
