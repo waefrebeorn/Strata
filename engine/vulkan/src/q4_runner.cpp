@@ -108,6 +108,16 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         default: std::fprintf(stderr, "runner: no GEMV for type %u\n", type); return;
     }
     vk::Dispatch d; d.p = &pipe[nm];
+    // leg237: Q4NB_AFTER=<pipeline> drops the barrier before the gemv that follows a dispatch of that pipeline.
+    // Rationale, measured elsewhere in the ledger: 1 dispatch = 89 GB/s, 8 overlapping dispatches = 214 GB/s (2.4x),
+    // and every dispatch here carries a full memory barrier by default. This finds the pairs whose consumer does
+    // not actually read the producer's output - those may overlap. seq: is the gate; a wrong token means keep it.
+    {
+        static const char* nba = std::getenv("Q4NB_AFTER");
+        static const char* prev_nm = nullptr;
+        if (nba && prev_nm && std::strcmp(prev_nm, nba) == 0) d.barrier = false;
+        prev_nm = nm;
+    }
     if (type == 12 && q4idot) {  // leg147: quantize activations, then packed-idot MV
         vk::Dispatch qd; qd.p = &pipe["q8_act32"];
         qd.args = {vk::Arg::B(X, xoff), vk::Arg::B(xq_scratch), vk::Arg::B(xs_scratch), vk::Arg::V(n_in)};
