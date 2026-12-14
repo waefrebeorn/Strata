@@ -134,6 +134,23 @@ int main() {
     double gib = (double)trows * nb * 34 / (1024.0 * 1024 * 1024);
     std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
                  trows, n_in, tms * 1e3, gib / tms);
+    // Shape sweep at the real decode shapes (tape-amortized, 20 deep).
+    for (uint32_t sr : {260u, 512u, 2048u, 8192u}) {
+        vk::Dispatch sd = d;
+        sd.args.clear();
+        sd.args.push_back(vk::Arg::B(tw));
+        sd.args.push_back(vk::Arg::B(bx));
+        sd.args.push_back(vk::Arg::B(ty));
+        sd.args.push_back(vk::Arg::V(n_in));
+        sd.args.push_back(vk::Arg::V(sr));
+        sd.args.push_back(vk::Arg::V(1.0f));
+        sd.grid[0] = (sr + 7) / 8;
+        std::vector<vk::Dispatch> tape(20, sd);
+        const double st = ctx.run_graph(tape) / 20.0;
+        const double sg = (double)sr * nb * 34 / (1024.0 * 1024 * 1024);
+        std::fprintf(stderr, "shape: rows=%u n_in=%u wgs=%u %.4fms  %.1f GB/s\n",
+                     sr, n_in, (sr + 7) / 8, st * 1e3, sg / st);
+    }
     std::fprintf(stderr, "PASS q8_0_mv\n");
     return 0;
 }
