@@ -45,9 +45,21 @@ void main() {
                 uint word = w[(blk >> 2u) + 1u + i];
                 for (uint k = 0u; k < 4u; ++k) sarr[i * 4u + k] = (word >> (k * 8u)) & 0xFFu;
             }
-            for (uint c = 0u; c < 4u; ++c) {
-                const uint is = 2u * c;
-                // scale_min(is) -> (s1,m1); scale_min(is+1) -> (s2,m2)
+            // leg230: one uint load per lane instead of four byte loads (llama.cpp's "larger loads" change,
+            // ggml PR 10855/10387: uvec4 aliases + vec4 dequant, 16b loads). Lane l owns qs bytes 4l..4l+3,
+            // which is 8 elements: 4 low nibbles at cgroup*64 + (4l & 31) and their 4 high-nibble partners
+            // 32 elements later. One such iteration covers all 256 elements of the block (32 lanes x 8).
+            {
+                const uint J0 = 4u * lane;
+                const uint cg = lane >> 3u;              // 0..3, qs chunk
+                const uint jl = J0 & 31u;                // element offset inside the 64-element chunk
+                const uint qs4 = w[(blk >> 2u) + 12u + lane];   // +48 bytes / 4 = +12 words, coalesced
+                const uint elo = cg * 64u + jl;          // first low element of this lane
+                // qh layout is NOT bit==element: the working kernel indexes byte `lane'` and bit `2c`/`2c+1`,
+                // i.e. bit = 8*lane' + 2*c + h. So for this lane's four bytes (elements jl..jl+3 in chunk cg)
+                // the qh byte varies per element and the bit is fixed at 2*cg(+1). One uint load covers all four.
+                const uint qh4 = w[(blk >> 2u) + 4u + (jl >> 2u)];
+                const uint is = 2u * cg;
                 uint s1, m1, s2, m2;
                 {   const uint j = is;
                     if (j < 4u) { s1 = sarr[j] & 63u; m1 = sarr[j + 4u] & 63u; }
@@ -61,13 +73,15 @@ void main() {
                 }
                 const float d1 = d * float(s1), m1v = dmin * float(m1);
                 const float d2 = d * float(s2), m2v = dmin * float(m2);
-                const uint byte = byte_at(blk + 48u + c * 32u + lane);
-                const uint qhb = byte_at(blk + 16u + lane);
-                const float qlo = float(byte & 0xFu) + (((qhb >> (2u * c)) & 1u) != 0u ? 16.0 : 0.0);
-                const float qhi = float(byte >> 4u) + (((qhb >> (2u * c + 1u)) & 1u) != 0u ? 16.0 : 0.0);
                 const uint xo = gl_WorkGroupID.z * pc.D;
-                acc += (d1 * qlo - m1v) * x[xo + b * 256u + c * 64u + lane];
-                acc += (d2 * qhi - m2v) * x[xo + b * 256u + c * 64u + 32u + lane];
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint byt = (qs4 >> (8u * i)) & 0xFFu;
+                    const uint qb = (qh4 >> (8u * i)) & 0xFFu;
+                    const float qlo = float(byt & 0xFu) + (((qb >> (2u * cg)) & 1u) != 0u ? 16.0 : 0.0);
+                    const float qhi = float(byt >> 4u) + (((qb >> (2u * cg + 1u)) & 1u) != 0u ? 16.0 : 0.0);
+                    acc += (d1 * qlo - m1v) * x[xo + b * 256u + elo + i];
+                    acc += (d2 * qhi - m2v) * x[xo + b * 256u + elo + 32u + i];
+                }
             }
         }
     }
