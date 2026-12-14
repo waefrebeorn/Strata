@@ -48,7 +48,8 @@ int main(int argc, char** argv) {
         const int32_t toks1[1] = {310};
         const int32_t* toks = mode == "pf1" || mode == "pf0" ? toks1 : toks8;
         static std::vector<int32_t> bench_toks;
-        const int M = mode == "pfbench" || mode == "pfbench2" ? (argc > 5 ? std::atoi(argv[5]) : 512)
+        const int M = getenv("Q4PF_M") ? std::atoi(getenv("Q4PF_M"))   // exactness gate at any M (crosses chunk boundaries)
+                     : mode == "pfbench" || mode == "pfbench2" ? (argc > 5 ? std::atoi(argv[5]) : 512)
                                         : mode == "pf1" || mode == "pf0" ? 1 : mode == "pfx" ? 2 : 8, HID = 8192;
         if (mode == "pfbench" || mode == "pfbench2") {
             bench_toks.resize(M);
@@ -71,6 +72,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "PASS q4_runner\n");
             return 0;
         }
+        std::vector<int32_t> gtoks((size_t)M);
+        for (int i = 0; i < M; ++i) gtoks[i] = 310 + (i * 37) % 1000;
+        if (M > 8) toks = gtoks.data();   // Q4PF_M runs use the same synthetic stream
         std::vector<float> snap((size_t)M * HID);
         std::vector<int> dec_arg;
         r.reset_state();
