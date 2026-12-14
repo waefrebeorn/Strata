@@ -390,8 +390,8 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     for (auto& t : model.tensors) if (is_expert3d(t.name)) maxexp = std::max(maxexp, (size_t)t.nbytes);
     {   // resident expert pool (only expert path): default 2048 MiB, Q4RUN_POOL_MIB sizes it
         const char* pm = std::getenv("Q4RUN_POOL_MIB");
-        size_t budget = pm ? ((size_t)std::atoll(pm) << 20) : ((size_t)2048 << 20);
-        if (!budget) budget = (size_t)2048 << 20;  // Q4RUN_POOL_MIB=0 means default: pool is the only expert path
+        size_t budget = pm ? ((size_t)std::atoll(pm) << 20) : ((size_t)3584 << 20);   // leg236: 3584 measured best (30.2 vs 28.8 at 2048, 28.1 at 5120)
+        if (!budget) budget = (size_t)3584 << 20;  // Q4RUN_POOL_MIB=0 means default: pool is the only expert path
         if (budget) {
             size_t mg = 0, mu = 0, md = 0;
             for (int il = 0; il < nl_state; ++il) {
