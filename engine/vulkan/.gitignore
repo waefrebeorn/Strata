@@ -1,1 +1,3 @@
-shaders/q4/upstream/
+shaders/q4/upstream/*
+!shaders/q4/upstream/fa_up.comp
+!shaders/q4/upstream/fa_up.spv
