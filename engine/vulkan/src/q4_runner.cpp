@@ -1453,9 +1453,14 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 for (int rep = 0; rep < 2; ++rep) {
                     const auto t0 = std::chrono::steady_clock::now();
                     const int rc = prefill(tv.data(), k);
-                    const double ms = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3;
-                    std::fprintf(stderr, "verify: M=%d rep=%d rc=%d ms=%.2f (%.1f ms/token) argmax=%d\n", k, rep, rc, ms,
-                                 ms / k, pf_argmax.empty() ? -1 : pf_argmax.back());
+                    const auto t1 = std::chrono::steady_clock::now();
+                    flushsync();   // leg226: does prefill() return before its work completes?
+                    const auto t2 = std::chrono::steady_clock::now();
+                    const double ms = std::chrono::duration<double>(t1 - t0).count() * 1e3;
+                    const double sync_ms = std::chrono::duration<double>(t2 - t1).count() * 1e3;
+                    std::fprintf(stderr, "verify: M=%d rep=%d rc=%d submit=%.2fms fence=%.2fms total=%.2fms (%.1f ms/token) argmax=%d\n",
+                                 k, rep, rc, ms, sync_ms, ms + sync_ms, (ms + sync_ms) / k,
+                                 pf_argmax.empty() ? -1 : pf_argmax.back());
                 }
             }
         }
