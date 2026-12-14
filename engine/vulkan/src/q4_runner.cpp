@@ -1439,6 +1439,15 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
         }
         std::fprintf(stderr, "mtp draft: trunk=%d draft=%d %s\n", trunk_nxt, draft_nxt,
                      draft_nxt == trunk_nxt ? "MATCH" : "miss");
+        if (std::getenv("Q4VERIFY")) {   // leg224 SMOKE TEST: is prefill() usable as a k-token verify pass?
+            // prefill() has NO call site in this runner, so this is the first time it is exercised at M=1.
+            const auto vt0 = std::chrono::steady_clock::now();
+            const int32_t d1 = (int32_t)draft_nxt;
+            const int rc = prefill(&d1, 1);
+            const double vms = std::chrono::duration<double>(std::chrono::steady_clock::now() - vt0).count() * 1e3;
+            std::fprintf(stderr, "verify: prefill rc=%d ms=%.2f argmax=%d (draft was %d)\n", rc, vms,
+                         pf_argmax.empty() ? -1 : pf_argmax.back(), draft_nxt);
+        }
         outidx.as<uint32_t>()[0] = (uint32_t)trunk_nxt;   // caller must still see the trunk answer
         outval.as<float>()[0] = (float)trunk_nxt;
         streams = trunk_streams;
