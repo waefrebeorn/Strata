@@ -1,0 +1,76 @@
+// moe_q_probe.comp - does a Vulkan work-queue scheduler actually work on THIS driver?
+//
+// Upstream Strata (engine/src/q4lite/q4_moe.cu, k_fused :373) turns a layer's MoE into ONE
+// launch: a persistent grid pulls work units from a counter, gate/up units for all top_k
+// experts first, then down units, each down unit of expert p spinning on a per-expert counter
+// until p's gate/up units are done, and the last block out resets the queue. Their dispatch
+// count per token is ~1/layer; ours is 366/layer.
+//
+// Vulkan makes no forward-progress promise between workgroups (Khronos Vulkan-Docs issue
+// #2233), so that scheduler is only sound if every workgroup is co-resident. This probe
+// measures the mechanism (queue, per-expert counters, reset) without any dot arithmetic, so a
+// deadlock or a double-visit is unmissable.
+//
+// Buffers: CTR uint[2 + K] (queue, blocks-done, per-expert), TRACE uint[n1+n2] (visit counts),
+//          INFO uint[4] (units seen, spin rounds, max block unit, reserved).
+// Push { n1, n2, u1, u2, topk, iters, nblocks }
+#version 450
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer CTR { uint ctr[]; };
+layout(set = 0, binding = 1) buffer TRACE { uint trace[]; };
+layout(set = 0, binding = 2) buffer INFO { uint info[]; };
+
+layout(push_constant) uniform PC { uint n1; uint n2; uint u1; uint u2; uint topk; uint iters; uint nblocks; uint flip; } pc;
+
+shared uint s_unit;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint total = pc.n1 + pc.n2;
+    for (uint it = 0u; it < pc.iters; ++it) {
+        for (;;) {
+            if (tid == 0u) s_unit = atomicAdd(ctr[0], 1u);
+            barrier();
+            const uint u = s_unit;
+            barrier();
+            if (u >= total) break;
+            // flip=1 hands out the DOWN units first, so a down unit really has to wait for
+            // gate/up work that another block is running - the only way to exercise the
+            // dependency spin (and the only case where co-residency is load-bearing).
+            const bool down = pc.flip != 0u ? (u < pc.n2) : (u >= pc.n1);
+            if (!down) {                           // gate/up unit of expert slot p
+                const uint p = (pc.flip != 0u ? u - pc.n2 : u) / pc.u1;
+                if (tid == 0u) {
+                    atomicAdd(trace[u], 1u);
+                    atomicAdd(info[0], 1u);
+                    atomicAdd(info[2], 1u);
+                    memoryBarrierBuffer();
+                    atomicAdd(ctr[2u + p], 1u);    // this expert has one more gate/up unit done
+                }
+            } else {                               // down unit of expert slot p
+                const uint p = (pc.flip != 0u ? u : u - pc.n1) / pc.u2;
+                if (tid == 0u) {
+                    // spin, reading coherently, until all gate/up units of p are done
+                    uint rounds = 0u;
+                    while (atomicAdd(ctr[2u + p], 0u) < pc.u1) { ++rounds; }
+                    memoryBarrierBuffer();
+                    atomicAdd(info[1], rounds);
+                    atomicAdd(trace[u], 1u);
+                    atomicAdd(info[0], 1u);
+                }
+            }
+            barrier();
+        }
+        barrier();
+        if (tid == 0u) {
+            memoryBarrierBuffer();
+            if (atomicAdd(ctr[1], 1u) == pc.nblocks - 1u) {   // last block out resets the queue
+                ctr[0] = 0u; ctr[1] = 0u;
+                for (uint i = 0u; i < pc.topk; ++i) ctr[2u + i] = 0u;
+                memoryBarrierBuffer();
+            }
+        }
+        barrier();
+    }
+}
