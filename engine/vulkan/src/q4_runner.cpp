@@ -124,7 +124,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         d.args.push_back(vk::Arg::V(rows));                              // rows_per
         d.args.push_back(vk::Arg::B(X, xoff));                           // IDX dummy (use_idx=0)
         d.args.push_back(vk::Arg::V(0u));                                // use_idx
-        if (type == 16 || type == 17) {                                  // leg87 YOFF dummy
+        if (type == 16 || type == 17 || type == 22) {                     // leg87 YOFF dummy; 22 batched-down
             d.args.push_back(vk::Arg::B(X, xoff));
             d.args.push_back(vk::Arg::V(0u));                            // use_yoff
         }
@@ -1369,7 +1369,7 @@ void Runner::gemv_x(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& 
     d.args = {vk::Arg::B(W), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows),
               vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per),
               vk::Arg::B(IDX ? *IDX : X), vk::Arg::V(IDX ? 1u : 0u)};
-    if (type == 16 || type == 17) {  // leg87: YOFF binding/push (kernels carry use_yoff)
+    if (type == 16 || type == 17 || type == 22) {  // leg87: YOFF binding/push (iq2s_mv carries use_yoff too now)
         d.args.push_back(vk::Arg::B(YOFF ? *YOFF : X));
         d.args.push_back(vk::Arg::V(YOFF ? 1u : 0u));
     }
