@@ -218,6 +218,12 @@ bool Runner::mtp_in_build(int32_t tok) {
     const vk::Buffer& weh = DW(blk(nlay, "nextn.eh_proj.weight"));
     for (uint32_t c = 0; c < HC; ++c)
         gemv_d(weh, mtp_cur, mtp_z, 12, 2 * NE, NE, 1.0f, 0, (size_t)c * 2 * NE * 4, (size_t)c * NE * 4);
+    // leg223: REQUIRED. Measured: with Q4MTP_TRACE=1 (which forces a flushsync after each stage) acceptance is
+    // 6/8; without those flushes it is 0/8. The draft block reads mtp_z immediately after these writes, so the
+    // input build needs an explicit completion point - the per-dispatch barrier policy does not order a
+    // write into a buffer against a later dispatch that reads the same buffer through a different handle
+    // alias. Cost: one sync per token, which is the price of being correct.
+    flushsync();
     return true;
 }
 
