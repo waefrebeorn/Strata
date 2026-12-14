@@ -78,6 +78,9 @@ struct Runner {
     uint64_t pool_hits = 0, pool_miss = 0;
     vk::Buffer pval, pidx, outidx, outval;
     std::vector<vk::Buffer> conv_state, delta_state, kcache, vcache;
+    // leg219: MTP draft input chain (blk.<nlay>: enorm -> hnorm -> concat -> eh_proj)
+    bool mtp_in_build(int32_t tok);
+    vk::Buffer mtp_emb, mtp_ids, mtp_e, mtp_h, mtp_cur, mtp_z, mtp_yoff, mtp_rows;
 
     bool init(const std::vector<std::string>& shards, int nlay_, std::string* err);
     void reset_state();  // zero conv/delta/KV/PLE histories, pos=0 (ladder tests)

@@ -142,6 +142,85 @@ void Runner::gemv_d(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& 
     gemv(W, X, Y, type, n_in, rows, scale, woff, xoff, yoff, q6k_pk);
 }
 
+// leg219: the MTP block's input chain, stages 1-3 of the draft. Reference is qwen4exp.cpp:641-648:
+//   e_norm   = RMSNorm(token_embd[t], nextn.enorm)            (repeated across streams by mtp_input)
+//   h_norm_c = RMSNorm(streams[c*n_embd], nextn.hnorm[c*n_embd])   <- hc_norm_gamma, per stream
+//   cur_c    = eh_proj @ [e_norm ; h_norm_c]                 (4096 -> 2048 per stream)
+// Stage 3 is ONE expert-batched dispatch: estr=0 keeps every stream on the same matrix while the
+// X stride walks streams and the yoff table places each stream's 2048 rows.
+bool Runner::mtp_in_build(int32_t tok) {
+    if (nlay < 0) return false;
+    const q4gguf::Tensor* te = T("token_embd.weight");
+    if (!te) return false;
+    const uint32_t emb_rowb = (uint32_t)(te->nbytes / te->dims[1]);
+    if (!mtp_e.bytes) return false;   // allocated in init (mid-tape ctx.alloc crashed)
+    if (std::getenv("Q4MTP_TRACE")) {
+        std::fprintf(stderr, "mtp trace: pipe=%d emb=%d enorm=%d hnorm=%d eh=%zu\n",
+                     (int)pipe.count("mtp_input"), (int)!!te,
+                     (int)dev.count(blk(nlay, "nextn.enorm.weight")),
+                     (int)dev.count(blk(nlay, "nextn.hnorm.weight")),
+                     DW(blk(nlay, "nextn.eh_proj.weight")).bytes);
+    }
+    // 1) embedding row. token_embd is NOT device-resident in the default build (emb_staged: the loader
+    // skips it deliberately), so the staged path is the correct one - DW() would return a default Buffer
+    // and record_graph would dereference a null handle (measured: segfault inside flushsync).
+    if (mtp_rows.bytes < emb_rowb) mtp_rows = ctx.alloc(emb_rowb);
+    std::memcpy(mtp_rows.ptr, shard_base[te->shard] + te->file_off + (size_t)tok * emb_rowb, emb_rowb);
+    {
+        vk::Dispatch d; d.p = &pipe["iq4nl_embed_st"];
+        d.args = {vk::Arg::B(mtp_rows), vk::Arg::B(mtp_emb), vk::Arg::V(NE), vk::Arg::V(emb_rowb)};
+        d.grid[0] = 1; d.tg[0] = 256; run1(d);
+    }
+    if (std::getenv("Q4MTP_TRACE")) { std::fprintf(stderr, "mtp stage 1 ok\n"); flushsync(); }
+    {   // 2a) e_norm (one stream, gamma = nextn.enorm)
+        if (std::getenv("Q4MTP_TRACE")) std::fprintf(stderr, "mtp 2a: enter\n");
+        vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
+        d.args = {vk::Arg::B(mtp_emb), vk::Arg::B(DW(blk(nlay, "nextn.enorm.weight"))), vk::Arg::B(mtp_e),
+                  vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(NE)};
+        if (std::getenv("Q4MTP_TRACE")) std::fprintf(stderr, "mtp 2a: args built (emb=%zu gamma=%zu out=%zu)\n",
+                                                         mtp_emb.bytes, DW(blk(nlay, "nextn.enorm.weight")).bytes, mtp_e.bytes);
+        d.grid[0] = 1; d.tg[0] = 256; run1(d);
+        if (std::getenv("Q4MTP_TRACE")) std::fprintf(stderr, "mtp 2a: queued\n");
+    }
+    if (std::getenv("Q4MTP_TRACE")) { std::fprintf(stderr, "mtp stage 2a ok\n"); flushsync(); }
+    {   // 2b) h_norm_c (HC streams, gamma = nextn.hnorm, which is hc*n_embd wide)
+        vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
+        d.args = {vk::Arg::B(streams), vk::Arg::B(DW(blk(nlay, "nextn.hnorm.weight"))), vk::Arg::B(mtp_h),
+                  vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
+        d.grid[0] = HC; d.tg[0] = 256; run1(d);
+    }
+    if (std::getenv("Q4MTP_TRACE")) { std::fprintf(stderr, "mtp stage 2b ok\n"); flushsync(); }
+    {   // 3a) concat [e_norm ; h_norm_c] per stream
+        vk::Dispatch d; d.p = &pipe["mtp_input"];
+        d.args = {vk::Arg::B(mtp_e), vk::Arg::B(mtp_h), vk::Arg::B(mtp_cur), vk::Arg::V(NE)};
+        d.grid[0] = HC; d.tg[0] = 256; run1(d);
+    }
+    if (std::getenv("Q4MTP_TRACE")) {
+        flushsync();
+        auto rms_of = [](const vk::Buffer& b, size_t off, size_t n) {
+            const float* p = b.as<float>() + off; double s2 = 0;
+            for (size_t i = 0; i < n; ++i) s2 += (double)p[i] * p[i];
+            return std::sqrt(s2 / (double)n);
+        };
+        std::fprintf(stderr, "mtp trace: e=%.6f", rms_of(mtp_e, 0, NE));
+        for (uint32_t c = 0; c < HC; ++c) std::fprintf(stderr, " h%u=%.6f", c, rms_of(mtp_h, (size_t)c * NE, NE));
+        std::fprintf(stderr, "\n");
+        for (uint32_t c = 0; c < HC; ++c)
+            std::fprintf(stderr, "mtp trace: cur%u e-part=%.6f h-part=%.6f\n", c,
+                         rms_of(mtp_cur, (size_t)c * 2 * NE, NE),
+                         rms_of(mtp_cur, (size_t)c * 2 * NE + NE, NE));
+        std::fprintf(stderr, "mtp stage 3a ok\n");
+    }
+    // 3b) eh_proj per stream. Measured: the single expert-batched dispatch (gemv_x, ntok=HC, estr=0,
+    // xstride=2*n_embd*4, yoff table) filled stream 0 and left streams 1-3 untouched - inputs were verified
+    // good (cur has 4 distinct streams), so the fault is in that path, not the chain. Per-stream gemv_d is
+    // the well-tested path; revisit the batched form once this is gated.
+    const vk::Buffer& weh = DW(blk(nlay, "nextn.eh_proj.weight"));
+    for (uint32_t c = 0; c < HC; ++c)
+        gemv_d(weh, mtp_cur, mtp_z, 12, 2 * NE, NE, 1.0f, 0, (size_t)c * 2 * NE * 4, (size_t)c * NE * 4);
+    return true;
+}
+
 void Runner::hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head) {
     {   // xn = rmsnorm(streams) * gamma
         if (std::getenv("Q4RUN_TRACE")) {
@@ -231,7 +310,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         if (std::getenv("Q4FADVISE_DBG")) std::fprintf(stderr, "fadvise block: %.3fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - adv_t0).count());
     }
     ctx.kernel_dir = "shaders/q4";
-    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q6k_mv3.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "mk_gdn.comp", "q4k_mv_ilp.comp", "q4k_mv_q.comp", "q4k_mv_x.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
+    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q6k_mv3.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "mk_gdn.comp", "q4k_mv_ilp.comp", "q4k_mv_q.comp", "q4k_mv_x.comp", "mtp_input.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
                            "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp", "iq4nl_embed_st.comp",
                            "q5k_logits.comp", "q5k_logits_pk.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
@@ -239,7 +318,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "qsa_split.comp", "qsa_attn.comp", "qsa_gate.comp", "fa_cm2.comp", "fa_up.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",  // leg203 fa_cm2+qsa_gate
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
                            "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
-    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "mk_gdn", "q4k_mv_ilp", "q4k_mv_q", "q4k_mv_x", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
+    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "mk_gdn", "q4k_mv_ilp", "q4k_mv_q", "q4k_mv_x", "mtp_input", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "iq4nl_embed_st", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2", "fa_up",  // leg203 + leg212
@@ -293,6 +372,14 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         std::memset(vcache[il].ptr, 0, (size_t)cap * NKV * HD * 4);
     }
     std::memset(ple_hist.ptr, 0, 9 * HID * 4);
+    if (mtp_on) {   // leg219: draft input buffers, allocated with everything else
+        mtp_emb = A(NE); mtp_ids = A(1);
+        mtp_e = A(NE); mtp_h = A((size_t)HC * NE);
+        mtp_cur = A((size_t)HC * 2 * NE); mtp_z = A((size_t)HC * NE);
+        mtp_yoff = A(HC);
+        uint32_t* yo = mtp_yoff.as<uint32_t>();
+        for (uint32_t c = 0; c < HC; ++c) yo[c] = c * NE;
+    }
     for (auto& t : model.tensors) if (is_expert3d(t.name)) maxexp = std::max(maxexp, (size_t)t.nbytes);
     {   // resident expert pool (only expert path): default 2048 MiB, Q4RUN_POOL_MIB sizes it
         const char* pm = std::getenv("Q4RUN_POOL_MIB");
@@ -1265,6 +1352,25 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                      (unsigned long long)pool_hits, (unsigned long long)pool_miss);
     }
     if (nlay != 40) return -1;
+    if (mtp_on && std::getenv("Q4MTP_BUILD")) {   // leg219: build the draft input from the trunk state
+        if (!mtp_in_build(tok)) std::fprintf(stderr, "mtp build: unavailable (no token_embd?)\n");
+        else {
+            flushsync();
+            const float* z = mtp_z.as<float>();
+            double s2 = 0; float mn = 1e30f, mx = -1e30f;
+            for (uint32_t i = 0; i < HC * NE; ++i) {
+                const float v = z[i]; s2 += (double)v * v;
+                if (v < mn) mn = v; if (v > mx) mx = v;
+            }
+            std::fprintf(stderr, "mtp build: eh_proj -> %u floats rms=%.6f min=%.4f max=%.4f\n",
+                         HC * NE, std::sqrt(s2 / (HC * NE)), mn, mx);
+            for (uint32_t c = 0; c < HC; ++c) {   // streams must DIFFER: identical rms = a collapsed input
+                double t2 = 0;
+                for (uint32_t i = 0; i < NE; ++i) { const float v = z[c * NE + i]; t2 += (double)v * v; }
+                std::fprintf(stderr, "   stream %u rms=%.6f\n", c, std::sqrt(t2 / NE));
+            }
+        }
+    }
     // head
     hc_mix("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true);
     const uint32_t ROWS = 248320;
