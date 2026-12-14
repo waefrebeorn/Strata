@@ -241,10 +241,10 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "mk_gdn", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "iq4nl_embed_st", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
-                           "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2",  // leg203
+                           "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2", "fa_up",  // leg203 + leg212
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
                            "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "sort32", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "act_f16t2", "silu_tpose", "f16_mv"};  // leg170+leg176+leg179 (cm2_gemm2/cm2_q5k built per-shape on demand)
-    for (auto* n : names) { if (std::string(n) != "fa_cm2") pipe[n] = ctx.pipeline(lib, n); }  // leg203: fa_cm2 created below with spec constants (default Br=1 FPEs driver nvvm)
+    for (auto* n : names) { if (std::string(n) != "fa_cm2" && std::string(n) != "fa_up") pipe[n] = ctx.pipeline(lib, n); }  // leg203: fa_cm2 created below with spec constants (default Br=1 FPEs driver nvvm)
     {   vk::Constants fac;  // leg203 fa_cm2 specs {WGS,Br,Bc,HSK,HSV,Clamp,D_split}: ggml coopmat2 tuning (HD>=256 -> Bc=32)
         const uint32_t fa_br = 64, fa_bc = std::getenv("FA_BC") ? (uint32_t)atoi(std::getenv("FA_BC")) : (HD >= 256 ? 32 : 64);
         fac.u(0, 128); fac.u(1, fa_br); fac.u(2, fa_bc); fac.u(3, HD); fac.u(4, HD); fac.u(5, getenv("FA_CLAMP") ? (uint32_t)atoi(getenv("FA_CLAMP")) : 0u); fac.u(6, 8);  // leg203: FA_BC env kept for sweep
@@ -1899,6 +1899,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                               vk::Arg::V((1u << 16) | nh_pow2), vk::Arg::V(1.0f), vk::Arg::V(1.0f),
                               vk::Arg::V(1u), vk::Arg::V(fa_kv), vk::Arg::V(1u)};
                     d.grid[0] = (M + fa_br - 1) / fa_br; d.grid[1] = NH; d.tg[0] = 128; run1(d);
+
 
                     vk::Dispatch dg; dg.p = &pipe["qsa_gate"];  // sigmoid gate (was qsa_attn epilogue)
                     dg.args = {vk::Arg::B(pf_gt), vk::Arg::B(pf_attnout), vk::Arg::V(M * NH * HD)};
