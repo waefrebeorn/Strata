@@ -1,0 +1,43 @@
+// iq4nl_embed_st.comp - staged-row variant of iq4nl_embed (leg204): rows pre-staged per token
+// (host copies from mmap), so base = tok * row_bytes; no IDS gather, no vocab-sized device table.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EMBD { uint w[]; };
+layout(set = 0, binding = 1) writeonly buffer Y { vec4 y4[]; };  // leg101 vec4 groups
+
+layout(push_constant) uniform PC { uint D; uint row_bytes; } pc;
+
+const int KV[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+uint byte_at(uint idx) {
+    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+float half_at(uint byte_idx) {
+    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
+    return unpackHalf2x16(word).x;
+}
+
+void main() {
+    const uint tok = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint base = tok * pc.row_bytes;  // leg204: staged per-token row
+    const uint ybase = tok * pc.D;
+    for (uint e4 = tid; e4 < (pc.D >> 2u); e4 += 256u) {
+        const uint e = e4 * 4u;
+        const uint blk = base + (e >> 5u) * 18u;
+        const float d = half_at(blk);
+        const uint j = e & 31u;
+        const uint aw = blk + 2u + (j & 15u);
+        uint qw = w[aw >> 2] >> ((aw & 3u) * 8u);
+        if ((aw & 3u) != 0u) qw |= w[(aw >> 2) + 1u] << (32u - (aw & 3u) * 8u);
+        vec4 outv;
+        for (uint e2 = 0u; e2 < 4u; ++e2) {
+            const uint qb = (qw >> (e2 * 8u)) & 0xFFu;
+            const uint code = (j < 16u) ? (qb & 0xFu) : (qb >> 4u);
+            outv[e2] = d * float(KV[code]);
+        }
+        y4[(ybase >> 2u) + e4] = outv;
+    }
+}

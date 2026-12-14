@@ -134,7 +134,8 @@ private:
     vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
     vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
     vk::Buffer pf_expg[3], pf_expu[3], pf_expd[3];
-    vk::Buffer exp_arena;  // leg199: resident-experts arena (Q4RESIDENT=N: every Nth expert pinned; stage regions per set)
+    vk::Buffer exp_arena_lo, exp_arena_hi, exp_arena_stage;  // leg199 arena; leg204 split lo/hi/stage (single buffer >maxStorageBufferRange 4GiB-1 reads garbage)
+    uint64_t arena_hi_base = 0; int arena_split = 0;  // leg204: hi-half resident byte base + split layer
     uint64_t res_off[64][3] = {}; uint64_t arena_stage_off[3] = {}; uint64_t arena_soff[3] = {}; uint64_t arena_res_total = 0;
     size_t pf_mxg = 0, pf_mxu = 0; int resmod = 0; uint32_t res_nmiss = 256;  // whole-tensor expert staging, rotating sets (leg47/51; leg155: 3 sets default)
     int pfsets = 2;  // leg186 default 2 (was 3, leg155); Q4PFSETS env clamps [2,3]
@@ -145,6 +146,8 @@ private:
     vk::Buffer pf_ple_emb, pf_ple_key, pf_ple_val, pf_ple_kn, pf_ple_qn, pf_ple_gate, pf_ple_gated, pf_ple_nrm;  // leg52 batched PLE
     vk::Buffer pf_pval, pf_pidx, pf_outidx, pf_outval;  // leg52 batched head
     vk::Buffer pf_headlog;  // leg54 GEMM head logits [M][248320]
+    vk::Buffer pf_headlog_full, pf_embrows, emb_row_st;  // leg204: GEMM-head full logits (lazy), staged embed rows
+    bool emb_staged = false;  // leg204: token_embd rows staged from mmap (no 286MiB device copy)
     vk::Buffer pf_eorder, pf_osc, pf_tokof, pf_edn2;  // leg55 expert-sorted picks
     vk::Buffer pf_Ae, pf_SXe;  // leg56 grouped-expert GEMM activations [NPpad][NE] int8 + scales
     vk::Buffer pf_gtab;  // leg56b GEMM group table {expert,start,rows16} slice entries

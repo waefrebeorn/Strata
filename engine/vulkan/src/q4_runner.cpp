@@ -228,7 +228,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     }
     ctx.kernel_dir = "shaders/q4";
     int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
-                           "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp",
+                           "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp", "iq4nl_embed_st.comp",
                            "q5k_logits.comp", "q5k_logits_pk.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_prepb.comp", "gdn_cm2.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",  // leg200
@@ -236,7 +236,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
                            "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
     const char* names[] = {"q4k_mv", "q6k_mv", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
-                           "bf16_mv", "iq4nl_embed", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
+                           "bf16_mv", "iq4nl_embed", "iq4nl_embed_st", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2",  // leg203
                            "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
@@ -260,6 +260,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     ple_emb = A(NE); ple_key = A(HID); ple_val = A(NE); ple_kn = A(HID); ple_qn = A(HID);
     ple_gated = A(HID); ple_nrm = A(HID); ple_gate4 = A(HC); ple_hist = A(9 * HID);
     pval = A(1024); pidx = A(1024); outidx = A(1); outval = A(1);
+    if (std::getenv("Q4RESIDENT") && std::atoi(std::getenv("Q4RESIDENT")) == 2 && cap > 2048) cap = 2048;  // leg204: RES2 arena (4.96GiB) needs heap0; tradeoff: ctx <=2048 tokens
     conv_state.assign(nlay, {}); delta_state.assign(nlay, {}); kcache.assign(nlay, {}); vcache.assign(nlay, {});
     size_t maxexp = 0;
     for (int il = 0; il < nlay; ++il) {
@@ -435,6 +436,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     for (auto& t : model.tensors) {
         if (is_expert3d(t.name)) continue;
         if (t.name == "per_layer_token_embd.weight") continue;
+        if (t.name == "token_embd.weight" && !std::getenv("Q4EMBD_DEV")) { emb_staged = true; continue; }  // leg204: staged rows from mmap
         const int ilayer = t.name.rfind("blk.", 0) == 0 ? std::atoi(t.name.c_str() + 4) : -1;
         if (ilayer >= nlay) continue;
         const bool cm2up = cm2_on && pack_segs.count(t.name) &&  // leg176: hc_up pack tensors keep ONE F16 copy (decode f16_mv, prefill cm2); BF16 original dropped (extra device copies spill pf staging to PCIe heap -- measured 114 vs 403 tok/s)
@@ -620,9 +622,18 @@ int Runner::step_impl(int32_t tok) {
     {
         uint32_t* id = idbuf.as<uint32_t>(); *id = (uint32_t)tok;
         const q4gguf::Tensor* te = T("token_embd.weight");
-        vk::Dispatch d; d.p = &pipe["iq4nl_embed"];
-        d.args = {vk::Arg::B(DW("token_embd.weight")), vk::Arg::B(idbuf), vk::Arg::B(emb1),
-                  vk::Arg::V(NE), vk::Arg::V((uint32_t)(te->nbytes / te->dims[1]))};
+        const uint32_t emb_rowb = (uint32_t)(te->nbytes / te->dims[1]);
+        vk::Dispatch d;
+        if (emb_staged) {  // leg204: stage this token's row from mmap
+            if (!emb_row_st.bytes) emb_row_st = ctx.alloc(emb_rowb);
+            std::memcpy(emb_row_st.as<void>(), shard_base[te->shard] + te->file_off + (size_t)tok * emb_rowb, emb_rowb);
+            d.p = &pipe["iq4nl_embed_st"];
+            d.args = {vk::Arg::B(emb_row_st), vk::Arg::B(emb1), vk::Arg::V(NE), vk::Arg::V(emb_rowb)};
+        } else {
+            d.p = &pipe["iq4nl_embed"];
+            d.args = {vk::Arg::B(DW("token_embd.weight")), vk::Arg::B(idbuf), vk::Arg::B(emb1),
+                      vk::Arg::V(NE), vk::Arg::V(emb_rowb)};
+        }
         d.grid[0] = 1; d.tg[0] = 256; run1(d);
         if (graph_mode) {  // leg163: broadcast on GPU (tape-safe, no host readback)
             vk::Dispatch d2; d2.p = &pipe["stream_bcast"];
@@ -1363,13 +1374,13 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_qg = A((size_t)M * NH * 2 * HD); pf_qq = A((size_t)M * NH * HD); pf_gt = A((size_t)M * NH * HD);
         pf_k = A((size_t)M * NKV * HD); pf_v = A((size_t)M * NKV * HD); pf_attnout = A((size_t)M * NH * HD);
         pf_logits = A((size_t)M * NEXP); pf_idx = A((size_t)M * KUSE); pf_wsel = A((size_t)M * KUSE);
-        pf_ednall = A((size_t)M * KUSE * NE); pf_egu = A((size_t)(M * KUSE + 4096) * FF); pf_euu = A((size_t)(M * KUSE + 4096) * FF);  // leg55 padded rows
+        pf_ednall = A((size_t)M * KUSE * NE);  // leg204: pf_egu/pf_euu lazy at incumbent GU sites (dead under cm2 GU)
         pf_edns = A((size_t)M * NE); pf_sg = A(M); pf_ids = A(M); pf_emb = A((size_t)M * NE); pf_egs = A((size_t)M * FF);
         pf_ple_emb = A((size_t)M * 2048); pf_ple_key = A((size_t)M * HID); pf_ple_val = A((size_t)M * NE);
         pf_ple_kn = A((size_t)M * HID); pf_ple_qn = A((size_t)M * HID); pf_ple_gate = A((size_t)M * HC);
         pf_ple_gated = A((size_t)M * HID); pf_ple_nrm = A((size_t)M * HID);
         pf_outidx = A((size_t)M * 4); pf_outval = A((size_t)M * 4);  // leg202: pf_pval/pf_pidx allocs REMOVED (dead leg52 buffers, zero reads tree-wide; freed 508MiB heap0 for arena)
-        pf_headlog = ctx.alloc_device((size_t)M * 248320 * 4);  // VRAM: HV logits write+read measured slow @512
+        // leg204: pf_headlog alloc moved lazy: cm2 branch uses fixed 256-row chunk buffer, GEMM branch pf_headlog_full (frees 254MiB heap0 for arena vs full eager)
         pf_gx = A((size_t)(M * KUSE + 4096) * NE);  // gathered expert-major rows (leg55, padded)
         pf_eorder = A((size_t)(M * KUSE + 4096) * 4); pf_osc = A((size_t)(M * KUSE + 4096) * 4); pf_tokof = A((size_t)(M * KUSE + 4096) * 4);
         // leg202: pf_edn2 alloc moved lazy to incumbent-DN branch (dead under cm2 DN; freed 268MiB heap0)
@@ -1378,7 +1389,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         pf_cnt = A(1024); pf_cur = A(1024); pf_pst = A(1024); pf_nmeta = A(16);
         pf_gtab32 = A((256 + (size_t)(M * KUSE) / 32) * 16); pf_osc32 = A((size_t)(M * KUSE + 7936) * 4); pf_tok32 = A((size_t)(M * KUSE + 7936) * 4); pf_nmeta32 = A(16);  // leg187/188: gtab32 slices bound = 256+NP/32 entries (was 256: overflow+truncation)
         pf_gx32 = A((size_t)(M * KUSE + 7936) * NE);  // leg187 DN out; leg188: pf_egu32/pf_euu32 allocated lazily at first cm2gu use (pack aperture pressure: eager allocs cost pack 40% wall)
-        pf_xt32 = A((size_t)(M * KUSE + 7936) * NE * 2);  // leg187: f16 transposed activations [K][NP32], GU K=NE dominates DN K=FF
+        pf_xt32 = A((size_t)(M * KUSE + 7936) * NE / 2);  // leg187: f16 transposed activations [K][NP32], GU K=NE dominates DN K=FF; leg204: was *2 floats (4x over-alloc of f16 data)
         pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
         std::memset(pf_A.ptr, 0, pf_A.bytes);
         std::memset(pf_SX.ptr, 0, pf_SX.bytes);
@@ -1393,7 +1404,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             auto rnd = [](size_t v) { return (v + (1 << 20) - 1) & ~((size_t)(1 << 20) - 1); };
             if (std::getenv("PFSETS_DBG")) std::fprintf(stderr, "pfsets sizes g=%zu u=%zu d=%zu (x%d)\n", mxg, mxu, mxd, pfsets);
             bool all_res = false;  // leg199: arena replaces pf sets when every layer is resident-eligible (frees ~0.55GB heap0)
-            if (resmod > 0 && nlay <= 64 && !exp_arena.bytes) {
+            if (resmod > 0 && nlay <= 64 && !exp_arena_lo.bytes) {
                 const bool dma2eq = std::getenv("Q4PF_DMA2") != nullptr || (!pack_mode && !std::getenv("Q4PF_MEMCPY"));
                 all_res = dma2eq && cm2_on && !std::getenv("Q4CM2GU_OFF") && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV");
                 for (int l2 = 0; l2 < nlay && all_res; ++l2) {
@@ -1413,7 +1424,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 } else { pf_expg[i] = ctx.alloc(rnd(mxg)); pf_expu[i] = ctx.alloc(rnd(mxu)); pf_expd[i] = ctx.alloc(rnd(mxd)); }
             }
             pf_mxg = mxg; pf_mxu = mxu;  // leg199 stage-region sizing
-            if (resmod > 0 && all_res && nlay <= 64 && !exp_arena.bytes) {  // leg199: resident-experts arena (Strata architecture; Khronos ML tutorial: one memory, offset views)
+            if (resmod > 0 && all_res && nlay <= 64 && !exp_arena_lo.bytes) {  // leg199: resident-experts arena; leg204 split into lo/hi/stage buffers (maxStorageBufferRange 4GiB-1)
                 const q4gguf::Tensor* tchk = T(blk(0, "ffn_gate_exps.weight"));
                 if (tchk && tchk->dims[2] == 256) {
                     const uint64_t LALIGN = 4905978ULL;  // lcm(66,74,82,98): stage bases block-divisible for every grouped kernel type
@@ -1434,11 +1445,17 @@ int Runner::prefill(const int32_t* toks, int M_) {
                     arena_soff[1] = aln((uint64_t)res_nmiss * (mxg / 256), LALIGN);  // leg199: mx* are full-tensor bytes; per-expert = /256
                     arena_soff[2] = aln(arena_soff[1] + (uint64_t)res_nmiss * (mxu / 256), LALIGN);
                     const uint64_t set_bytes = aln(arena_soff[2] + (uint64_t)res_nmiss * (mxd / 256), LALIGN);
-                    for (int s2 = 0; s2 < 3; ++s2) arena_stage_off[s2] = arena_res_total + (uint64_t)s2 * set_bytes;
-                    exp_arena = ctx.alloc_device(rnd((size_t)(arena_res_total + (uint64_t)pfsets * set_bytes)));
-                    if (ctx.mirrored(exp_arena)) {  // leg202: alloc_device mirrored to sysmem (heap budget) - measured wrong output (RES2 349 last=0); restore pf sets, resident off
+                    for (int s2 = 0; s2 < 3; ++s2) arena_stage_off[s2] = (uint64_t)s2 * set_bytes;  // leg204: relative to stage buffer
+                    if (cm2_on && (M % 256 == 0) && !pf_headlog.bytes) pf_headlog = ctx.alloc_device((size_t)256 * 248320 * 4);  // leg204 FIX: headlog chunk device-resident BEFORE arena (RES2 heap0 exhausts -> sysmem mirror in 2 pieces; single cm2_q5k dispatch spanning pieces binds piece0 only, rows>=piece0_rows lost (zero runs 136..255))
+                    arena_split = nlay / 2;  // leg204: resident halves each < 4GiB SSBO range (RES2 total 4.95GiB measured last=0)
+                    if (arena_split < 1) arena_split = 1; if (arena_split > nlay - 1) arena_split = nlay - 1;  // leg204: clamp (split==nlay read res_off OOB)
+                    arena_hi_base = res_off[arena_split][0] - res_off[arena_split][0] % LALIGN;  // leg204 FIX: hi_base rounded DOWN to LALIGN=lcm(66,74,82,98) multiple so (res_off-hi_base)/bb_of is EXACT for every kind (truncation misaligned hi reads by <bb bytes -> NaN scales; il20 exact-by-luck, il21+ poisoned)
+                    exp_arena_lo = ctx.alloc_device(rnd((size_t)res_off[arena_split][0]));  // leg204: lo covers [0,res_off[split][0]); hi_base<=that (LALIGN round-down)
+                    exp_arena_hi = ctx.alloc_device(rnd((size_t)(arena_res_total - arena_hi_base)));
+                    exp_arena_stage = ctx.alloc_device(rnd((size_t)(pfsets * set_bytes)));
+                    if (ctx.mirrored(exp_arena_lo) || ctx.mirrored(exp_arena_hi) || ctx.mirrored(exp_arena_stage)) {  // leg202 mirrored fallback
                         std::fprintf(stderr, "leg202 arena mirrored -> fallback pf sets (resident off)\n");
-                        ctx.free(exp_arena); exp_arena = {}; resmod = 0; all_res = false;
+                        ctx.free(exp_arena_lo); exp_arena_lo = {}; ctx.free(exp_arena_hi); exp_arena_hi = {}; ctx.free(exp_arena_stage); exp_arena_stage = {}; resmod = 0; all_res = false;
                         for (int i = 0; i < pfsets; ++i) {
                             if (std::getenv("Q4PF_DMA2") || (!pack_mode && !std::getenv("Q4PF_MEMCPY"))) { pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd)); }
                             else if (std::getenv("Q4PF_STAGING")) { pf_expg[i] = ctx.alloc_staging(rnd(mxg)); pf_expu[i] = ctx.alloc_staging(rnd(mxu)); pf_expd[i] = ctx.alloc_staging(rnd(mxd)); }
@@ -1446,17 +1463,19 @@ int Runner::prefill(const int32_t* toks, int M_) {
                         }
                     }
                     if (resmod > 0) {
-                    std::vector<vk::Context::Transfer> ops;  // fill residents via DMA on dedicated xslot 4, host-joined pre-loop
-                    for (int l2 = 0; l2 < nlay; ++l2) for (int k = 0; k < 3; ++k) {
+                    for (int l2 = 0; l2 < nlay; ++l2) for (int k = 0; k < 3; ++k) {  // leg204: per-tensor fill calls (one giant 3GiB staged transfer landed only layer0: stage chunk walk)
+                        std::vector<vk::Context::Transfer> ops;
                         const q4gguf::Tensor* t2 = T(blk(l2, tn[k]));
                         const uint64_t eb = t2->nbytes / 256;
                         const uint8_t* src = (const uint8_t*)shard_base[t2->shard] + t2->file_off;
+                        const bool hi = l2 >= arena_split;
                         for (uint32_t e = 0; e < 256; e += (uint32_t)resmod)
-                            ops.push_back(vk::Context::write(exp_arena, (size_t)(res_off[l2][k] + (uint64_t)(e / (uint32_t)resmod) * eb), src + (uint64_t)e * eb, (size_t)eb));
-                    }
-                    ctx.transfer_async_slot(ops, 4);
+                            ops.push_back(vk::Context::write(hi ? exp_arena_hi : exp_arena_lo, (size_t)((res_off[l2][k] - (hi ? arena_hi_base : 0)) + (uint64_t)(e / (uint32_t)resmod) * eb), src + (uint64_t)e * eb, (size_t)eb));  // leg204 half buffers
+                        ctx.transfer_async_slot(ops, 4);
+                    }  // leg204: close resident-fill else block
+
                     while (!ctx.xfer_event_set(4)) sched_yield();  // one-time ~150ms stall, before any tape submit
-                    std::fprintf(stderr, "leg199 arena: resmod=%d resident=%.0fMiB total=%.0fMiB\n", resmod, arena_res_total / 1048576.0, exp_arena.bytes / 1048576.0);
+                    std::fprintf(stderr, "leg199 arena: resmod=%d resident=%.0fMiB lo=%.0fMiB hi=%.0fMiB stage=%.0fMiB\n", resmod, arena_res_total / 1048576.0, exp_arena_lo.bytes / 1048576.0, exp_arena_hi.bytes / 1048576.0, exp_arena_stage.bytes / 1048576.0);  // leg204 split buffers
                     }  // leg202 resmod>0 guard (fallback path)
                 } else resmod = 0;
             }
@@ -1470,11 +1489,19 @@ int Runner::prefill(const int32_t* toks, int M_) {
         uint32_t* ids = pf_ids.as<uint32_t>();
         for (uint32_t t = 0; t < M; ++t) ids[t] = (uint32_t)toks[t];
         const q4gguf::Tensor* te = T("token_embd.weight");
-        for (uint32_t t = 0; t < M; ++t) {
+        const uint32_t emb_rowb = (uint32_t)(te->nbytes / te->dims[1]);
+        if (emb_staged) {  // leg204: stage all rows host-side, one dispatch (grid=M)
+            if (pf_embrows.bytes < (size_t)M * emb_rowb) pf_embrows = ctx.alloc((size_t)M * emb_rowb);
+            uint8_t* dst = pf_embrows.as<uint8_t>();
+            for (uint32_t t = 0; t < M; ++t) std::memcpy(dst + (size_t)t * emb_rowb, shard_base[te->shard] + te->file_off + (size_t)toks[t] * emb_rowb, emb_rowb);
+            vk::Dispatch d; d.p = &pipe["iq4nl_embed_st"];
+            d.args = {vk::Arg::B(pf_embrows), vk::Arg::B(pf_emb), vk::Arg::V(NE), vk::Arg::V(emb_rowb)};
+            d.grid[0] = M; d.tg[0] = 256; run1(d);
+        } else for (uint32_t t = 0; t < M; ++t) {
             vk::Dispatch d; d.p = &pipe["iq4nl_embed"];
             d.args = {vk::Arg::B(DW("token_embd.weight")), vk::Arg::B(pf_ids, t * 4),
                       vk::Arg::B(pf_emb, (size_t)t * NE * 4),
-                      vk::Arg::V(NE), vk::Arg::V((uint32_t)(te->nbytes / te->dims[1]))};
+                      vk::Arg::V(NE), vk::Arg::V(emb_rowb)};
             d.grid[0] = 1; d.tg[0] = 256; run1(d);
         }
         {   // GPU broadcast embed rows to all 4 HC streams (host BAR readback measured ~200ms@512 - never read pf_emb on host)
@@ -1502,7 +1529,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         while (!ctx.xfer_event_set(set)) sched_yield();
     };
     auto layer_res = [&](int lay) {  // leg199: compact staging iff GU+DN cm2 both serve this layer (shared GTAB32)
-        if (resmod <= 0 || !exp_arena.bytes || !cm2_on || !pf_dma) return false;
+        if (resmod <= 0 || !exp_arena_lo.bytes || !cm2_on || !pf_dma) return false;  // leg204 split arena
         if (std::getenv("Q4CM2GU_OFF") || std::getenv("Q4CM2IQ") || std::getenv("PF_GEMV")) return false;
         const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
         const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
@@ -1524,8 +1551,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
             std::vector<vk::Context::Transfer> ops;
             uint32_t rank = 0;
             for (uint32_t e = 0; e < 256; ++e) { if (e % (uint32_t)resmod == 0) continue;
-                ops.push_back(vk::Context::write(exp_arena, (size_t)(arena_stage_off[set] + arena_soff[0] + (uint64_t)rank * ebg), sg + (uint64_t)e * ebg, ebg));
-                ops.push_back(vk::Context::write(exp_arena, (size_t)(arena_stage_off[set] + arena_soff[1] + (uint64_t)rank * ebu), su + (uint64_t)e * ebu, ebu));
+                ops.push_back(vk::Context::write(exp_arena_stage, (size_t)(arena_stage_off[set] + arena_soff[0] + (uint64_t)rank * ebg), sg + (uint64_t)e * ebg, ebg));  // leg204 stage buffer
+                ops.push_back(vk::Context::write(exp_arena_stage, (size_t)(arena_stage_off[set] + arena_soff[1] + (uint64_t)rank * ebu), su + (uint64_t)e * ebu, ebu));
                 ++rank; }
             ctx.transfer_async_slot(ops, set);
         } else if (pf_dma) {
@@ -1539,7 +1566,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
         }
         if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
-    auto stage_dn = [&](int lay, int set) {  // leg197 ceiling probe
+    auto stage_dn = [&](int lay, int set) {  // leg197 ceiling probe; leg204 split stage buffer
         if (std::getenv("Q4PF_SKIPSTAGE")) return;
         auto t0 = std::chrono::steady_clock::now();
         const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
@@ -1549,7 +1576,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
             std::vector<vk::Context::Transfer> ops;
             uint32_t rank = 0;
             for (uint32_t e = 0; e < 256; ++e) { if (e % (uint32_t)resmod == 0) continue;
-                ops.push_back(vk::Context::write(exp_arena, (size_t)(arena_stage_off[set] + arena_soff[2] + (uint64_t)rank * ebd), sd + (uint64_t)e * ebd, ebd)); ++rank; }
+                ops.push_back(vk::Context::write(exp_arena_stage, (size_t)(arena_stage_off[set] + arena_soff[2] + (uint64_t)rank * ebd), sd + (uint64_t)e * ebd, ebd));  // leg204 stage buffer
+                ++rank; }
             ctx.transfer_async_slot(ops, pf_dma2 ? pfsets + set : set);
         } else if (pf_dma) {
             std::vector<vk::Context::Transfer> ops;
@@ -1866,7 +1894,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             static const uint32_t CM2TN_DN = std::getenv("Q4CM2TN_DN") ? (uint32_t)atoi(std::getenv("Q4CM2TN_DN")) : CM2TN;
             static const uint32_t CM2TK_DN = std::getenv("Q4CM2TK_DN") ? (uint32_t)atoi(std::getenv("Q4CM2TK_DN")) : CM2TK;
             auto bb_of = [](int s2) { return s2 == 16 ? 66u : s2 == 22 ? 82u : s2 == 18 ? 98u : 74u; };  // leg199 block bytes by slot
-            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot, uint32_t rb, uint32_t sb, uint32_t tn, uint32_t tk) {  // leg199 rb/sb + leg200 tiles
+            auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot, uint32_t rb, uint32_t sb, uint32_t tn, uint32_t tk, int mr_kind = -1, int mr_il = -1, int mr_set = 0) {  // leg199 rb/sb + leg200 tiles; leg204 mr_kind>=0: arena split dispatch (mode1 resident half + mode2 stage)
                 const std::array<uint32_t, 8> key{NP32B, N, K, 32u, tn, MX, tag, N + tk * 1048576u};  // leg200: key[4]=tn, key[7]=N+tk<<20 (tk distinguishes pipelines)  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
                 auto pit = cm2_pipes.find(key);
                 if (pit == cm2_pipes.end()) {
@@ -1876,8 +1904,19 @@ int Runner::prefill(const int32_t* toks, int M_) {
                     vk::Constants cst; cst.u(0, NP32B).u(1, N).u(2, K).u(3, 32).u(4, tn).u(5, tk).u(7, N).u(9, MX).u(10, (tag == 117u || tag == 122u || tag == 118u) ? 0u : 1u);  // leg191 tag118 too  // leg190: DN117/DN122 read .z (32-layout in)  // leg188: spec10 XSEL — DN117 reads .z(32-layout in), GU16/DN17/DN22 read .w(16-layout in)
                     pit = cm2_pipes.emplace(key, ctx.pipeline(libref, kname, cst)).first;
                 }
+                if (mr_kind >= 0 && res_layer) {  // leg204: two dispatches, disjoint slice sets (mode filter in kernel)
+                    const bool hi = mr_il >= arena_split;
+                    const uint32_t rbb = (uint32_t)((res_off[mr_il][mr_kind] - (hi ? arena_hi_base : 0)) / bb_of(lib_slot));
+                    vk::Dispatch d1; d1.p = &pit->second;
+                    d1.args = {vk::Arg::B(hi ? exp_arena_hi : exp_arena_lo), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32), vk::Arg::V(rbb), vk::Arg::V(0u), vk::Arg::V(1u)};  // leg204: resident-only (mode1)
+                    d1.grid[0] = N / tn; d1.grid[1] = 256 + NP / 32; d1.tg[0] = 256; run1(d1);
+                    vk::Dispatch d2; d2.p = &pit->second;
+                    d2.args = {vk::Arg::B(exp_arena_stage), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32), vk::Arg::V(0u), vk::Arg::V((uint32_t)((arena_stage_off[mr_set] + arena_soff[mr_kind]) / bb_of(lib_slot))), vk::Arg::V(2u)};  // leg204: stage-only (mode2)
+                    d2.grid[0] = N / tn; d2.grid[1] = 256 + NP / 32; d2.tg[0] = 256; run1(d2);
+                    return;
+                }
                 vk::Dispatch d; d.p = &pit->second;
-                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32), vk::Arg::V(rb), vk::Arg::V(sb)};  // leg199 PC bases
+                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_xt32), vk::Arg::B(Yb), vk::Arg::B(pf_gtab32), vk::Arg::B(pf_nmeta32), vk::Arg::V(rb), vk::Arg::V(sb), vk::Arg::V(0u)};  // leg199 PC bases; leg204 mode=0
                 d.grid[0] = N / tn; d.grid[1] = 256 + NP / 32; d.tg[0] = 256; run1(d);  // leg188: grid.y = slices32 bound (256 + NP/32); nmeta32 guard inside exits empties
             };
             if (cm2dn || cm2dn2 || cm2dn3) {  // leg187/189/191: sort32 tables now (segment A tape); DN consumes in segment B
@@ -1910,12 +1949,16 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(pf_gx), vk::Arg::B(pf_xt32), vk::Arg::V(NPpad), vk::Arg::V(NE), vk::Arg::V(NE)};
                 dq.grid[0] = (NE + 31) / 32; dq.grid[1] = (NPpad + 31) / 32; dq.tg[0] = 256; run1(dq);
-                cm2iq_gemm(res_layer ? exp_arena : pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, res_layer ? (uint32_t)(res_off[il][0] / bb_of(gu_slot)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[0]) / bb_of(gu_slot)) : 0u, CM2TN_GU, CM2TK_GU);  // leg190+199+200
-                cm2iq_gemm(res_layer ? exp_arena : pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, res_layer ? (uint32_t)(res_off[il][1] / bb_of(gu_slot)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[1]) / bb_of(gu_slot)) : 0u, CM2TN_GU, CM2TK_GU);  // leg199+200
+                cm2iq_gemm(res_layer ? exp_arena_lo : pf_expg[il % pfsets], pf_egu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, 0u, 0u, CM2TN_GU, CM2TK_GU, 0, il, il % pfsets);  // leg190+199+200; leg204 split via mr params
+                cm2iq_gemm(res_layer ? exp_arena_lo : pf_expu[il % pfsets], pf_euu32, FF, NE, NPpad, (uint32_t)gu_slot, gu_slot, 0u, 0u, CM2TN_GU, CM2TK_GU, 1, il, il % pfsets);  // leg199+200+204
             } else if (pf_exact) {
+            if (!pf_egu.bytes) pf_egu = A((size_t)(M * KUSE + 4096) * FF);  // leg204 lazy
+            if (!pf_euu.bytes) pf_euu = A((size_t)(M * KUSE + 4096) * FF);  // leg204 lazy (full-size for incumbent GU)
             gemv_x(pf_expg[il % pfsets], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
             gemv_x(pf_expu[il % pfsets], pf_gx, pf_euu, tu_all->type, NE, FF, NPpad, (uint32_t)ebu, NE, 0, 0, &pf_eorder);
             } else {
+                if (!pf_egu.bytes) pf_egu = A((size_t)(M * KUSE + 4096) * FF);  // leg204 lazy
+                if (!pf_euu.bytes) pf_euu = A((size_t)(M * KUSE + 4096) * FF);  // leg204 lazy
                 q8act_x(pf_gx, NE, NE);
                 gemm_all(gu_kern, pf_expg[il % pfsets], pf_egu, FF, NE);
                 gemm_all(gu_kern, pf_expu[il % pfsets], pf_euu, FF, NE);
@@ -1935,11 +1978,13 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 } else { vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(cm2gu ? pf_egu32 : pf_egu), vk::Arg::B(pf_xt32), vk::Arg::V(dnrows), vk::Arg::V(FF), vk::Arg::V(FF)};
                 dq.grid[0] = (FF + 31) / 32; dq.grid[1] = (dnrows + 31) / 32; dq.tg[0] = 256; run1(dq); }
-                cm2iq_gemm(res_layer ? exp_arena : pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu16 ? 117u : 17u) : cm2dn2 ? (cm2gu17 ? 122u : 22u) : (cm2gu22 ? 118u : 18u), cm2dn ? 17 : cm2dn2 ? 22 : 18, res_layer ? (uint32_t)(res_off[il][2] / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u, res_layer ? (uint32_t)((arena_stage_off[il % pfsets] + arena_soff[2]) / bb_of(cm2dn ? 17 : cm2dn2 ? 22 : 18)) : 0u, CM2TN_DN, CM2TK_DN);  // leg189-191+199+200: slot18=iq3xxs_b; tag+100 when GU cm2 feeds 32-layout
+                cm2iq_gemm(res_layer ? exp_arena_lo : pf_expd[il % pfsets], pf_gx32, NE, FF, dnrows, cm2dn ? (cm2gu16 ? 117u : 17u) : cm2dn2 ? (cm2gu17 ? 122u : 22u) : (cm2gu22 ? 118u : 18u), cm2dn ? 17 : cm2dn2 ? 22 : 18, 0u, 0u, CM2TN_DN, CM2TK_DN, 2, il, il % pfsets);  // leg189-191+199+200+204 split
             } else if (pf_exact) {
+            if (!pf_egu.bytes) pf_egu = A((size_t)(M * KUSE + 4096) * FF);  // leg204 lazy (mixed cm2gu/cm2dn-off)
             if (!pf_edn2.bytes) pf_edn2 = A((size_t)(M * KUSE + 4096) * NE * 4);  // leg202 lazy
             gemv_x(pf_expd[il % pfsets], pf_egu, pf_edn2, td_all->type, FF, NE, NPpad, (uint32_t)ebd, FF, 0, 0, &pf_eorder);
             } else {
+                if (!pf_egu.bytes) pf_egu = A((size_t)(M * KUSE + 4096) * FF);  // leg204 lazy (mixed)
                 if (!pf_edn2.bytes) pf_edn2 = A((size_t)(M * KUSE + 4096) * NE * 4);  // leg202 lazy
                 q8act_x(pf_egu, FF, FF);
                 gemm_all(dn_kern, pf_expd[il % pfsets], pf_edn2, NE, FF);
@@ -1960,6 +2005,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_shexp.weight"));
             gemm_b(DW(blk(il, "ffn_gate_shexp.weight")), tg->type, pf_mixed, pf_egs, NE, FF, 1.0f, 0, 0, 0, M);
             const q4gguf::Tensor* tu = T(blk(il, "ffn_up_shexp.weight"));
+            if (!pf_euu.bytes) pf_euu = A((size_t)M * FF);  // leg204 lazy small (shexp slice only; incumbent GU allocs full above)
             gemm_b(DW(blk(il, "ffn_up_shexp.weight")), tu->type, pf_mixed, pf_euu, NE, FF, 1.0f, 0, 0, 0, M);
             // NOTE: pf_euu reused as shexp-up scratch [M][FF] slice 0 (experts done)
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
@@ -2020,15 +2066,18 @@ int Runner::prefill(const int32_t* toks, int M_) {
             itp = cm2_pipes.emplace(key, ctx.pipeline(cm2_lib, "cm2_q5k", cst)).first;
         }
         if (!act16t.bytes) act16t = ctx.alloc((size_t)8 << 20);  // leg182: fixed-size, never realloc (see gemm_b)
-        {   vk::Dispatch d; d.p = &pipe["act_f16t2"];
-            d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(act16t), vk::Arg::V(M), vk::Arg::V(NE), vk::Arg::V(NE)};
-            d.grid[0] = (NE + 31) / 32; d.grid[1] = (M + 31) / 32; d.tg[0] = 256; run1(d); }  // leg184: act_f16t2 grid
-        {   vk::Dispatch d; d.p = &itp->second;
+        if (!pf_headlog.bytes) pf_headlog = ctx.alloc_device((size_t)256 * ROWS * 4);  // leg204: fixed 256-row chunk buffer, never realloc (leg182 rule)
+        for (uint32_t c0 = 0; c0 < M; c0 += 256) {  // leg204: chunked lm_head (full-M logits freed 254MiB heap0 for arena); per-chunk act transpose into act16t base (B-offset into cm2 kernel measured wrong)
+            {   vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
+                dq.args = {vk::Arg::B(pf_mixed, (size_t)c0 * NE * 4), vk::Arg::B(act16t), vk::Arg::V(M), vk::Arg::V(NE), vk::Arg::V(NE)};  // leg204: act stride=full M (kernel spec M)
+                dq.grid[0] = (NE + 31) / 32; dq.grid[1] = (256 + 31) / 32; dq.tg[0] = 256; run1(dq); }
+            vk::Dispatch d; d.p = &itp->second;
             d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(act16t), vk::Arg::B(pf_headlog)};
-            d.grid[0] = (ROWS + 63) / 64; d.grid[1] = (M + 255) / 256; d.tg[0] = 256; run1(d); }
-        {   vk::Dispatch d; d.p = &pipe["argmax_rows"];
-            d.args = {vk::Arg::B(pf_headlog), vk::Arg::B(pf_outidx), vk::Arg::V(ROWS)};
-            d.grid[0] = M; d.tg[0] = 256; run1(d); }
+            d.grid[0] = (ROWS + 63) / 64; d.grid[1] = 1; d.tg[0] = 256; run1(d);
+            vk::Dispatch da; da.p = &pipe["argmax_rows"];
+            da.args = {vk::Arg::B(pf_headlog), vk::Arg::B(pf_outidx, (size_t)c0 * 4), vk::Arg::V(ROWS)};
+            da.grid[0] = 256; da.tg[0] = 256; run1(da);
+        }
         flushsync();
         for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
     } else {  // GEMM head (leg54): q8_act + q5_gemm + argmax_rows, 3 dispatches
@@ -2037,13 +2086,14 @@ int Runner::prefill(const int32_t* toks, int M_) {
         {   vk::Dispatch d; d.p = &pipe["q8_act"];
             d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(NE), vk::Arg::V(NE)};
             d.grid[0] = M; d.tg[0] = 64; run1(d); }
+        if (!pf_headlog_full.bytes) pf_headlog_full = ctx.alloc_device((size_t)512 * ROWS * 4);  // leg204 lazy (GEMM-head fallback only; never taken under cm2 default)
         {   vk::Dispatch d; d.p = &pipe["q5_gemm"];
-            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_headlog),
+            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_headlog_full),
                       vk::Arg::B(pf_SUM),
                       vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(ROWS), vk::Arg::V(NE), vk::Arg::V(gx), vk::Arg::V(ROWS)};
             d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d); }
         {   vk::Dispatch d; d.p = &pipe["argmax_rows"];
-            d.args = {vk::Arg::B(pf_headlog), vk::Arg::B(pf_outidx), vk::Arg::V(ROWS)};
+            d.args = {vk::Arg::B(pf_headlog_full), vk::Arg::B(pf_outidx), vk::Arg::V(ROWS)};
             d.grid[0] = M; d.tg[0] = 256; run1(d); }
         flushsync();
         for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
