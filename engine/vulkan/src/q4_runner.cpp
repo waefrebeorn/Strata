@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 
 namespace q4run {
 namespace {
@@ -740,6 +741,48 @@ void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time;
         pool_u = ctx.alloc(pool_cap * pool_ebu);
         pool_dn = ctx.alloc(pool_cap * pool_ebd);
         pool_mapped = true;
+    }
+    // leg233: hot-expert preload. Measured (leg232): per-layer top-32 covers 89.9% of accesses, and staging
+    // costs 8.3 ms of a 33 ms token (Q4SKIPSTAGE delta). Pre-registering the hot set converts those first-touch
+    // copies into a one-time load. Keys come from a Q4HOTDUMP run: one "layer*NEXP+expert" per access.
+    if (const char* hl = std::getenv("Q4HOTLOAD")) {
+        if (!pool_mapped) { std::fprintf(stderr, "hot: pool is device-local; preload needs the BAR path, skipped\n"); return; }
+        std::FILE* hf = std::fopen(hl, "r");
+        if (!hf) { std::fprintf(stderr, "hot: cannot open %s\n", hl); return; }
+        std::unordered_map<uint32_t, uint32_t> cnt;
+        unsigned key;
+        while (std::fscanf(hf, "%u", &key) == 1) ++cnt[key];
+        std::fclose(hf);
+        const char* kp = std::getenv("Q4HOT_KEEP");
+        const uint32_t keep = kp ? (uint32_t)std::atoi(kp) : 32u;
+        // top-`keep` per layer
+        std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> per;
+        for (auto& kv : cnt) per[kv.first / NEXP].push_back({kv.second, kv.first % NEXP});
+        uint32_t staged = 0;
+        for (auto& lay : per) {
+            auto& v = lay.second;
+            std::sort(v.begin(), v.end(), [](const auto& a_, const auto& b_) { return a_.first > b_.first; });
+            if (v.size() > keep) v.resize(keep);
+            const int il = (int)lay.first;
+            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
+            const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
+            const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
+            if (!tg || !tu || !td) continue;
+            const size_t ebg = (size_t)tg->nbytes / NEXP, ebu = (size_t)tu->nbytes / NEXP, ebd = (size_t)td->nbytes / NEXP;
+            for (auto& ent : v) {
+                const uint32_t e = ent.second, k = (uint32_t)il * NEXP + e;
+                if (pool_map.size() >= pool_cap) break;
+                if (pool_map.count(k)) continue;
+                const uint32_t slot = (uint32_t)pool_map.size();
+                std::memcpy((uint8_t*)pool_g.ptr + (size_t)slot * pool_ebg, (const uint8_t*)shard_base[tg->shard] + tg->file_off + (size_t)e * ebg, ebg);
+                std::memcpy((uint8_t*)pool_u.ptr + (size_t)slot * pool_ebu, (const uint8_t*)shard_base[tu->shard] + tu->file_off + (size_t)e * ebu, ebu);
+                std::memcpy((uint8_t*)pool_dn.ptr + (size_t)slot * pool_ebd, (const uint8_t*)shard_base[td->shard] + td->file_off + (size_t)e * ebd, ebd);
+                pool_map[k] = {slot, pool_lru.insert(pool_lru.begin(), k)};   // front = MRU, survives longest
+                ++staged;
+            }
+        }
+        std::fprintf(stderr, "hot: preloaded %u experts (%u per layer max) into %zu/%zu slots\n",
+                     staged, keep, pool_map.size(), pool_cap);
     }
 }
 int Runner::step_impl(int32_t tok) {
