@@ -1904,6 +1904,9 @@ int Runner::prefill(const int32_t* toks, int M_) {
                         if (!faki.bytes) {  // leg212 DIAG: zeroed KV-index buffer (rows -> 0).
                             // We were aliasing pf_attnout here = arbitrary floats read as indices.
                             faki = ctx.alloc((size_t)M * 4 + 65536); memset(faki.as<void>(), 0, faki.bytes); }
+                        fprintf(stderr, "fa_up: M=%u o=%zu bytes need=%zu nn=%zu q=%zu k=%zu m=%zu\n",
+                                M, (size_t)pf_attnout.bytes, (size_t)M*NH*HD*4, (size_t)NH*HD*4,
+                                (size_t)pf_qq.bytes, (size_t)kcache[il].bytes, (size_t)pf_famask.bytes);
                         vk::Dispatch u; u.p = &pipe["fa_up"];
                         u.args = {vk::Arg::B(pf_qq), vk::Arg::B(kcache[il]), vk::Arg::B(vcache[il]), vk::Arg::B(pf_famask),
                                   vk::Arg::B(pf_qq), vk::Arg::B(pf_attnout), vk::Arg::B(pf_famask), vk::Arg::B(faki),
