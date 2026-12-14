@@ -79,6 +79,10 @@ struct Constants {
 struct Arg {
     const Buffer* buf = nullptr;
     size_t off = 0;
+    // leg239: hazard metadata for barrier elision. size==0 or rw==0 means "unknown" and falls back to
+    // conservative buffer-identity hazard checking. rw bits: 1=read, 2=write.
+    uint64_t size = 0;
+    uint8_t rw = 0;
     // bind -1: next declared descriptor binding in ascending order (args are
     // listed in Metal [[buffer(n)]] order, skipping unused indices).
     // bind >=0: pin this arg to that descriptor binding.

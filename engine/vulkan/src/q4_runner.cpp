@@ -125,6 +125,12 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
         d.args = {vk::Arg::B(W, woff), vk::Arg::B(xq_scratch), vk::Arg::B(xs_scratch), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
     } else
     d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
+    {   // leg239: hazard metadata. W and X are read-only (read vs read never conflicts), Y is the only writer,
+        // so its range is what decides whether this dispatch may overlap its neighbour.
+        d.args[0].rw = 1; d.args[1].rw = 1;
+        d.args[2].rw = 2;   // range left 0: some kernels write more than rows*4, so sizes must not be trusted
+                            // until each one is verified (leg239 measured a seq divergence with sizes on).
+    }
     if (type == 8 || type == 12) d.args.push_back(vk::Arg::V(scale));   // leg221: q4k_mv has out_scale too; dropping it made every Q4_K down-projection hc times too large
     if (type == 0) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // f32 xstride/ystride (decode M=1)
     if (type == 30) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); d.args.push_back(vk::Arg::V(scale)); }  // leg174: bf16 xstride/ystride/scale (decode M=1)

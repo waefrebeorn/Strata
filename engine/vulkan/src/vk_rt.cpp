@@ -3140,6 +3140,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
     std::vector<char> seen;
     std::string key;
 
+    std::vector<const Dispatch*> nb_pend;   // leg239b: dispatches since the last emitted barrier
     const auto rec_t0 = std::chrono::steady_clock::now();   // leg227: host cost of recording
     for (size_t k = 0; k < count; ++k) {
         const Dispatch& d = ds[k];
@@ -3156,23 +3157,27 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
         // leg238: conservative hazard check. Vulkan needs a barrier only when this dispatch reads or writes a
         // buffer the previous one touched (docs/research/DEFERRED-BARRIERS.md, NVIDIA Vulkanised: 12 syncs out
         // of 35 nodes). No sizes here, so a shared buffer handle counts as a hazard - coarse, therefore safe.
+        // leg239b: the barrier at k protects against EVERY dispatch since the last one, so eliding it is only safe
+        // if this dispatch conflicts with none of them (NVIDIA Vulkanised: unsynced_nodes_read/written lists).
+        // Comparing only ds[k-1] was wrong and diverged at token 12; the pending list is the algorithm.
         bool nb_haz = true;
-        if (nb_auto && k) {
+        if (nb_auto && !nb_pend.empty()) {
             nb_haz = false;
-            for (const auto& a_ : d.args) {
-                for (int e_ = -1; e_ < a_.n_bufs && !nb_haz; ++e_) {
-                    const Buffer* ab = e_ < 0 ? a_.buf : a_.extra[e_];
-                    if (!ab) continue;
-                    for (const auto& b_ : ds[k - 1].args)
-                        for (int f_ = -1; f_ < b_.n_bufs; ++f_) {
-                            const Buffer* bb = f_ < 0 ? b_.buf : b_.extra[f_];
-                            if (bb == ab) { nb_haz = true; break; }
-                        }
+            for (const Dispatch* pv : nb_pend) {
+                for (const auto& a_ : d.args) {
+                    if (!a_.buf) continue;
+                    for (const auto& b_ : pv->args) {
+                        if (b_.buf != a_.buf) continue;
+                        if (a_.rw == 1 && b_.rw == 1) continue;         // read/read: never a hazard
+                        if (!a_.rw || !b_.rw) { nb_haz = true; break; } // unknown roles: conservative
+                        nb_haz = true; break;                           // at least one writes: no range info yet
+                    }
                     if (nb_haz) break;
                 }
                 if (nb_haz) break;
             }
         }
+        if (nb_auto) { if (nb_haz) nb_pend.clear(); nb_pend.push_back(&d); }
         if (d.barrier && k && !nobar && nb_haz) {   // leg231: Q4NOBAR measures the cost of the per-dispatch barrier
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
