@@ -799,7 +799,7 @@ void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time;
 int Runner::step_impl(int32_t tok) {
     ensure_pool();  // leg199
     static const uint32_t hot_cal = std::getenv("Q4HOT_CAL") ? (uint32_t)std::atoi(std::getenv("Q4HOT_CAL")) : 16u;
-    if (hot_auto && pos == hot_cal) {   // leg234: N tokens of live counts, then make the hot set resident
+    if (hot_auto && hot_cal && pos >= hot_cal && pos % hot_cal == 0u) {   // leg235: recalibrate periodically - protection is just list moves
         std::unordered_map<uint32_t, uint32_t> cnt;
         for (size_t i = 0; i < hot_cnt.size(); ++i) if (hot_cnt[i]) cnt[(uint32_t)i] = hot_cnt[i];
         const char* kp = std::getenv("Q4HOT_KEEP");
