@@ -183,6 +183,7 @@ void Runner::hc_mix(const std::string& norm, const std::string& down, const std:
 
 bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string* err) {
     nlay = nlay_;
+    mtp_on = std::getenv("Q4MTP") != nullptr;   // leg216: load blk.<nlay> (MTP draft block)
     if (!model.load(shards, err)) return false;
     for (auto& p : shards) {
         int fd = ::open(p.c_str(), O_RDONLY);
@@ -455,7 +456,10 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         if (t.name == "per_layer_token_embd.weight") continue;
         if (t.name == "token_embd.weight" && !std::getenv("Q4EMBD_DEV") && !graph_mode) { emb_staged = true; continue; }  // leg204: staged rows from mmap (leg206: graph mode needs device-resident table - idbuf-indexed embed inside the tape)
         const int ilayer = t.name.rfind("blk.", 0) == 0 ? std::atoi(t.name.c_str() + 4) : -1;
-        if (ilayer >= nlay) continue;
+        // leg216: Q4MTP=1 also residents blk.<nlay> - the MTP/draft block. It is a full attention
+        // layer plus the nextn head (eh_proj, enorm, hnorm, hc_head_*), ~25 MB, and without it the
+        // engine has no draft head at all (measured: every blk.40 tensor read "absent 0 B").
+        if (ilayer >= nlay && !(mtp_on && ilayer == nlay)) continue;
         const bool cm2up = cm2_on && pack_segs.count(t.name) &&  // leg176: hc_up pack tensors keep ONE F16 copy (decode f16_mv, prefill cm2); BF16 original dropped (extra device copies spill pf staging to PCIe heap -- measured 114 vs 403 tok/s)
             (t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, "hc_attn_up.weight") == 0 ||
              t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, "hc_ffn_up.weight") == 0 ||

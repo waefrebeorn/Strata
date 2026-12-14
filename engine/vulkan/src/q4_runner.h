@@ -42,6 +42,7 @@ struct Runner {
     vk::Buffer xq_scratch, xs_scratch;  // leg147 activation quantize scratch
     std::unordered_map<std::string, vk::Pipeline> pipe;
     int nlay = 40;
+    bool mtp_on = false;   // leg216: blk.<nlay> (MTP draft block) is resident
     uint32_t pos = 0;
     uint32_t cap = 4096;  // KV cache capacity (attn layers)
 
