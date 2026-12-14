@@ -769,11 +769,16 @@ int Runner::step_impl(int32_t tok) {
         }  // leg163 non-graph
     }
 
-    const int nl_dec = nlay + (mtp_on && std::getenv("Q4MTP_RUNLAYER") ? 1 : 0);   // leg217: the draft block runs as layer <nlay>
+    vk::Buffer trunk_streams = streams;   // leg220: the draft block runs on its own stream buffer
+    const int nl_dec = nlay + (mtp_on && std::getenv("Q4MTP_DRAFT") ? 1 : 0);   // leg220: draft block enabled by Q4MTP_DRAFT
     for (int il = 0; il < nl_dec; ++il) {
         cur_seg = il < nlay ? "dense" : "mtp";
         // leg217: blk.<nlay> (the MTP block) is a FULL ATTENTION layer, not GDN - il%4==3 would put it
         // on the GDN path and ask for attn_qkv_gate/ssm_* that the draft block does not have.
+        if (mtp_on && il == nlay) {   // leg220: the draft block consumes eh_proj(trunk state), not the trunk streams
+            if (!mtp_in_build(tok)) { std::fprintf(stderr, "mtp: input build failed\n"); return -1; }
+            streams = mtp_z;
+        }
         const bool is_attn = (il % 4 == 3) || (mtp_on && il == nlay);
         if (il == 1 && !std::getenv("Q4RUN_NOPLE")) {
             // PLE (CPU-tool semantics: empty predecessor history)
@@ -1340,6 +1345,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
     }
 
     cur_seg = "tail";
+    streams = trunk_streams;   // leg220: the trunk's own head must read the TRUNK state (draft ran on mtp_z)
     flushsync();  // caller reads streams / argmax after step()
     ++pos;
     if (std::getenv("Q4RUN_PROFILE") && pos % 8 == 0) {
@@ -1383,6 +1389,26 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
         d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
         d.grid[0] = 1; d.tg[0] = 256; run1(d); }
     flushsync();  // argmax result read below
+    const int trunk_nxt = (int)outidx.as<uint32_t>()[0];
+    if (mtp_on && std::getenv("Q4MTP_DRAFT")) {   // leg220: draft head from the block output
+        streams = mtp_z;   // the draft block wrote here (layer <nlay> ran on mtp_z); head must read it
+        hc_mix(blk(nlay, "nextn.hc_head_norm.weight"), blk(nlay, "nextn.hc_head_down.weight"),
+               blk(nlay, "nextn.hc_head_up.weight"), true);
+        { vk::Dispatch d; d.p = &pipe[q5k_pk ? "q5k_logits_pk" : "q5k_logits"];
+          d.args = {vk::Arg::B(DWd("output.weight", 13)), vk::Arg::B(mixed), vk::Arg::B(pval), vk::Arg::B(pidx),
+                    vk::Arg::V(NE), vk::Arg::V(ROWS)};
+          d.grid[0] = tiles; d.tg[0] = 256; run1(d); }
+        { vk::Dispatch d; d.p = &pipe["argmax_reduce"];
+          d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
+          d.grid[0] = 1; d.tg[0] = 256; run1(d); }
+        flushsync();
+        const int draft_nxt = (int)outidx.as<uint32_t>()[0];
+        std::fprintf(stderr, "mtp draft: trunk=%d draft=%d %s\n", trunk_nxt, draft_nxt,
+                     draft_nxt == trunk_nxt ? "MATCH" : "miss");
+        outidx.as<uint32_t>()[0] = (uint32_t)trunk_nxt;   // caller must still see the trunk answer
+        outval.as<float>()[0] = (float)trunk_nxt;
+        streams = trunk_streams;
+    }
     return (int)outidx.as<uint32_t>()[0];
 }
 
