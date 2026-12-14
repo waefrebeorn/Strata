@@ -247,7 +247,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     for (auto* n : names) { if (std::string(n) != "fa_cm2") pipe[n] = ctx.pipeline(lib, n); }  // leg203: fa_cm2 created below with spec constants (default Br=1 FPEs driver nvvm)
     {   vk::Constants fac;  // leg203 fa_cm2 specs {WGS,Br,Bc,HSK,HSV,Clamp,D_split}: ggml coopmat2 tuning (HD>=256 -> Bc=32)
         const uint32_t fa_br = 64, fa_bc = std::getenv("FA_BC") ? (uint32_t)atoi(std::getenv("FA_BC")) : (HD >= 256 ? 32 : 64);
-        fac.u(0, 128); fac.u(1, fa_br); fac.u(2, fa_bc); fac.u(3, HD); fac.u(4, HD); fac.u(5, 0); fac.u(6, 8);  // leg203: FA_BC env kept for sweep
+        fac.u(0, 128); fac.u(1, fa_br); fac.u(2, fa_bc); fac.u(3, HD); fac.u(4, HD); fac.u(5, getenv("FA_CLAMP") ? (uint32_t)atoi(getenv("FA_CLAMP")) : 0u); fac.u(6, 8);  // leg203: FA_BC env kept for sweep
         pipe["fa_cm2"] = ctx.pipeline(lib, "fa_cm2", fac); }
     cm2_lib = lib; cm2_on = !std::getenv("Q4CM2");  // leg176
 
