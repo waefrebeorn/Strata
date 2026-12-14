@@ -3137,6 +3137,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
     std::vector<char> seen;
     std::string key;
 
+    const auto rec_t0 = std::chrono::steady_clock::now();   // leg227: host cost of recording
     for (size_t k = 0; k < count; ++k) {
         const Dispatch& d = ds[k];
         if (!d.p || !d.p->handle)
@@ -3308,6 +3309,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
         if (time_graph)
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, qpool,
                                 (uint32_t)k + 1);
+    }
+
+    if (std::getenv("Q4RUN_PROFILE")) {
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - rec_t0).count();
+        std::fprintf(stderr, "rec_host: %.2f ms over %zu disp = %.2f us/disp\n", us / 1e3, count, us / (double)count);
     }
     vkEndCommandBuffer(cb);
     rec.cb = cb;
