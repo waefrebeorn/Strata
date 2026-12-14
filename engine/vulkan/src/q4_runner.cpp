@@ -249,6 +249,19 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         const uint32_t fa_br = 64, fa_bc = std::getenv("FA_BC") ? (uint32_t)atoi(std::getenv("FA_BC")) : (HD >= 256 ? 32 : 64);
         fac.u(0, 128); fac.u(1, fa_br); fac.u(2, fa_bc); fac.u(3, HD); fac.u(4, HD); fac.u(5, getenv("FA_CLAMP") ? (uint32_t)atoi(getenv("FA_CLAMP")) : 0u); fac.u(6, 8);  // leg203: FA_BC env kept for sweep
         pipe["fa_cm2"] = ctx.pipeline(lib, "fa_cm2", fac); }
+    if (std::getenv("Q4FA_UPSTREAM")) {  // leg212: load the ported upstream shader so its
+        // 18 spec constants are validated at pipeline creation (loud failure, not silent).
+        // Not dispatched yet - see the port template at the fa_cm2 dispatch site.
+        vk::Constants fac18;
+        const uint32_t sub = 32u;  // device subgroup size (queried: subgroupSizeControl=1)
+        fac18.u(0, 128); fac18.u(1, 64); fac18.u(2, HD >= 256 ? 32u : 64u);
+        fac18.u(3, HD); fac18.u(4, HD); fac18.u(5, 0); fac18.u(6, 16); fac18.u(7, 1);
+        fac18.u(8, sub); fac18.u(9, 0); fac18.u(10, 0); fac18.u(11, 0);
+        fac18.u(12, 0); fac18.u(13, 0);          // FaTypeK/V = 0 (F32)
+        fac18.u(14, 4); fac18.u(15, 4);          // block bytes: 4 for our f32 KV, NOT 2
+        fac18.u(16, 0); fac18.u(17, 1);          // BiasBins off, GQA_TOK=1
+        pipe["fa_cm2"] = ctx.pipeline(lib, "fa_up", fac18);
+        fprintf(stderr, "runner: Q4FA_UPSTREAM loaded (18 spec constants accepted)\n"); }
     cm2_lib = lib; cm2_on = !std::getenv("Q4CM2");  // leg176
 
     auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
