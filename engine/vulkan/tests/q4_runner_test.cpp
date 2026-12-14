@@ -73,7 +73,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         std::vector<int32_t> gtoks((size_t)M);
-        for (int i = 0; i < M; ++i) gtoks[i] = 310 + (i * 37) % 1000;
+        const int gseed = getenv("Q4PF_SEED") ? std::atoi(getenv("Q4PF_SEED")) : 0;   // vary the stream to tell content-driven spikes from index-driven ones
+        for (int i = 0; i < M; ++i) gtoks[i] = (310 + gseed + (i * 37) % 1000) % 1000;
         if (M > 8) toks = gtoks.data();   // Q4PF_M runs use the same synthetic stream
         std::vector<float> snap((size_t)M * HID);
         std::vector<int> dec_arg;
