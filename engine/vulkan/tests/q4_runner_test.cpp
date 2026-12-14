@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
         int nxt = r.step(310);
         std::fprintf(stderr, "full40: token 310 -> argmax %d (want 279)\n", nxt);
         if (nxt != 279) ++bad;
-        const int NT = 32;
+        const int NT = std::getenv("Q4DEC_N") ? std::atoi(std::getenv("Q4DEC_N")) : 32;
         auto t0 = std::chrono::steady_clock::now();
         int cur = nxt;
         for (int i = 1; i < NT; ++i) { cur = r.step(cur); if (std::getenv("Q4DBGTOK")) std::fprintf(stderr, "dbgfull i=%d cur=%d streams0=%g\n", i, cur, r.streams_ptr()[0]); }

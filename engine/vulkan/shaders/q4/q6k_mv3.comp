@@ -1,0 +1,110 @@
+// q6k_mv3.comp - leg207 Q6_K GEMV, llama.cpp-shape rewrite (M=1 decode).
+//
+// Structure follows ggml's mul_mat_vec_q6_k.comp (jeffbolznv's load/depack
+// rework): 16 threads cooperate on one 256-element super-block, the workgroup
+// is 8 such groups (128 threads) covering ONE row with blocks strided across
+// groups, so 8 blocks of the row are in flight per workgroup instead of one
+// block per warp serialised along K. ql/qh are moved as packed 32-bit words
+// (0x0F0F0F0F/0x03030303 style masking) rather than per-byte extraction, x is
+// read as vec4, and the 16 scales of a block are staged through shared memory
+// once per block instead of re-read by every thread.
+//
+// Row/scale/sum mapping is ggml's dequantize_row_q6_K:
+//   q0 -> elem l0..l0+3        sc[is+0]
+//   q1 -> elem l0+32..l0+35    sc[is+2]
+//   q2 -> elem l0+64..l0+67    sc[is+4]
+//   q3 -> elem l0+96..l0+99    sc[is+6]
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
+
+const uint GROUPS = 8u;      // 16-thread groups per workgroup
+const uint BLK_BYTES = 210u;
+
+uint get32(uint byteoff) {   // 32-bit load at an arbitrary byte offset
+    const uint wi = byteoff >> 2u;
+    const uint sh = (byteoff & 3u) * 8u;
+    if (sh == 0u) return w[wi];
+    return (w[wi] >> sh) | (w[wi + 1u] << (32u - sh));
+}
+float half_at(uint byte_idx) {
+    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
+    return unpackHalf2x16(word).x;
+}
+vec4 unp8(uint v) {
+    return vec4(float(v & 0xFFu), float((v >> 8u) & 0xFFu),
+                float((v >> 16u) & 0xFFu), float(v >> 24u));
+}
+
+shared float scc[2][GROUPS][16];
+shared float part[4];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint g = tid >> 4u;             // group 0..7
+    const uint itid = tid & 15u;          // thread within group
+    const uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+
+    const uint nb = pc.n_in / 256u;
+    const uint base = row * nb * BLK_BYTES;
+
+    const uint v_im = itid >> 3u;         // 0 or 1 -> 128-element half
+    const uint v_in = itid & 7u;          // 0..7
+    const uint l0 = 4u * v_in;            // 0,4,...,28
+    const uint is = 8u * v_im + v_in / 4u;   // scale base: half's 8 scales + l-group
+    const uint ql_off = 64u * v_im + l0;
+    const uint qh_off = 128u + 32u * v_im + l0;
+    const uint sc_byte = 192u + itid;   // this thread's own int8 scale byte of the block
+    const uint y_off = 128u * v_im + l0;
+
+    float temp = 0.0;
+    uint csel = 0u;
+    for (uint i = g; i < nb; i += GROUPS) {
+        const uint blk = base + i * BLK_BYTES;
+        csel ^= 1u;
+        const uint sb = get32(blk + sc_byte) & 0xFFu;   // int8 scale, sign-extend
+        scc[csel][g][itid] = sb >= 128u ? float(int(sb) - 256) : float(sb);
+        barrier();
+
+        const uint qlw = get32(blk + ql_off);
+        const uint qlw32 = get32(blk + ql_off + 32u);
+        const uint qhw = get32(blk + qh_off);
+
+        const vec4 q0 = unp8((qlw & 0x0F0F0F0Fu) | ((qhw & 0x03030303u) << 4u)) - 32.0;
+        const vec4 q1 = unp8((qlw32 & 0x0F0F0F0Fu) | ((qhw & 0x0C0C0C0Cu) << 2u)) - 32.0;
+        const vec4 q2 = unp8(((qlw >> 4u) & 0x0F0F0F0Fu) | (qhw & 0x30303030u)) - 32.0;
+        const vec4 q3 = unp8(((qlw32 >> 4u) & 0x0F0F0F0Fu) | ((qhw & 0xC0C0C0C0u) >> 2u)) - 32.0;
+
+        const uint yb = i * 256u + y_off;
+        const vec4 by0 = vec4(x[yb], x[yb + 1u], x[yb + 2u], x[yb + 3u]);
+        const vec4 by32 = vec4(x[yb + 32u], x[yb + 33u], x[yb + 34u], x[yb + 35u]);
+        const vec4 by64 = vec4(x[yb + 64u], x[yb + 65u], x[yb + 66u], x[yb + 67u]);
+        const vec4 by96 = vec4(x[yb + 96u], x[yb + 97u], x[yb + 98u], x[yb + 99u]);
+
+        const float s0 = scc[csel][g][is];
+        const float s2 = scc[csel][g][is + 2u];
+        const float s4 = scc[csel][g][is + 4u];
+        const float s6 = scc[csel][g][is + 6u];
+        const float d = half_at(blk + 208u);
+
+        const float sum = dot(q0, by0) * s0 + dot(q1, by32) * s2 +
+                          dot(q2, by64) * s4 + dot(q3, by96) * s6;
+        temp = fma(d, sum, temp);   // csel toggles, so the next write targets the other buffer
+    }
+
+    const float sub = subgroupAdd(temp);
+    if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = sub;
+    barrier();
+    if (tid == 0u) {
+        float t = part[0] + part[1] + part[2] + part[3];
+        y[row] = t;
+    }
+}

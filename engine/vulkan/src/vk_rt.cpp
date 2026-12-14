@@ -3111,7 +3111,9 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
     // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
     // plus a COMPUTE_SHADER stamp after each; durations attribute to the
     // pipeline name after the fence.
-    const bool time_graph = std::getenv("STRATA_VK_TIME_GRAPH") != nullptr;
+    // STRATA_VK_TIME_TAPE: same per-dispatch attribution for one-shot tapes (decode profiling).
+    const bool time_graph = std::getenv("STRATA_VK_TIME_GRAPH") != nullptr ||
+                            std::getenv("STRATA_VK_TIME_TAPE") != nullptr;
     VkQueryPool qpool = VK_NULL_HANDLE;
     if (time_graph) {
         VkQueryPoolCreateInfo qpi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
