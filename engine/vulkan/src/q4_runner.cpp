@@ -436,7 +436,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     for (auto& t : model.tensors) {
         if (is_expert3d(t.name)) continue;
         if (t.name == "per_layer_token_embd.weight") continue;
-        if (t.name == "token_embd.weight" && !std::getenv("Q4EMBD_DEV")) { emb_staged = true; continue; }  // leg204: staged rows from mmap
+        if (t.name == "token_embd.weight" && !std::getenv("Q4EMBD_DEV") && !graph_mode) { emb_staged = true; continue; }  // leg204: staged rows from mmap (leg206: graph mode needs device-resident table - idbuf-indexed embed inside the tape)
         const int ilayer = t.name.rfind("blk.", 0) == 0 ? std::atoi(t.name.c_str() + 4) : -1;
         if (ilayer >= nlay) continue;
         const bool cm2up = cm2_on && pack_segs.count(t.name) &&  // leg176: hc_up pack tensors keep ONE F16 copy (decode f16_mv, prefill cm2); BF16 original dropped (extra device copies spill pf staging to PCIe heap -- measured 114 vs 403 tok/s)
@@ -624,7 +624,7 @@ int Runner::step_impl(int32_t tok) {
         const q4gguf::Tensor* te = T("token_embd.weight");
         const uint32_t emb_rowb = (uint32_t)(te->nbytes / te->dims[1]);
         vk::Dispatch d;
-        if (emb_staged) {  // leg204: stage this token's row from mmap
+        if (emb_staged && !graph_mode) {  // leg204: stage this token's row from mmap (graph_mode: idbuf-indexed device embed below; host memcpy would bake record-time token into the tape)
             if (!emb_row_st.bytes) emb_row_st = ctx.alloc(emb_rowb);
             std::memcpy(emb_row_st.as<void>(), shard_base[te->shard] + te->file_off + (size_t)tok * emb_rowb, emb_rowb);
             d.p = &pipe["iq4nl_embed_st"];
