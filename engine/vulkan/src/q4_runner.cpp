@@ -770,6 +770,9 @@ int Runner::step_impl(int32_t tok) {
     }
 
     vk::Buffer trunk_streams = streams;   // leg220: the draft block runs on its own stream buffer
+    // leg222 FALSIFIED: forcing the draft block to pos 0 (to give it a clean single-entry KV) dropped acceptance
+    // from 6/8 to 0/16 and brought back the 220 attractor. The block needs the REAL position; its accumulating KV
+    // is not the defect I assumed it was. Kept as a comment so the idea is not re-tried a third time.
     // Q4MTP_SKIPBLOCK=1: A/B against the C oracle's IN2_Q4_SKIP_BLOCK. Head on the block INPUT, no block.
     // Same D, so agreement here isolates the fault to the block; disagreement puts it in the head.
     const bool mtp_skipblk = std::getenv("Q4MTP_SKIPBLOCK") != nullptr;
