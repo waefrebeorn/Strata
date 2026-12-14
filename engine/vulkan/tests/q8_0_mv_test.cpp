@@ -151,6 +151,34 @@ int main() {
         std::fprintf(stderr, "shape: rows=%u n_in=%u wgs=%u %.4fms  %.1f GB/s\n",
                      sr, n_in, (sr + 7) / 8, st * 1e3, sg / st);
     }
+    // Cold (DRAM-resident) sweep: cycle through distinct weight slices so the
+    // same bytes are not served twice from L2. This is what decode actually
+    // sees - the row of weights is read once per token, never re-used.
+    {
+        const uint32_t slices = 40u, srows = 512u;
+        const size_t per = (size_t)srows * nb * 34;
+        vk::Buffer big = ctx.alloc_device(per * slices);
+        if (big.ptr) std::memset(big.ptr, 0x33, per * slices);
+        else { std::vector<uint8_t> blob(per * slices, 0x33); ctx.transfer({vk::Context::write(big, 0, blob.data(), blob.size())}); }
+        std::vector<vk::Dispatch> cold;
+        for (uint32_t i = 0; i < slices * 2u; ++i) {
+            vk::Dispatch sd = d;
+            sd.args.clear();
+            sd.args.push_back(vk::Arg::B(big, (i % slices) * per));
+            sd.args.push_back(vk::Arg::B(bx));
+            sd.args.push_back(vk::Arg::B(ty));
+            sd.args.push_back(vk::Arg::V(n_in));
+            sd.args.push_back(vk::Arg::V(srows));
+            sd.args.push_back(vk::Arg::V(1.0f));
+            sd.grid[0] = (srows + 7) / 8;
+            cold.push_back(sd);
+        }
+        const double ct = ctx.run_graph(cold) / (double)cold.size();
+        const double cg = (double)per / (1024.0 * 1024 * 1024);
+        std::fprintf(stderr, "cold: rows=%u slice=%.2fMiB slices=%u %.3fms/dispatch  %.1f GB/s\n",
+                     srows, per / 1048576.0, slices, ct * 1e3, cg / ct);
+        ctx.free(big);
+    }
     std::fprintf(stderr, "PASS q8_0_mv\n");
     return 0;
 }
