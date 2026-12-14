@@ -3130,6 +3130,8 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
     // A long run of distinct bindings; never while another tape holds sets from these pools.
     if (i.dset_cache.size() >= kMaxCachedSets && !i.tapes_in_flight) drop_dset_cache(i);
     static const bool dbg = getenv("VK_RT_DEBUG") != nullptr, filltest = getenv("VK_RT_FILLTEST") != nullptr;
+    static const bool nobar = getenv("Q4NOBAR") != nullptr;   // leg231: measurement only
+    (void)nobar;
     // Per-dispatch scratch, reused across dispatches so a tape allocates nothing per dispatch.
     std::vector<VkWriteDescriptorSet> wrs;
     std::vector<VkDescriptorBufferInfo> infos;
@@ -3150,7 +3152,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t 
                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
         }
         PipelineImpl* p = (PipelineImpl*)d.p->handle;
-        if (d.barrier && k) {
+        if (d.barrier && k && !nobar) {   // leg231: Q4NOBAR measures the cost of the per-dispatch barrier
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
