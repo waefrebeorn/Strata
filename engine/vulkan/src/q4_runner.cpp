@@ -1834,6 +1834,41 @@ int Runner::prefill(const int32_t* toks, int M_) {
                         for (uint32_t t = 0; t < M; ++t) for (uint32_t j = 0; j < fa_kv; ++j) mp[(size_t)t * fa_kv + j] = (j <= pos0 + t) ? (uint16_t)0 : (uint16_t)0xfc00;
                         pf_famask_kv = (int)fa_kv;
                     }
+                    // ---- leg212 PORT TEMPLATE: fa_up (upstream flash_attn_cm2) ----
+                    // Built by tools/build_fa_upstream.sh into shaders/q4/upstream/fa_up.spv
+                    // (656 lines, 58600 B, from pinned ggml c17655bce). NOT wired yet;
+                    // Q4FA_UPSTREAM=1 is reserved for it. Spec + push contract taken off
+                    // the shader itself, not the C++ struct:
+                    //
+                    // Spec constants (18; eleven do not exist in the fa_cm2 pipeline):
+                    //   0 WorkGroupSize=128  1 Br=64  2 Bc=(HD>=256?32:64)  3 HSK=HD
+                    //   4 HSV=HD  5 Clamp=0  6 D_split=16  7 row_split=1
+                    //   8 SubGroupSize=<device subgroup, 32 here>  9 SHMEM_STAGING=0
+                    //  10 Flags=0  11 LIMIT_OCCUPANCY_SHMEM=0
+                    //  12 FaTypeK=0 (F32)  13 FaTypeV=0 (F32)
+                    //  14 FaBlockBytesK=4  15 FaBlockBytesV=4   <-- shader default is 2
+                    //      (f16 KV); ours is f32 KV, so 2 would mis-decode every element
+                    //  16 BiasBins=0  17 GQA_TOK=1
+                    //
+                    // Push: 33 uint32/float in THIS order (flash_attn_base.glsl:47-78).
+                    // Names differ from the host struct on purpose - do not "align" them:
+                    //   N, KV,
+                    //   ne1, ne2, ne3,            // heads, tokens, batch  (our: NH, M, 1)
+                    //   neq2, n_kv_cache,         // q-heads-token count, K head count
+                    //   nek2, nek3, nev2, nev3,   // K/V dims
+                    //   nem1, nem2, nem3,         // mask dims (our: M, 1, 1)
+                    //   nb01, nb02, nb03,         // Q strides  (our: NH*HD, HD*4, 0)
+                    //   nb11, nb12, nb13,         // K strides  (our: NKV*HD/4, HD*4, 0)
+                    //   nb21, nb22, nb23,         // V strides  (same as K)
+                    //   scale, max_bias, logit_softcap,
+                    //   mask_n_head_log2, m0, m1,
+                    //   gqa_ratio, split_kv, k_num
+                    //
+                    // Bindings: 8 (Q, K, V, mask, S, O=OV4, MO, KI) - ours passes 6, so a
+                    // mismatch here fails at pipeline creation (loud, not silent).
+                    // Gate before default: Q4FA_UPSTREAM=1 with {63,64,65,128,1024} all at
+                    // 6.7e-06. Until then Q4FA_OFF=1 (780.6 tok/s) is the correct path.
+                    // -------------------------------------------------------------------
                     const uint32_t fa_br = 64;
                     const uint32_t nh_pow2 = 1u << (31u - (uint32_t)__builtin_clz(NH));
                     vk::Dispatch d; d.p = &pipe["fa_cm2"];
