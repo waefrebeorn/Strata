@@ -230,7 +230,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         if (std::getenv("Q4FADVISE_DBG")) std::fprintf(stderr, "fadvise block: %.3fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - adv_t0).count());
     }
     ctx.kernel_dir = "shaders/q4";
-    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q6k_mv3.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "mk_gdn.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
+    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q6k_mv3.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "mk_gdn.comp", "q4k_mv_q.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
                            "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp", "iq4nl_embed_st.comp",
                            "q5k_logits.comp", "q5k_logits_pk.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
@@ -238,7 +238,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "qsa_split.comp", "qsa_attn.comp", "qsa_gate.comp", "fa_cm2.comp", "fa_up.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",  // leg203 fa_cm2+qsa_gate
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
                            "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
-    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "mk_gdn", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
+    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "mk_gdn", "q4k_mv_q", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "iq4nl_embed_st", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2", "fa_up",  // leg203 + leg212
@@ -810,7 +810,43 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 d.grid[0] = mkn; d.grid[1] = 1; d.grid[2] = 1; d.tg[0] = 128; run1(d);
                 gemv_d(DWd(blk(il, "ssm_out.weight"), to->type), ybuf, block, to->type, VD, NE);
             } else {
-            gemv_d(DWd(blk(il, "attn_qkv_gate.weight"), tq->type), mixed, qkvz, tq->type, NE, CONVD + VD);
+            // leg213: the two GDN projections read the SAME activation and write disjoint outputs, so
+            // one queue-driven dispatch (q4k_mv_q) replaces two grid dispatches with a barrier between
+            // them. q4k_q_test: 4 dispatches 0.060 ms vs 1 dispatch 0.016 ms, bit-identical, across 2
+            // weight buffers and 2 output buffers (Q4QFUSE=1; default path untouched).
+            bool qfused = false;
+            if (std::getenv("Q4QFUSE_DBG")) {
+                static bool q_dbg = false;
+                if (!q_dbg) { std::fprintf(stderr, "q4fuse dbg: layer %u qkv_gate type=%u beta_alpha type=%u ssm_out type=%u\n", il, tq->type, tb->type, to->type); q_dbg = true; }
+            }
+            if (std::getenv("Q4QFUSE") && tq->type == 12u && tb->type == 12u) {
+                static vk::Buffer qU, qD, qC, qCtl;
+                if (!qU.handle) { qU = ctx.alloc(8192); qD = ctx.alloc(512); qC = ctx.alloc(64); qCtl = ctx.alloc(16); }
+                const uint32_t nbq = NE / 256u;
+                const uint32_t r0 = CONVD + VD, r1 = 2u * NVH, nq0 = (r0 + 15u) / 16u, nq1 = (r1 + 15u) / 16u;
+                uint32_t* un = qU.as<uint32_t>();
+                for (uint32_t i = 0; i < nq0; ++i) { un[2 * i] = 0u; un[2 * i + 1] = i * 16u; }
+                for (uint32_t i = 0; i < nq1; ++i) { un[2 * (nq0 + i)] = 1u; un[2 * (nq0 + i) + 1] = i * 16u; }
+                uint32_t* de = qD.as<uint32_t>();
+                de[0] = 0u; de[1] = 0u; de[2] = 0u; de[3] = 0u; de[4] = r0; de[5] = nbq;    // qkv_gate -> qkvz
+                de[6] = 1u; de[7] = 0u; de[8] = 1u; de[9] = 0u; de[10] = r1; de[11] = nbq;   // beta_alpha -> ba
+                uint32_t* cc = qC.as<uint32_t>();
+                cc[0] = 0u; cc[1] = 0u; cc[2] = 0u; cc[3] = 0u;
+                vk::Buffer wbs[2] = {DWd(blk(il, "attn_qkv_gate.weight"), tq->type),
+                                     DWd(blk(il, "ssm_beta_alpha.weight"), tb->type)};
+                vk::Buffer ybs[2] = {qkvz, ba};
+                auto Bb = [](vk::Buffer& b, int bind) { vk::Arg a = vk::Arg::B(b); a.bind = bind; return a; };
+                vk::Dispatch dq; dq.p = &pipe["q4k_mv_q"];
+                dq.args = {Bb(wbs[0], 0), Bb(mixed, 1), Bb(qkvz, 2), Bb(qU, 3), Bb(qD, 4), Bb(qC, 5),
+                           vk::Arg::BArr(ybs, 2, 6), Bb(qCtl, 7), vk::Arg::BArr(wbs, 2, 8),
+                           vk::Arg::V(nq0 + nq1), vk::Arg::V(80u), vk::Arg::V(0u), vk::Arg::V(0u)};
+                dq.grid[0] = 80; dq.tg[0] = 256; run1(dq);
+                qfused = true;
+                static bool q_warned = false;
+                if (!q_warned) { std::fprintf(stderr, "q4fuse: engaged (layer %u, types %u/%u, units %u)\n", il, tq->type, tb->type, nq0 + nq1); q_warned = true; }
+            }
+            if (!qfused)
+                gemv_d(DWd(blk(il, "attn_qkv_gate.weight"), tq->type), mixed, qkvz, tq->type, NE, CONVD + VD);
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_conv"];
                 d.args = {vk::Arg::B(qkvz), vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
                           vk::Arg::B(qkv), vk::Arg::B(zbuf), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
@@ -818,7 +854,8 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
                 d.args = {vk::Arg::B(qkvz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u), vk::Arg::V(1u), vk::Arg::V(CONVD + VD)};
                 d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
-            gemv_d(DWd(blk(il, "ssm_beta_alpha.weight"), tb->type), mixed, ba, tb->type, NE, 2 * NVH);
+            if (!qfused)
+                gemv_d(DWd(blk(il, "ssm_beta_alpha.weight"), tb->type), mixed, ba, tb->type, NE, 2 * NVH);
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
                 d.args = {vk::Arg::B(qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS), vk::Arg::V(CONVD)};
                 d.grid[0] = NKH; d.grid[1] = 2; d.tg[0] = DK; run1(d); }

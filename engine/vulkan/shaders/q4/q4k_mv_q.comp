@@ -18,14 +18,15 @@
 
 layout(local_size_x = 256) in;
 
-layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };   // unused when the W array is bound
 layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer UNITS { uint units[]; };  // 2 uints per unit: {matrix, row0}
 layout(set = 0, binding = 4) readonly buffer DESC { uint desc[]; };    // 4 uints per matrix: {w_byte_off, y_row_off, rows, n_blocks}
 layout(set = 0, binding = 5) buffer CTR { uint ctr[]; };               // [0] queue counter, [1] blocks done
 layout(set = 0, binding = 6) buffer YT { float yt[]; } ybuf[4];       // one per output buffer (SIZED array: vk_rt reflection reads OpTypeArray)
-layout(set = 0, binding = 7) readonly buffer CTL { uint ctl[]; };      // [0] = driver workaround flag (unused)
+layout(set = 0, binding = 7) readonly buffer CTL { uint ctl[]; };      // reserved
+layout(set = 0, binding = 8) readonly buffer WT { uvec4 wt4[]; } wbuf[4];  // one per weight buffer (SIZED)
 
 layout(push_constant) uniform PC { uint n_units; uint nblocks; uint pad0; uint pad1; } pc;
 
@@ -64,8 +65,8 @@ void main() {
         barrier();
         if (u >= pc.n_units) break;
         const uint m = units[2u * u], row0 = units[2u * u + 1u];
-        const uint woff_m = desc[5u * m], yoff_m = desc[5u * m + 1u],
-                   rows_m = desc[5u * m + 2u], nb_m = desc[5u * m + 3u], yb_m = desc[5u * m + 4u];
+        const uint wb_m = desc[6u * m], woff_m = desc[6u * m + 1u], yb_m = desc[6u * m + 2u],
+                   yoff_m = desc[6u * m + 3u], rows_m = desc[6u * m + 4u], nb_m = desc[6u * m + 5u];
 
     const uint t = gl_LocalInvocationID.x;
     const uint grp = t >> 4u;
@@ -81,7 +82,7 @@ void main() {
     if (live) {
         for (uint b = 0u; b < nb_m; ++b) {
             const uint blk = base + b * 144u;
-            const uvec4 hv = w4[blk >> 4u];
+            const uvec4 hv = wbuf[nonuniformEXT(wb_m)].wt4[blk >> 4u];
             const uint hw0 = hv.x, hw1 = hv.y, hw2 = hv.z, hw3 = hv.w;
             const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
             const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
@@ -96,7 +97,7 @@ void main() {
             const uint x4 = b * 64u + itid * 4u;
             for (uint k = 0u; k < 4u; ++k) {
                 const uint qb = qwb + k * 4u;
-                const uint w = w4[qb >> 4u][(qb >> 2u) & 3u];
+                const uint w = wbuf[nonuniformEXT(wb_m)].wt4[qb >> 4u][(qb >> 2u) & 3u];
                 const vec4 xa = xv[x4 + k];
                 const vec4 qv = h == 0u
                     ? vec4(float(w & 0xFu), float((w >> 8u) & 0xFu), float((w >> 16u) & 0xFu), float((w >> 24u) & 0xFu))

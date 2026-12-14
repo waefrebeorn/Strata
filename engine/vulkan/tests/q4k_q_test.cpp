@@ -33,6 +33,7 @@ int main() {
     vk::Pipeline pq = ctx.pipeline(lib, "q4k_mv_q");
 
     vk::Buffer W = ctx.alloc(wtot);
+    vk::Buffer Wa = ctx.alloc(wtot), Wb = ctx.alloc(wtot);   // split across two WEIGHT buffers too
     vk::Buffer X = ctx.alloc(n_in * 4);
     // Two output buffers, so the queued path exercises a Y DESCRIPTOR ARRAY (the thing that blocks
     // wiring it into the dense trunk, where matrices write qkvz/ba/block separately).
@@ -44,6 +45,8 @@ int main() {
 
     auto* w = W.as<uint32_t>();
     for (unsigned i = 0; i < wtot / 4; ++i) w[i] = rnd();
+    std::memcpy(Wa.as<uint32_t>(), w, wtot);   // both weight buffers hold the same bytes, so a matrix
+    std::memcpy(Wb.as<uint32_t>(), w, wtot);   // reads the same values whichever buffer it indexes
     auto* x = X.as<float>();
     for (uint32_t i = 0; i < n_in; ++i) x[i] = (float)((int)(rnd() % 2000) - 1000) / 500.0f;
 
@@ -53,10 +56,11 @@ int main() {
         for (uint32_t r = 0; r < rows[m]; r += 16) { un.push_back(m); un.push_back(r); }
     const uint32_t n_units = (uint32_t)un.size() / 2;
     std::memcpy(UN.as<uint32_t>(), un.data(), un.size() * 4);
-    uint32_t* de = DE.as<uint32_t>();   // stride 5: {w_off, y_off, rows, nb, y_buf}
+    uint32_t* de = DE.as<uint32_t>();   // stride 6: {w_buf, w_off, y_buf, y_off, rows, nb}
     for (uint32_t m = 0; m < M; ++m) {
-        de[5 * m + 0] = woff[m]; de[5 * m + 1] = yoff[m];
-        de[5 * m + 2] = rows[m]; de[5 * m + 3] = nb; de[5 * m + 4] = m & 1u;
+        de[6 * m + 0] = m & 1u; de[6 * m + 1] = woff[m];
+        de[6 * m + 2] = m & 1u; de[6 * m + 3] = yoff[m];
+        de[6 * m + 4] = rows[m]; de[6 * m + 5] = nb;
     }
     std::memset(CT.as<uint32_t>(), 0, 64);
 
@@ -74,10 +78,11 @@ int main() {
     vk::Buffer ctl = ctx.alloc(16);
     std::memset(ctl.as<uint32_t>(), 0, 16);
     vk::Buffer ybs[2] = {Y2a, Y2b};
+    vk::Buffer wbs[2] = {Wa, Wb};
     vk::Dispatch q; q.p = &pq;
     auto B = [](vk::Buffer& b, int bind) { vk::Arg a = vk::Arg::B(b); a.bind = bind; return a; };
     q.args = {B(W, 0), B(X, 1), B(Y2a, 2), B(UN, 3), B(DE, 4), B(CT, 5),
-              vk::Arg::BArr(ybs, 2, 6), B(ctl, 7),
+              vk::Arg::BArr(ybs, 2, 6), B(ctl, 7), vk::Arg::BArr(wbs, 2, 8),
               vk::Arg::V(n_units), vk::Arg::V(nblocks), vk::Arg::V(0u), vk::Arg::V(0u)};
     q.grid[0] = nblocks; q.tg[0] = 256;
     const double t_q = ctx.run({q}) * 1e3;
@@ -98,7 +103,7 @@ int main() {
     }
     std::fprintf(stderr, "matrices=%u units=%u rows=%u  ref %.3f ms (4 disp)  queued %.3f ms (1 disp)  speedup %.2fx\n",
                  M, n_units, ytot, t_ref, t_q, t_ref / (t_q > 0 ? t_q : 1e-9));
-    std::fprintf(stderr, "bit-identical: %s (%u/%u differ, 2 output buffers via descriptor array)\n", bad ? "NO" : "YES", bad, checked);
+    std::fprintf(stderr, "bit-identical: %s (%u/%u differ, 2 output + 2 weight buffers via descriptor arrays)\n", bad ? "NO" : "YES", bad, checked);
     std::fprintf(stderr, "queue after: ctr[0]=%u ctr[1]=%u\n", CT.as<uint32_t>()[0], CT.as<uint32_t>()[1]);
     return bad ? 1 : 0;
 }
