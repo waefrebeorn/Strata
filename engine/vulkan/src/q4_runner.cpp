@@ -1905,8 +1905,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
                                   vk::Arg::B(pf_qq), vk::Arg::B(pf_attnout), vk::Arg::B(pf_famask), vk::Arg::B(pf_attnout),
                                   vk::Arg::B(pf_famask), vk::Arg::B(pf_attnout),  // 8,9: declared but unused paths
                                   vk::Arg::V(M), vk::Arg::V(fa_kv),
-                                  vk::Arg::V(NH), vk::Arg::V(M), vk::Arg::V(1u),
-                                  vk::Arg::V(M), vk::Arg::V(NKV), vk::Arg::V(fa_kv), vk::Arg::V(1u), vk::Arg::V(fa_kv), vk::Arg::V(1u),
+                                  vk::Arg::V(M), vk::Arg::V(NH), vk::Arg::V(1u),
+                                  vk::Arg::V(NH), vk::Arg::V(fa_kv), vk::Arg::V(NKV), vk::Arg::V(1u), vk::Arg::V(NKV), vk::Arg::V(1u),
                                   vk::Arg::V(M), vk::Arg::V(1u), vk::Arg::V(1u),
                                   vk::Arg::V(NH * HD), vk::Arg::V(HD * 4), vk::Arg::V(0u),
                                   vk::Arg::V(NKV * HD / 4), vk::Arg::V(HD * 4), vk::Arg::V(0u),
