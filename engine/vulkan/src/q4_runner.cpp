@@ -1911,8 +1911,8 @@ int Runner::prefill(const int32_t* toks, int M_) {
                                   vk::Arg::V(NH * HD), vk::Arg::V(HD * 4), vk::Arg::V(0u),
                                   vk::Arg::V(NKV * HD / 4), vk::Arg::V(HD * 4), vk::Arg::V(0u),
                                   vk::Arg::V(NKV * HD / 4), vk::Arg::V(HD * 4), vk::Arg::V(0u),
-                                  vk::Arg::V(1.0f / 16.0f), vk::Arg::V(0.0f), vk::Arg::V(0.0f),
-                                  vk::Arg::V((1u << 16) | nh_pow2), vk::Arg::V(1.0f), vk::Arg::V(1.0f),
+                                  vk::Arg::V(0.08838834764831845f), vk::Arg::V(0.0f), vk::Arg::V(0.0f),
+                                  vk::Arg::V(0u), vk::Arg::V(1.0f), vk::Arg::V(1.0f),
                                   vk::Arg::V(NH / NKV), vk::Arg::V(1u), vk::Arg::V(1u)};
                         u.grid[0] = (M + fa_br - 1) / fa_br; u.grid[1] = NH; u.tg[0] = 128; run1(u); }
 
