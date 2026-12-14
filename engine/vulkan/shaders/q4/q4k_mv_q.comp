@@ -14,6 +14,7 @@
 // qs words unpacked per-thread, header loaded broadcast per block.
 // Grid (ceil(rows/16),1,1), local 256. Push {n_in, rows}.
 #version 450
+#extension GL_EXT_nonuniform_qualifier : require
 
 layout(local_size_x = 256) in;
 
@@ -23,6 +24,8 @@ layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 layout(set = 0, binding = 3) readonly buffer UNITS { uint units[]; };  // 2 uints per unit: {matrix, row0}
 layout(set = 0, binding = 4) readonly buffer DESC { uint desc[]; };    // 4 uints per matrix: {w_byte_off, y_row_off, rows, n_blocks}
 layout(set = 0, binding = 5) buffer CTR { uint ctr[]; };               // [0] queue counter, [1] blocks done
+layout(set = 0, binding = 6) buffer YT { float yt[]; } ybuf[4];       // one per output buffer (SIZED array: vk_rt reflection reads OpTypeArray)
+layout(set = 0, binding = 7) readonly buffer CTL { uint ctl[]; };      // [0] = driver workaround flag (unused)
 
 layout(push_constant) uniform PC { uint n_units; uint nblocks; uint pad0; uint pad1; } pc;
 
@@ -61,8 +64,8 @@ void main() {
         barrier();
         if (u >= pc.n_units) break;
         const uint m = units[2u * u], row0 = units[2u * u + 1u];
-        const uint woff_m = desc[4u * m], yoff_m = desc[4u * m + 1u],
-                   rows_m = desc[4u * m + 2u], nb_m = desc[4u * m + 3u];
+        const uint woff_m = desc[5u * m], yoff_m = desc[5u * m + 1u],
+                   rows_m = desc[5u * m + 2u], nb_m = desc[5u * m + 3u], yb_m = desc[5u * m + 4u];
 
     const uint t = gl_LocalInvocationID.x;
     const uint grp = t >> 4u;
@@ -111,7 +114,7 @@ void main() {
     barrier();
     if (itid < 2u) red[t] += red[t + 2u];
     barrier();
-    if (itid == 0u && live) y[yoff_m + row] = red[t] + red[t + 1u];
+    if (itid == 0u && live) ybuf[nonuniformEXT(yb_m)].yt[yoff_m + row] = red[t] + red[t + 1u];
         barrier();   // red[] is reused by the next unit
     }
     barrier();
