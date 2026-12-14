@@ -65,21 +65,23 @@ void main() {
         barrier();
         if (u >= pc.n_units) break;
         const uint m = units[2u * u], row0 = units[2u * u + 1u];
-        const uint wb_m = desc[6u * m], woff_m = desc[6u * m + 1u], yb_m = desc[6u * m + 2u],
-                   yoff_m = desc[6u * m + 3u], rows_m = desc[6u * m + 4u], nb_m = desc[6u * m + 5u];
+        const uint wb_m = desc[7u * m], woff_m = desc[7u * m + 1u], yb_m = desc[7u * m + 2u],
+                   yoff_m = desc[7u * m + 3u], rows_m = desc[7u * m + 4u], nb_m = desc[7u * m + 5u],
+                   code_m = desc[7u * m + 6u];
 
     const uint t = gl_LocalInvocationID.x;
     const uint grp = t >> 4u;
     const uint itid = t & 15u;
     const uint row = row0 + grp;
     const bool live = row < rows_m;
-    const uint base = live ? woff_m + row * nb_m * 144u : woff_m;
     const uint g = itid >> 2u;
     const uint h = (itid >> 1u) & 1u;
     const uint bh = itid & 1u;
     const uint is = 2u * g + h;
     float acc = 0.0, acc1 = 0.0;  // leg165: split accumulator (even/odd k) - FMA-chain latency headroom, +14% MV
     if (live) {
+      if (code_m == 12u) {            // ---- Q4_K (144-byte superblock), 16 threads/row
+        const uint base = woff_m + row * nb_m * 144u;
         for (uint b = 0u; b < nb_m; ++b) {
             const uint blk = base + b * 144u;
             const uvec4 hv = wbuf[nonuniformEXT(wb_m)].wt4[blk >> 4u];
@@ -106,6 +108,23 @@ void main() {
                 if ((k & 1u) == 0u) acc += part; else acc1 += part;  // leg165
             }
         }
+      } else {                        // ---- Q8_0 (34-byte block: fp16 d + 32 int8), 16 threads/row
+        const uint base = woff_m + row * nb_m * 34u;
+        for (uint b = 0u; b < nb_m; ++b) {
+            const uint blk = base + b * 34u;
+            const uint dw = wbuf[nonuniformEXT(wb_m)].wt4[blk >> 4u][(blk >> 2u) & 3u];
+            const float d = unpackHalf2x16((dw >> ((blk & 3u) * 8u)) & 0xFFFFu).x;
+            for (uint j = 0u; j < 2u; ++j) {
+                const uint e = b * 32u + itid + j * 16u;
+                const uint qb = blk + 2u + itid + j * 16u;
+                const uint qw = wbuf[nonuniformEXT(wb_m)].wt4[qb >> 4u][(qb >> 2u) & 3u];
+                const float q = float(int((qw >> ((qb & 3u) * 8u)) & 0xFFu) << 24 >> 24);
+                const vec4 xe = xv[e >> 2u];
+                const float xa = (e & 3u) == 0u ? xe.x : (e & 3u) == 1u ? xe.y : (e & 3u) == 2u ? xe.z : xe.w;
+                if (j == 0u) acc += d * q * xa; else acc1 += d * q * xa;
+            }
+        }
+      }
     }
     red[t] = acc + acc1;  // leg165
     barrier();

@@ -819,7 +819,8 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 static bool q_dbg = false;
                 if (!q_dbg) { std::fprintf(stderr, "q4fuse dbg: layer %u qkv_gate type=%u beta_alpha type=%u ssm_out type=%u\n", il, tq->type, tb->type, to->type); q_dbg = true; }
             }
-            if (std::getenv("Q4QFUSE") && tq->type == 12u && tb->type == 12u) {
+            const bool qt_ok = (tq->type == 12u || tq->type == 8u) && (tb->type == 12u || tb->type == 8u);  // q4k or q8_0 units
+            if (std::getenv("Q4QFUSE") && qt_ok) {
                 static vk::Buffer qU, qD, qC, qCtl;
                 if (!qU.handle) { qU = ctx.alloc(8192); qD = ctx.alloc(512); qC = ctx.alloc(64); qCtl = ctx.alloc(16); }
                 const uint32_t nbq = NE / 256u;
@@ -828,19 +829,29 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 for (uint32_t i = 0; i < nq0; ++i) { un[2 * i] = 0u; un[2 * i + 1] = i * 16u; }
                 for (uint32_t i = 0; i < nq1; ++i) { un[2 * (nq0 + i)] = 1u; un[2 * (nq0 + i) + 1] = i * 16u; }
                 uint32_t* de = qD.as<uint32_t>();
-                de[0] = 0u; de[1] = 0u; de[2] = 0u; de[3] = 0u; de[4] = r0; de[5] = nbq;    // qkv_gate -> qkvz
-                de[6] = 1u; de[7] = 0u; de[8] = 1u; de[9] = 0u; de[10] = r1; de[11] = nbq;   // beta_alpha -> ba
+                // stride 7: {w_buf, w_off, y_buf, y_off, rows, nb, code}
+                de[0] = 0u; de[1] = 0u; de[2] = 0u; de[3] = 0u; de[4] = r0; de[5] = NE / 256u; de[6] = tq->type;
+                de[7] = 1u; de[8] = 0u; de[9] = 1u; de[10] = 0u; de[11] = r1; de[12] = NE / 32u; de[13] = tb->type;
+                // nb is per-type: Q4_K has 256-weight superblocks, Q8_0 has 32-weight blocks
                 uint32_t* cc = qC.as<uint32_t>();
                 cc[0] = 0u; cc[1] = 0u; cc[2] = 0u; cc[3] = 0u;
-                vk::Buffer wbs[2] = {DWd(blk(il, "attn_qkv_gate.weight"), tq->type),
-                                     DWd(blk(il, "ssm_beta_alpha.weight"), tb->type)};
-                vk::Buffer ybs[2] = {qkvz, ba};
+                // run1() only pushes onto the tape, and Arg holds POINTERS to the buffer objects, so
+                // these arrays must outlive the layer loop (a local array here segfaulted the host).
+                static vk::Buffer wbs_st[64][2], ybs_st[64][2];
+                vk::Buffer* wbs = wbs_st[il & 63u];
+                vk::Buffer* ybs = ybs_st[il & 63u];
+                wbs[0] = DWd(blk(il, "attn_qkv_gate.weight"), tq->type);
+                wbs[1] = DWd(blk(il, "ssm_beta_alpha.weight"), tb->type);
+                ybs[0] = qkvz; ybs[1] = ba;
                 auto Bb = [](vk::Buffer& b, int bind) { vk::Arg a = vk::Arg::B(b); a.bind = bind; return a; };
                 vk::Dispatch dq; dq.p = &pipe["q4k_mv_q"];
                 dq.args = {Bb(wbs[0], 0), Bb(mixed, 1), Bb(qkvz, 2), Bb(qU, 3), Bb(qD, 4), Bb(qC, 5),
                            vk::Arg::BArr(ybs, 2, 6), Bb(qCtl, 7), vk::Arg::BArr(wbs, 2, 8),
-                           vk::Arg::V(nq0 + nq1), vk::Arg::V(80u), vk::Arg::V(0u), vk::Arg::V(0u)};
-                dq.grid[0] = 80; dq.tg[0] = 256; run1(dq);
+                           vk::Arg::V(nq0 + nq1), vk::Arg::V(nq0 + nq1), vk::Arg::V(0u), vk::Arg::V(0u)};
+                // Grid = number of units: one block per 16-row chunk, exactly the parallelism the two
+                // grid dispatches had, but in ONE dispatch so the small matrix overlaps the big one.
+                // Safe with no co-residency: nothing in this kernel waits on another workgroup.
+                dq.grid[0] = nq0 + nq1; dq.tg[0] = 256; run1(dq);
                 qfused = true;
                 static bool q_warned = false;
                 if (!q_warned) { std::fprintf(stderr, "q4fuse: engaged (layer %u, types %u/%u, units %u)\n", il, tq->type, tb->type, nq0 + nq1); q_warned = true; }
