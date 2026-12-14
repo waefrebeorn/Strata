@@ -162,6 +162,7 @@ private:
     vk::Buffer pf_cnt, pf_cur, pf_pst, pf_nmeta;  // leg59 GPU sort state
     vk::Buffer pf_A, pf_SX, pf_SUM;
     uint32_t pf_M = 0;
+    uint64_t subs_ctr = 0, subs_prev = 0, subs_ptok = 0;   // leg228
     void run1(vk::Dispatch& d) { tape.push_back(d); }
     void flush() {
         if (recording_graph) return;  // leg163: tape accumulates for persistent record
@@ -175,6 +176,7 @@ private:
             prof_sub_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         }
         pending.push_back({r, cur_seg.empty() ? "other" : cur_seg, (uint64_t)tape.size(), ++seg_seq_ctr});  // leg155: seq for per-set waits
+        ++subs_ctr;   // leg228: count submissions, so "80 per token" is measured and not inferred from tape sizes
         tape.clear();
     }
     void sync() {

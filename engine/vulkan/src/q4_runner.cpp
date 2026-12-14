@@ -1366,6 +1366,9 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
     flushsync();  // caller reads streams / argmax after step()
     ++pos;
     if (std::getenv("Q4RUN_PROFILE") && pos % 8 == 0) {
+        subs_ptok = (subs_ctr - subs_prev) / 8u; subs_prev = subs_ctr;
+        std::fprintf(stderr, "profile @pos %u: %llu submits/token (%llu total)\n", pos,
+                     (unsigned long long)subs_ptok, (unsigned long long)subs_ctr);
         std::fprintf(stderr, "profile @pos %u segments:\n", pos);
         for (auto& kv : prof_seg)
             std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
