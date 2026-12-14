@@ -1,0 +1,26 @@
+// mtp_input.comp - build the MTP block's input vector, per stream: cur_c = [e_norm ; h_norm_c].
+// The C lineage decides this, not shape arithmetic (qwen4exp.cpp:641-648): e_norm is RMSNorm(token
+// embedding, nextn.enorm) and is REPEATED across streams, h_norm_c is RMSNorm(streams[c], nextn.hnorm[c])
+// per stream, and eh_proj consumes the 4096-wide concatenation [e_norm ; h_norm_c] per stream. Nothing
+// is collapsed: the block is hc*n_embd in and out.
+// Grid = hc blocks (one per stream), local 256. Push {n_embd}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer E { float e[]; };     // e_norm      [n_embd]
+layout(set = 0, binding = 1) readonly buffer H { float h[]; };     // h_norm      [hc][n_embd]
+layout(set = 0, binding = 2) writeonly buffer C { float cur[]; };  // cur         [hc][2*n_embd]
+
+layout(push_constant) uniform PC { uint n_embd; } pc;
+
+void main() {
+    const uint c = gl_WorkGroupID.x;          // stream
+    const uint t = gl_LocalInvocationID.x;
+    const uint n = pc.n_embd;
+    const uint stride = 2u * n;
+    for (uint i = t; i < stride; i += 256u) {
+        const uint d = c * stride + i;
+        cur[d] = (i < n) ? e[i] : h[c * n + (i - n)];
+    }
+}
