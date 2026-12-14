@@ -260,7 +260,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         fac18.u(12, 0); fac18.u(13, 0);          // FaTypeK/V = 0 (F32)
         fac18.u(14, 4); fac18.u(15, 4);          // block bytes: 4 for our f32 KV, NOT 2
         fac18.u(16, 0); fac18.u(17, 1);          // BiasBins off, GQA_TOK=1
-        pipe["fa_cm2"] = ctx.pipeline(lib, "fa_up", fac18);
+        pipe["fa_up"] = ctx.pipeline(lib, "fa_up", fac18);
         fprintf(stderr, "runner: Q4FA_UPSTREAM loaded (18 spec constants accepted)\n"); }
     cm2_lib = lib; cm2_on = !std::getenv("Q4CM2");  // leg176
 
@@ -1899,6 +1899,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                               vk::Arg::V((1u << 16) | nh_pow2), vk::Arg::V(1.0f), vk::Arg::V(1.0f),
                               vk::Arg::V(1u), vk::Arg::V(fa_kv), vk::Arg::V(1u)};
                     d.grid[0] = (M + fa_br - 1) / fa_br; d.grid[1] = NH; d.tg[0] = 128; run1(d);
+
                     vk::Dispatch dg; dg.p = &pipe["qsa_gate"];  // sigmoid gate (was qsa_attn epilogue)
                     dg.args = {vk::Arg::B(pf_gt), vk::Arg::B(pf_attnout), vk::Arg::V(M * NH * HD)};
                     dg.grid[0] = (M * NH * HD + 255) / 256; dg.tg[0] = 256; run1(dg);
