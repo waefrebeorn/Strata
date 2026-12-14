@@ -1358,7 +1358,11 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
         {   vk::Dispatch d; d.p = &pipe["hc_combine"];
             d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
             d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
-        flush();  // segment boundary: experts of this layer done (profile splits dense/expert)
+        // leg229: NO flush here. Measured 107-121 submits/token at ~264 us of GPU-side serialisation each
+        // = 29 ms of a 33 ms token, so the per-layer boundary submit was the single largest cost in decode.
+        // The next layer's staging point starts with a flush+wait for the routing readback, so the pool cannot
+        // be overwritten while these expert dispatches are still in flight. Correctness is gated by `seq:`.
+        if (std::getenv("Q4SPLIT_FLUSH")) flush();   // profiling only: restores per-layer segments
     }
 
     cur_seg = "tail";
