@@ -22,7 +22,7 @@ BASE=https://raw.githubusercontent.com/ggml-org/llama.cpp/$SHA/ggml/src/ggml-vul
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$HERE/shaders/q4/upstream"
 
-FILES="flash_attn_cm2.comp flash_attn_base.glsl types.glsl dequant_funcs_cm2.glsl"
+FILES="flash_attn_cm2.comp flash_attn_base.glsl types.glsl dequant_funcs_cm2.glsl fa_types.glsl ggml_type_ids.glsl dequant_funcs.glsl"
 # ggml's host side, needed for the push-constant layout and the spec constants
 HOSTFILES="ggml-vulkan.cpp"
 
@@ -45,6 +45,16 @@ done
 curl -sSfL "https://raw.githubusercontent.com/ggml-org/llama.cpp/$SHA/ggml/src/ggml-vulkan/ggml-vulkan.cpp" -o "$DEST/ggml-vulkan.cpp"
 printf '%-28s %5s lines  %s\n' ggml-vulkan.cpp "$(wc -l < "$DEST/ggml-vulkan.cpp")" "$(sha256sum "$DEST/ggml-vulkan.cpp" | cut -c1-16)"
 
+# ggml's generator prepends the include extension; glslang needs it declared.
+python3 - "$DEST" <<'PYEOF'
+import sys, pathlib
+d = pathlib.Path(sys.argv[1])
+src = (d/"flash_attn_cm2.comp").read_text()
+if "GL_GOOGLE_include_directive" not in src:
+    src = src.replace("#version 450", "#version 450\n#extension GL_GOOGLE_include_directive : enable", 1)
+    (d/"flash_attn_cm2_probe.comp").write_text(src)
+PYEOF
+
 cat > "$DEST/REVISION" <<EOF
 source: ggml-org/llama.cpp
 commit: $SHA
@@ -55,4 +65,10 @@ note:   reference text for porting fa_cm2.comp + flash_attn_base.glsl. NOT built
 EOF
 
 echo
-echo "next: diff our q4/flash_attn_base.glsl (220) against upstream/flash_attn_base.glsl (347) for GQA_TOK (spec 17) + row_tok/row_head"
+echo "next: diff our q4/flash_attn_base.glsl (220) against upstream/flash_attn_base.glsl (346) for GQA_TOK (spec 17) + row_tok/row_head"
+echo
+echo "compile probe (see docs/research/PREFILL-BATCH-AND-NUMERICS.md):"
+echo "  glslangValidator -V --target-env vulkan1.3 -I. \\"
+echo "    -DACC_TYPE=float -DACC_TYPEV4=vec4 -DD_TYPEV4=vec4 -DDATA_A_F32=1 \\"
+echo "    -DQ_TYPE=float -DD_TYPE=float -DDEQUANTFUNC=dequantFuncF32 -DBLOCK_SIZE=4 \\"
+echo "    flash_attn_cm2.comp -o /tmp/up.spv"
