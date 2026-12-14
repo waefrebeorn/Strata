@@ -1,0 +1,119 @@
+// q4k_mv_q.comp - q4k_mv's arithmetic driven by the WORK QUEUE instead of the grid.
+//
+// A decode layer issues ~17 dense GEMV dispatches that are mutually independent (different
+// matrices, same activation) but each carries a full pipeline barrier, so their memory latency
+// never overlaps. Measured here: 8 independent q8_0_mv dispatches run 2.4x faster per dispatch than
+// one (docs/research/DECODE-DISPATCH-BOUND.md), and the queue mechanism itself is proven on this
+// driver (moe_q_probe: exactly-once units, clean reset, 94 ns/unit). This runs a whole set of q4k
+// matrices in ONE dispatch; units are 16-row chunks pulled from ctr[0] and know nothing of each
+// other, so they overlap freely. The dot/reduce body below is q4k_mv's, unchanged, so a parity test
+// is exact rather than approximate.
+//
+// q4k_mv.comp - canonical Q4_K matvec (leg35 MMV pattern replaced warp6):
+// 16 rows/WG256, 16 threads per 256-block (16 elems/thread), vec4 activations,
+// qs words unpacked per-thread, header loaded broadcast per block.
+// Grid (ceil(rows/16),1,1), local 256. Push {n_in, rows}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer UNITS { uint units[]; };  // 2 uints per unit: {matrix, row0}
+layout(set = 0, binding = 4) readonly buffer DESC { uint desc[]; };    // 4 uints per matrix: {w_byte_off, y_row_off, rows, n_blocks}
+layout(set = 0, binding = 5) buffer CTR { uint ctr[]; };               // [0] queue counter, [1] blocks done
+
+layout(push_constant) uniform PC { uint n_units; uint nblocks; uint pad0; uint pad1; } pc;
+
+shared float red[256];
+shared uint s_unit;
+
+void scale_min(uint j, uint sc0, uint sc1, uint sc2, uint sc3, uint sc4, uint sc5,
+               uint sc6, uint sc7, uint sc8, uint sc9, uint sc10, uint sc11,
+               out uint d, out uint m) {
+    if (j < 4u) {
+        d = (j == 0u ? sc0 : j == 1u ? sc1 : j == 2u ? sc2 : sc3) & 63u;
+        m = (j == 0u ? sc4 : j == 1u ? sc5 : j == 2u ? sc6 : sc7) & 63u;
+    } else if (j == 4u) {
+        d = (sc8 & 0xFu) | ((sc0 >> 6u) << 4u);
+        m = (sc8 >> 4u) | ((sc4 >> 6u) << 4u);
+    } else if (j == 5u) {
+        d = (sc9 & 0xFu) | ((sc1 >> 6u) << 4u);
+        m = (sc9 >> 4u) | ((sc5 >> 6u) << 4u);
+    } else if (j == 6u) {
+        d = (sc10 & 0xFu) | ((sc2 >> 6u) << 4u);
+        m = (sc10 >> 4u) | ((sc6 >> 6u) << 4u);
+    } else {
+        d = (sc11 & 0xFu) | ((sc3 >> 6u) << 4u);
+        m = (sc11 >> 4u) | ((sc7 >> 6u) << 4u);
+    }
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint grp = t >> 4u;
+    const uint itid = t & 15u;
+    for (;;) {
+        if (t == 0u) s_unit = atomicAdd(ctr[0], 1u);
+        barrier();
+        const uint u = s_unit;
+        barrier();
+        if (u >= pc.n_units) break;
+        const uint m = units[2u * u], row0 = units[2u * u + 1u];
+        const uint woff_m = desc[4u * m], yoff_m = desc[4u * m + 1u],
+                   rows_m = desc[4u * m + 2u], nb_m = desc[4u * m + 3u];
+
+    const uint t = gl_LocalInvocationID.x;
+    const uint grp = t >> 4u;
+    const uint itid = t & 15u;
+    const uint row = row0 + grp;
+    const bool live = row < rows_m;
+    const uint base = live ? woff_m + row * nb_m * 144u : woff_m;
+    const uint g = itid >> 2u;
+    const uint h = (itid >> 1u) & 1u;
+    const uint bh = itid & 1u;
+    const uint is = 2u * g + h;
+    float acc = 0.0, acc1 = 0.0;  // leg165: split accumulator (even/odd k) - FMA-chain latency headroom, +14% MV
+    if (live) {
+        for (uint b = 0u; b < nb_m; ++b) {
+            const uint blk = base + b * 144u;
+            const uvec4 hv = w4[blk >> 4u];
+            const uint hw0 = hv.x, hw1 = hv.y, hw2 = hv.z, hw3 = hv.w;
+            const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
+            const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
+            uint u1, v1;
+            scale_min(is,
+                      (hw1 >> 0u) & 0xFFu, (hw1 >> 8u) & 0xFFu, (hw1 >> 16u) & 0xFFu, (hw1 >> 24u) & 0xFFu,
+                      (hw2 >> 0u) & 0xFFu, (hw2 >> 8u) & 0xFFu, (hw2 >> 16u) & 0xFFu, (hw2 >> 24u) & 0xFFu,
+                      (hw3 >> 0u) & 0xFFu, (hw3 >> 8u) & 0xFFu, (hw3 >> 16u) & 0xFFu, (hw3 >> 24u) & 0xFFu,
+                      u1, v1);
+            const float d1 = d * float(u1), m1v = dmin * float(v1);
+            const uint qwb = blk + 16u + g * 32u + bh * 16u;
+            const uint x4 = b * 64u + itid * 4u;
+            for (uint k = 0u; k < 4u; ++k) {
+                const uint qb = qwb + k * 4u;
+                const uint w = w4[qb >> 4u][(qb >> 2u) & 3u];
+                const vec4 xa = xv[x4 + k];
+                const vec4 qv = h == 0u
+                    ? vec4(float(w & 0xFu), float((w >> 8u) & 0xFu), float((w >> 16u) & 0xFu), float((w >> 24u) & 0xFu))
+                    : vec4(float((w >> 4u) & 0xFu), float((w >> 12u) & 0xFu), float((w >> 20u) & 0xFu), float(w >> 28u));
+                const float part = d1 * dot(qv, xa) - m1v * (xa.x + xa.y + xa.z + xa.w);
+                if ((k & 1u) == 0u) acc += part; else acc1 += part;  // leg165
+            }
+        }
+    }
+    red[t] = acc + acc1;  // leg165
+    barrier();
+    if (itid < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (itid < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (itid < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (itid == 0u && live) y[yoff_m + row] = red[t] + red[t + 1u];
+        barrier();   // red[] is reused by the next unit
+    }
+    barrier();
+    if (t == 0u && atomicAdd(ctr[1], 1u) == pc.nblocks - 1u) { ctr[0] = 0u; ctr[1] = 0u; memoryBarrierBuffer(); }
+}

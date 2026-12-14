@@ -138,6 +138,9 @@ add_executable(launch_lat_test tests/launch_lat_test.cpp)
 
 add_executable(moe_q_test tests/moe_q_test.cpp)
 target_link_libraries(moe_q_test PRIVATE vk_rt)
+
+add_executable(q4k_q_test tests/q4k_q_test.cpp)
+target_link_libraries(q4k_q_test PRIVATE vk_rt)
 target_link_libraries(launch_lat_test PRIVATE vk_rt)
 add_executable(mk_gdn_test tests/mk_gdn_test.cpp)
 target_link_libraries(mk_gdn_test PRIVATE vk_rt)
