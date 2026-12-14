@@ -230,7 +230,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         if (std::getenv("Q4FADVISE_DBG")) std::fprintf(stderr, "fadvise block: %.3fs\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - adv_t0).count());
     }
     ctx.kernel_dir = "shaders/q4";
-    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q6k_mv3.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
+    int lib = ctx.compile({"q4k_mv.comp", "q6k_mv.comp", "q6k_mv3.comp", "q4k_mv_idot.comp", "q8_act32.comp", "q6k_mv_pk.comp", "q8_0_mv.comp", "mk_gdn.comp", "iq2xxs_mv.comp", "iq2xs_mv.comp",
                            "iq2s_mv.comp", "iq3xxs_mv.comp", "bf16_mv.comp", "iq4nl_embed.comp", "iq4nl_embed_st.comp",
                            "q5k_logits.comp", "q5k_logits_pk.comp", "argmax_reduce.comp", "hc_norm_gamma.comp", "hc_silu_split.comp",
                            "hc_mix_collapse.comp", "hc_combine.comp", "gdn_prep_conv.comp", "gdn_prep_shift.comp",
@@ -238,7 +238,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "qsa_split.comp", "qsa_attn.comp", "qsa_gate.comp", "fa_cm2.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",  // leg203 fa_cm2+qsa_gate
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
                            "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
-    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
+    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "mk_gdn", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "iq4nl_embed_st", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2",  // leg203
@@ -259,6 +259,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     qg = A(NH * 2 * HD); qq = A(NH * HD); gtbuf = A(NH * HD);
     kbuf = A(NKV * HD); vbuf = A(NKV * HD); attnout = A(NH * HD);
     logits = A(NEXP); idxbuf = A(KUSE); wselbuf = A(KUSE);
+    mk_bar = A(8);  // leg210: megakernel grid-barrier state
     eg = A(FF * KUSE); eu = A(FF * KUSE); edn = A(NE * KUSE); sgbuf = A(1); idbuf = A(1); emb1 = A(NE);
     ple_emb = A(NE); ple_key = A(HID); ple_val = A(NE); ple_kn = A(HID); ple_qn = A(HID);
     ple_gated = A(HID); ple_nrm = A(HID); ple_gate4 = A(HC); ple_hist = A(9 * HID);
@@ -761,6 +762,41 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
         hc_mix(blk(il, "hc_attn_norm.weight"), blk(il, "hc_attn_down_inject.weight"), blk(il, "hc_attn_up.weight"), false);
         if (!is_attn) {
             const q4gguf::Tensor* tq = T(blk(il, "attn_qkv_gate.weight"));
+            const q4gguf::Tensor* tb = T(blk(il, "ssm_beta_alpha.weight"));
+            const q4gguf::Tensor* to = T(blk(il, "ssm_out.weight"));
+            // leg210: the whole GDN dense trunk as one persistent dispatch. Sound
+            // only while every workgroup is resident (Vulkan gives no forward
+            // progress between workgroups, KhronosGroup/Vulkan-Docs#2233), which
+            // persist_bar_test gates; Q4MK_OFF restores the per-stage path.
+            // The megakernel carries the weight-free tail only (conv, state
+            // shift, q/k L2, delta-rule step, grouped RMSNorm+gate); the three
+            // projections keep their own dequant kernels, so this path is
+            // dtype-agnostic.
+            // Measured at LEG210: bit-identical output (mk_gdn_test) and correct
+            // logits, but 33.4 tok/s against 34.6 for the five-dispatch path -
+            // the grid barriers plus a 240-workgroup grid that idles through the
+            // head-wide stages cost more than the four dispatch boundaries it
+            // removes. Opt-in only (Q4MK_ON=1) as the fusion harness.
+            const bool mk = std::getenv("Q4MK_ON") != nullptr;
+            if (mk) {
+                static const uint32_t mkn = std::getenv("Q4MK_NWG") ? (uint32_t)std::atoi(std::getenv("Q4MK_NWG")) : 80u;
+                gemv_d(DWd(blk(il, "attn_qkv_gate.weight"), tq->type), mixed, qkvz, tq->type, NE, CONVD + VD);
+                gemv_d(DWd(blk(il, "ssm_beta_alpha.weight"), tb->type), mixed, ba, tb->type, NE, 2 * NVH);
+                vk::Dispatch d; d.p = &pipe["mk_gdn"];
+                d.args = {vk::Arg::B(qkvz), vk::Arg::B(ba),
+                          vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
+                          vk::Arg::B(qkv), vk::Arg::B(zbuf),
+                          vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
+                          vk::Arg::B(delta_state[il]), vk::Arg::B(ybuf), vk::Arg::B(yout),
+                          vk::Arg::B(DW(blk(il, "ssm_norm.weight"))), vk::Arg::B(mk_bar),
+                          vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u), vk::Arg::V(KEYD),
+                          vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(NVH), vk::Arg::V(NKH),
+                          vk::Arg::V(NE), vk::Arg::V(mkn), vk::Arg::V(CONVD + VD), vk::Arg::V(2 * NVH),
+                          vk::Arg::V(NE), vk::Arg::V(VD),
+                          vk::Arg::V(QSCALE), vk::Arg::V(EPS), vk::Arg::V(CONVD), vk::Arg::V(0x1Fu)};
+                d.grid[0] = mkn; d.grid[1] = 1; d.grid[2] = 1; d.tg[0] = 128; run1(d);
+                gemv_d(DWd(blk(il, "ssm_out.weight"), to->type), ybuf, block, to->type, VD, NE);
+            } else {
             gemv_d(DWd(blk(il, "attn_qkv_gate.weight"), tq->type), mixed, qkvz, tq->type, NE, CONVD + VD);
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_conv"];
                 d.args = {vk::Arg::B(qkvz), vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
@@ -769,7 +805,6 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
                 d.args = {vk::Arg::B(qkvz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u), vk::Arg::V(1u), vk::Arg::V(CONVD + VD)};
                 d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
-            const q4gguf::Tensor* tb = T(blk(il, "ssm_beta_alpha.weight"));
             gemv_d(DWd(blk(il, "ssm_beta_alpha.weight"), tb->type), mixed, ba, tb->type, NE, 2 * NVH);
             {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
                 d.args = {vk::Arg::B(qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS), vk::Arg::V(CONVD)};
@@ -786,8 +821,8 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 d.args = {vk::Arg::B(ybuf), vk::Arg::B(zbuf), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
                           vk::Arg::V(NVH), vk::Arg::V(DV), vk::Arg::V(EPS)};
                 d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
-            const q4gguf::Tensor* to = T(blk(il, "ssm_out.weight"));
             gemv_d(DWd(blk(il, "ssm_out.weight"), to->type), ybuf, block, to->type, VD, NE);
+            }  // leg210: end of per-stage GDN fallback
             if (il == 0 && std::getenv("Q4RUN_TRACE")) {
                 flushsync();
                 const float* bl = block.as<float>(); const float* yy = ybuf.as<float>();

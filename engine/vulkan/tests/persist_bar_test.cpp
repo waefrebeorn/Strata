@@ -16,8 +16,9 @@ int main() {
     vk::Context ctx;
     std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
     ctx.kernel_dir = "shaders/q4";
-    int lib = ctx.compile({"persist_bar_test.comp"});
+    int lib = ctx.compile({"persist_bar_test.comp", "persist_bar128.comp"});
     vk::Pipeline p = ctx.pipeline(lib, "persist_bar_test");
+    vk::Pipeline p128 = ctx.pipeline(lib, "persist_bar128");
 
     vk::Buffer cnt = ctx.alloc(64);
     auto* c = cnt.as<uint32_t>();
@@ -55,6 +56,26 @@ int main() {
         d0.args[2] = vk::Arg::V(0u);
         const double ms0 = ctx.run({d0}) * 1e3;
         std::fprintf(stderr, "        launch baseline %.3fms\n", ms0);
+    }
+    // Same litmus at 128 threads per workgroup (the megakernel width): the
+    // resident-workgroup count scales with the footprint of a workgroup, so the
+    // ceiling mk_gdn may use has to be measured at its own width.
+    std::fprintf(stderr, "-- 128 threads/workgroup --\n");
+    for (uint32_t nwg : {80u, 160u, 240u, 320u, 480u}) {
+        const uint32_t iters = 20000;
+        std::memset(c, 0, 64);
+        vk::Dispatch d;
+        d.p = &p128;
+        d.args = {vk::Arg::B(cnt), vk::Arg::V(nwg), vk::Arg::V(iters), vk::Arg::V(2000000u)};
+        d.grid[0] = nwg;
+        d.tg[0] = 128;
+        const double ms = ctx.run({d}) * 1e3;
+        const uint32_t done = c[3], timeout = c[2];
+        if (done != nwg || timeout) {
+            std::fprintf(stderr, "n_wg=%3u  not co-resident (done=%u/%u timeout=%u)\n", nwg, done, nwg, timeout);
+            continue;
+        }
+        std::fprintf(stderr, "n_wg=%3u  %u barriers in %.3fms  %.3f us/barrier\n", nwg, iters, ms, (ms * 1e3) / (double)iters);
     }
     if (failures) { std::fprintf(stderr, "FAIL persist_bar_test (%d sizes)\n", failures); return 1; }
     std::fprintf(stderr, "PASS persist_bar_test\n");

@@ -1,0 +1,36 @@
+// persist_bar128.comp - the same grid-barrier litmus at 128 threads per workgroup,
+// the shape mk_gdn runs at. Co-residency scales with the resource footprint of a
+// workgroup, so the ceiling has to be measured at the width the megakernel uses.
+// grid-wide software barrier on this GPU? That is the gate for a decode
+// megakernel (one dispatch per layer instead of ~1700 per token): the layer's
+// stages must sync across the whole grid without returning to the host.
+//
+// Sense-reversing arrival barrier over cnt[0] (arrivals) / cnt[1] (releases).
+// Only lane 0 of each workgroup participates; the rest idle at the end.
+// cnt[2] is set when the spin budget is exhausted, which is what a
+// non-co-resident grid looks like (the deadlock case we must never hit
+// silently). Push {n_wg, iters, spin_budget}.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) buffer C { uint cnt[]; };
+
+layout(push_constant) uniform PC { uint n_wg; uint iters; uint spin_budget; } pc;
+
+void main() {
+    if (gl_LocalInvocationID.x != 0u) return;
+    for (uint i = 0u; i < pc.iters; ++i) {
+        const uint arrived = atomicAdd(cnt[0], 1u) + 1u;
+        if (arrived == pc.n_wg) {
+            cnt[0] = 0u;                       // reset for the next round
+            atomicAdd(cnt[1], 1u);             // release
+        } else {
+            uint spins = 0u;
+            while (atomicAdd(cnt[1], 0u) < i + 1u) {
+                if (++spins > pc.spin_budget) { cnt[2] = 1u; return; }
+            }
+        }
+    }
+    atomicAdd(cnt[3], 1u);  // completion count (one per workgroup)
+}

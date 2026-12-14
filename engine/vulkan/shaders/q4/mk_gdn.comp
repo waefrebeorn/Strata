@@ -1,0 +1,185 @@
+// mk_gdn.comp - leg210: the GDN dense trunk as ONE persistent dispatch.
+//
+// Decode pays ~7-9 us of drain at every dependent-dispatch boundary and the GDN
+// layers (30 of 40) cross seven of them: qkvz GEMV -> conv -> state shift ->
+// beta/alpha GEMV -> q/k L2 -> delta-rule step -> grouped RMSNorm+gate. That is
+// ~50 us of drain per layer, ~1.5 ms per token, for ~3 us of grid
+// synchronisation if the stages live in one kernel.
+//
+// persist_bar_test measured a grid-wide software barrier at 0.48 us and
+// co-residency up to 80 workgroups (20 SMs), so this kernel runs 128 threads
+// per workgroup, grid-strides every stage over the same workgroups and
+// synchronises with gbar(). Correctness contract, from
+// KhronosGroup/Vulkan-Docs#2233: Vulkan guarantees no forward progress between
+// workgroups, so this is only sound while every workgroup is resident - which is
+// what persist_bar_test gates at startup, and why the spin budget trips into
+// bar[5] instead of hanging.
+//
+// Decode only (one token row); prefill keeps the per-stage path.
+// Stage order: qkvz GEMV, ba GEMV, conv, state shift, q/k L2, delta-rule step
+// (chunk C=1), grouped RMSNorm+sigmoid gate.
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) buffer QKVZ { float qkvz[]; };
+layout(set = 0, binding = 1) buffer BA { float ba[]; };
+layout(set = 0, binding = 2) readonly buffer CONVW { float convw[]; };
+layout(set = 0, binding = 3) buffer CSTATE { float cstate[]; };
+layout(set = 0, binding = 4) buffer QKV { float qkv[]; };
+layout(set = 0, binding = 5) buffer Z { float z[]; };
+layout(set = 0, binding = 6) readonly buffer ALOG { float alog[]; };
+layout(set = 0, binding = 7) readonly buffer DTB { float dtb[]; };
+layout(set = 0, binding = 8) buffer DSTATE { vec4 dstate[]; };
+layout(set = 0, binding = 9) buffer Y { float y[]; };
+layout(set = 0, binding = 10) buffer OUTB { float oout[]; };
+layout(set = 0, binding = 11) readonly buffer NORM { float nrm[]; };
+// [0] arrivals [1] releases [2] generation [3] done [4] - [5] timeout flag
+layout(set = 0, binding = 12) buffer BAR { uint bar[]; };
+
+layout(push_constant) uniform PC {
+    uint conv_dim; uint value_dim; uint d_conv; uint key_dim;
+    uint d_k; uint dv; uint nvh; uint nkh;
+    uint n_in; uint n_wg; uint rows_qkvz; uint rows_ba; uint n_out; uint n_v;
+    float qscale; float eps; uint qstride; uint stages;  // bitmask: 1 conv, 2 shift, 4 l2, 8 step, 16 gate
+} pc;
+
+shared float red[128];  // workgroup reduce scratch (128 threads == d_k == d_v)
+
+float s8(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
+float silu(float v) { return v / (1.0 + exp(-v)); }
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+float softplus(float v) {
+    if (v > 20.0) return v;
+    if (v < -20.0) return exp(v);
+    return log(1.0 + exp(v));
+}
+
+// Grid-wide sense-reversing barrier over all resident workgroups.
+void gbar() {
+    barrier();
+    memoryBarrierBuffer();
+    if (gl_LocalInvocationID.x == 0u) {
+        const uint gen = bar[2];
+        const uint arrived = atomicAdd(bar[0], 1u) + 1u;
+        if (arrived == pc.n_wg) {
+            bar[0] = 0u;
+            bar[2] = gen + 1u;
+            atomicAdd(bar[1], 1u);
+        } else {
+            uint spins = 0u;
+            while (atomicAdd(bar[1], 0u) <= gen) {
+                if (++spins > 20000000u) { bar[5] = 1u; return; }
+            }
+        }
+    }
+    barrier();
+    memoryBarrierBuffer();
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const uint rows_per_pass = pc.n_wg * 4u;
+
+    // ---- stage 0: depthwise conv + silu over qkv, copy the z slice ----
+    if ((pc.stages & 1u) != 0u)
+    for (uint c = wg * 128u + t; c < pc.conv_dim + pc.value_dim; c += pc.n_wg * 128u) {
+        if (c < pc.conv_dim) {
+            const uint ns = pc.d_conv - 1u;
+            float acc = 0.0;
+            // token 0: taps t in [0,ns) read state[t], tap ns reads the live
+            // qkvz slice (gdn_prep_conv: p = tok + t - ns < 0 for tok=0).
+            for (uint k = 0u; k < ns; ++k) acc += convw[c * pc.d_conv + k] * cstate[k * pc.conv_dim + c];
+            acc += convw[c * pc.d_conv + ns] * qkvz[c];
+            qkv[c] = silu(acc);
+
+        } else {
+            const uint j = c - pc.conv_dim;
+            z[j] = qkvz[pc.conv_dim + j];
+        }
+    }
+    gbar();
+
+    // ---- stage 1: conv state shift, after every read of the old state ----
+    if ((pc.stages & 2u) != 0u)
+    for (uint c = wg * 128u + t; c < pc.conv_dim; c += pc.n_wg * 128u) {
+        const uint ns = pc.d_conv - 1u;
+        for (uint k = 0u; k + 1u < ns; ++k) cstate[k * pc.conv_dim + c] = cstate[(k + 1u) * pc.conv_dim + c];
+        cstate[(ns - 1u) * pc.conv_dim + c] = qkvz[c];
+    }
+    gbar();
+
+    // ---- stage 2: per-k-head L2 normalisation of q then k, in place ----
+    if ((pc.stages & 4u) != 0u)
+    for (uint hw = wg; hw < 2u * pc.nkh; hw += pc.n_wg) {
+        const uint which = hw / pc.nkh;
+        const uint head = hw % pc.nkh;
+        const uint off = which * pc.key_dim + head * pc.d_k;
+        const float v = (t < pc.d_k) ? qkv[off + t] : 0.0;
+        red[t] = v * v;
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1u) {   // same tree reduce as gdn_prep_l2
+            if (t < st) red[t] += red[t + st];
+            barrier();
+        }
+        const float inv = inversesqrt(red[0] + pc.eps);
+        if (t < pc.d_k) qkv[off + t] = v * inv;
+        barrier();
+    }
+    gbar();
+
+    // ---- stage 3: delta-rule step, chunk C=1 (decode) ----
+    if ((pc.stages & 8u) != 0u)
+    for (uint h = wg; h < pc.nvh; h += pc.n_wg) {
+        const uint j = t;
+        if (j < pc.dv) {
+            const uint kh = h % pc.nkh;
+            const uint dk4 = pc.d_k >> 2u;
+            const uint sbase = ((h * pc.dv + j) * pc.d_k) >> 2u;
+            const float b = sigmoid(ba[h]);
+            const float g = exp(alog[h] * softplus(ba[h + pc.nvh] + dtb[h]));
+            const uint qo = kh * pc.d_k;
+            const uint ko = pc.nkh * pc.d_k + kh * pc.d_k;
+            float qk = 0.0, s0k = 0.0, s0q = 0.0;
+            for (uint i4 = 0u; i4 < dk4; ++i4) {
+                const vec4 sv = dstate[sbase + i4];
+                const vec4 kv = vec4(qkv[ko + i4 * 4u], qkv[ko + i4 * 4u + 1u], qkv[ko + i4 * 4u + 2u], qkv[ko + i4 * 4u + 3u]);
+                const vec4 qv = vec4(qkv[qo + i4 * 4u], qkv[qo + i4 * 4u + 1u], qkv[qo + i4 * 4u + 2u], qkv[qo + i4 * 4u + 3u]);
+                s0k += dot(sv, kv);
+                s0q += dot(sv, qv);
+                qk += dot(kv, qv);
+            }
+            const float vj = qkv[2u * pc.d_k * pc.nkh + h * pc.dv + j];
+            const float u = b * (vj - g * s0k);
+            const float yv = (g * s0q + qk * u) * pc.qscale;
+            const uint ooff = h * pc.dv + j;
+            y[ooff] = yv;
+            oout[ooff] = yv * sigmoid(z[ooff]);
+            for (uint i4 = 0u; i4 < dk4; ++i4) {
+                const vec4 kv = vec4(qkv[ko + i4 * 4u], qkv[ko + i4 * 4u + 1u], qkv[ko + i4 * 4u + 2u], qkv[ko + i4 * 4u + 3u]);
+                dstate[sbase + i4] = dstate[sbase + i4] * g + u * kv;
+            }
+        }
+        barrier();
+    }
+    gbar();
+
+    // ---- stage 4: grouped RMSNorm + sigmoid gate, in place on y ----
+    if ((pc.stages & 16u) != 0u)
+    for (uint h = wg; h < pc.nvh; h += pc.n_wg) {
+        const uint off = h * pc.dv;
+        const float v = (t < pc.dv) ? y[off + t] : 0.0;
+        red[t] = v * v;
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1u) {   // same tree reduce as gdn_norm_gate
+            if (t < st) red[t] += red[t + st];
+            barrier();
+        }
+        const float inv = inversesqrt(red[0] / float(pc.dv) + pc.eps);
+        if (t < pc.dv) y[off + t] = v * inv * nrm[t] * sigmoid(z[off + t]);
+        barrier();
+    }
+
+}
