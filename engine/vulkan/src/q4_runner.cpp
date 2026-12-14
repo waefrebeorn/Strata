@@ -279,9 +279,10 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     ple_gated = A(HID); ple_nrm = A(HID); ple_gate4 = A(HC); ple_hist = A(9 * HID);
     pval = A(1024); pidx = A(1024); outidx = A(1); outval = A(1);
     if (std::getenv("Q4RESIDENT") && std::atoi(std::getenv("Q4RESIDENT")) == 2 && cap > 2048) cap = 2048;  // leg204: RES2 arena (4.96GiB) needs heap0; tradeoff: ctx <=2048 tokens
-    conv_state.assign(nlay, {}); delta_state.assign(nlay, {}); kcache.assign(nlay, {}); vcache.assign(nlay, {});
+    const int nl_state = nlay + (mtp_on ? 1 : 0);   // leg217: blk.<nlay> gets its own attn KV + states
+    conv_state.assign(nl_state, {}); delta_state.assign(nl_state, {}); kcache.assign(nl_state, {}); vcache.assign(nl_state, {});
     size_t maxexp = 0;
-    for (int il = 0; il < nlay; ++il) {
+    for (int il = 0; il < nl_state; ++il) {
         conv_state[il] = A(3 * CONVD);
         delta_state[il] = A((size_t)NVH * DV * DK);
         kcache[il] = A((size_t)cap * NKV * HD);
@@ -299,7 +300,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         if (!budget) budget = (size_t)2048 << 20;  // Q4RUN_POOL_MIB=0 means default: pool is the only expert path
         if (budget) {
             size_t mg = 0, mu = 0, md = 0;
-            for (int il = 0; il < nlay; ++il) {
+            for (int il = 0; il < nl_state; ++il) {
                 const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
                 const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
                 const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
@@ -681,9 +682,12 @@ int Runner::step_impl(int32_t tok) {
         }  // leg163 non-graph
     }
 
-    for (int il = 0; il < nlay; ++il) {
-        cur_seg = "dense";
-        const bool is_attn = (il % 4 == 3);
+    const int nl_dec = nlay + (mtp_on && std::getenv("Q4MTP_RUNLAYER") ? 1 : 0);   // leg217: the draft block runs as layer <nlay>
+    for (int il = 0; il < nl_dec; ++il) {
+        cur_seg = il < nlay ? "dense" : "mtp";
+        // leg217: blk.<nlay> (the MTP block) is a FULL ATTENTION layer, not GDN - il%4==3 would put it
+        // on the GDN path and ask for attn_qkv_gate/ssm_* that the draft block does not have.
+        const bool is_attn = (il % 4 == 3) || (mtp_on && il == nlay);
         if (il == 1 && !std::getenv("Q4RUN_NOPLE")) {
             // PLE (CPU-tool semantics: empty predecessor history)
                         if (graph_mode) {  // leg163: hash + row decode on GPU
