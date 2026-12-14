@@ -1120,6 +1120,10 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 // slot may have a recorded-but-not-run GEMV in the tape).
                 uint32_t keys[KUSE];
                 for (uint32_t s = 0; s < KUSE; ++s) keys[s] = (uint32_t)il * NEXP + eidx[s] % NEXP;
+                if (const char* hd = std::getenv("Q4HOTDUMP")) {   // leg232: is expert usage skewed enough to preload?
+                    static std::FILE* hf = std::fopen(hd, "a");
+                    if (hf) for (uint32_t s = 0; s < KUSE; ++s) std::fprintf(hf, "%u\n", keys[s]);
+                }
                 const bool deferred = pool_cap >= 2 * KUSE;
                 uint32_t miss_s[KUSE], miss_e[KUSE]; uint32_t nmiss = 0;
                 auto record_gu = [&](uint32_t s, uint32_t slot) {
