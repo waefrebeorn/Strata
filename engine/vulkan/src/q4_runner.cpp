@@ -777,6 +777,11 @@ int Runner::step_impl(int32_t tok) {
         // on the GDN path and ask for attn_qkv_gate/ssm_* that the draft block does not have.
         if (mtp_on && il == nlay) {   // leg220: the draft block consumes eh_proj(trunk state), not the trunk streams
             if (!mtp_in_build(tok)) { std::fprintf(stderr, "mtp: input build failed\n"); return -1; }
+            if (const char* dp = std::getenv("Q4MTP_DUMP")) {   // oracle: the C lineage's IN2_Q4_IN consumes this
+                flushsync();
+                std::FILE* fo = std::fopen(dp, "wb");
+                if (fo) { std::fwrite(mtp_z.as<float>(), 4, (size_t)HC * NE, fo); std::fclose(fo); }
+            }
             streams = mtp_z;
         }
         const bool is_attn = (il % 4 == 3) || (mtp_on && il == nlay);
@@ -1403,6 +1408,13 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
           d.grid[0] = 1; d.tg[0] = 256; run1(d); }
         flushsync();
         const int draft_nxt = (int)outidx.as<uint32_t>()[0];
+        if (std::getenv("Q4MTP_TRACE")) {   // did the block actually move the state, or is it a dead residual?
+            const float* z = mtp_z.as<float>();
+            for (uint32_t c = 0; c < HC; ++c) {
+                double s2 = 0; for (uint32_t i = 0; i < NE; ++i) { const float v = z[c * NE + i]; s2 += (double)v * v; }
+                std::fprintf(stderr, "mtp block out: stream %u rms=%.6f (in was eh_proj)\n", c, std::sqrt(s2 / NE));
+            }
+        }
         std::fprintf(stderr, "mtp draft: trunk=%d draft=%d %s\n", trunk_nxt, draft_nxt,
                      draft_nxt == trunk_nxt ? "MATCH" : "miss");
         outidx.as<uint32_t>()[0] = (uint32_t)trunk_nxt;   // caller must still see the trunk answer
