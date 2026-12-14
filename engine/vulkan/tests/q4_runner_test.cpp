@@ -141,7 +141,32 @@ int main(int argc, char** argv) {
         const int NT = std::getenv("Q4DEC_N") ? std::atoi(std::getenv("Q4DEC_N")) : 32;
         auto t0 = std::chrono::steady_clock::now();
         int cur = nxt;
-        for (int i = 1; i < NT; ++i) { cur = r.step(cur); if (std::getenv("Q4DBGTOK")) std::fprintf(stderr, "dbgfull i=%d cur=%d streams0=%g\n", i, cur, r.streams_ptr()[0]); }
+        std::vector<int> seq;  // Q4SEQ_GOLD: a decoded sequence, not just the first argmax.
+        seq.push_back(cur);
+        for (int i = 1; i < NT; ++i) { cur = r.step(cur); seq.push_back(cur); if (std::getenv("Q4DBGTOK")) std::fprintf(stderr, "dbgfull i=%d cur=%d streams0=%g\n", i, cur, r.streams_ptr()[0]); }
+        // A one-token gate passes while a 31-token sequence silently diverges (measured: a
+        // barrier-removal experiment printed 279 here but decoded to 220/198). So print the
+        // whole sequence and, when Q4SEQ_GOLD names a reference file, diff against it.
+        {
+            std::string line = "seq:";
+            for (size_t i = 0; i < seq.size(); ++i) line += " " + std::to_string(seq[i]);
+            std::fprintf(stderr, "%s\n", line.c_str());
+            if (const char* g = std::getenv("Q4SEQ_GOLD")) {
+                std::FILE* f = std::fopen(g, "rb");
+                if (!f) { std::fprintf(stderr, "seqgold: cannot open %s\n", g); ++bad; }
+                else {
+                    std::string want; char buf[4096]; size_t n;
+                    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) want.append(buf, n);
+                    std::fclose(f);
+                    auto trim = [](std::string v) {
+                        while (!v.empty() && (v.back() == '\n' || v.back() == ' ' || v.back() == '\r')) v.pop_back();
+                        return v;
+                    };
+                    if (trim(want) == trim(line)) std::fprintf(stderr, "seqgold: PASS (%zu tokens)\n", seq.size());
+                    else { std::fprintf(stderr, "seqgold: FAIL - sequence differs from %s\n", g); ++bad; }
+                }
+            }
+        }
         auto t1 = std::chrono::steady_clock::now();
         double s = std::chrono::duration<double>(t1 - t0).count();
         std::fprintf(stderr, "decode: %d tok in %.3fs = %.1f tok/s (last=%d)\n", NT - 1, s, (NT - 1) / s, cur);
