@@ -1446,7 +1446,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                     arena_soff[2] = aln(arena_soff[1] + (uint64_t)res_nmiss * (mxu / 256), LALIGN);
                     const uint64_t set_bytes = aln(arena_soff[2] + (uint64_t)res_nmiss * (mxd / 256), LALIGN);
                     for (int s2 = 0; s2 < 3; ++s2) arena_stage_off[s2] = (uint64_t)s2 * set_bytes;  // leg204: relative to stage buffer
-                    if (cm2_on && (M % 256 == 0) && !pf_headlog.bytes) pf_headlog = ctx.alloc_device((size_t)256 * 248320 * 4);  // leg204 FIX: headlog chunk device-resident BEFORE arena (RES2 heap0 exhausts -> sysmem mirror in 2 pieces; single cm2_q5k dispatch spanning pieces binds piece0 only, rows>=piece0_rows lost (zero runs 136..255))
+                    if (cm2_on && (M % 128 == 0) && !pf_headlog.bytes) pf_headlog = ctx.alloc_device((size_t)128 * 248320 * 4);  // leg205: 128-row chunk (127MiB saved vs 256)  // leg204 FIX: headlog chunk device-resident BEFORE arena (RES2 heap0 exhausts -> sysmem mirror in 2 pieces; single cm2_q5k dispatch spanning pieces binds piece0 only, rows>=piece0_rows lost (zero runs 136..255))
                     arena_split = nlay / 2;  // leg204: resident halves each < 4GiB SSBO range (RES2 total 4.95GiB measured last=0)
                     if (arena_split < 1) arena_split = 1; if (arena_split > nlay - 1) arena_split = nlay - 1;  // leg204: clamp (split==nlay read res_off OOB)
                     arena_hi_base = res_off[arena_split][0] - res_off[arena_split][0] % LALIGN;  // leg204 FIX: hi_base rounded DOWN to LALIGN=lcm(66,74,82,98) multiple so (res_off-hi_base)/bb_of is EXACT for every kind (truncation misaligned hi reads by <bb bytes -> NaN scales; il20 exact-by-luck, il21+ poisoned)
@@ -2056,27 +2056,28 @@ int Runner::prefill(const int32_t* toks, int M_) {
             flushsync();
             pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
         }
-    } else if (cm2_on && !std::getenv("Q4CM2Q5") && M % 256 == 0 && ROWS % 64 == 0 && NE % 256 == 0) {  // leg179: cm2 Q5_K lm_head (probe 12.35 TFLOPS vs q5_gemm 5.6)
+    } else if (cm2_on && !std::getenv("Q4CM2Q5") && M % 128 == 0 && ROWS % 64 == 0 && NE % 256 == 0) {  // leg179: cm2 Q5_K lm_head (probe 12.35 TFLOPS vs q5_gemm 5.6)
         const uint32_t DTK5 = std::getenv("Q4DENSE_TK") ? (uint32_t)atoi(std::getenv("Q4DENSE_TK")) : 64;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash)
-        const std::array<uint32_t, 8> key = {M, ROWS, NE, 256, 64, DTK5, 0, ROWS};
+        const uint32_t HEADCHUNK = 128;  // leg205: 128-row lm_head chunks (TILE_M=128; frees 127MiB heap0 vs 256, RES3 +~5 tok/s interleaved, RES2 662->736)
+        const std::array<uint32_t, 8> key = {M, ROWS, NE, HEADCHUNK, 64, DTK5, 0, ROWS};
         auto itp = cm2_pipes.find(key);
         if (itp == cm2_pipes.end()) {
             if (cm2_lib < 0) cm2_lib = ctx.compile({"cm2_q5k.comp"});
-            vk::Constants cst; cst.u(0, M).u(1, ROWS).u(2, NE).u(3, 256).u(4, 64).u(5, DTK5).u(7, ROWS);  // leg201
+            vk::Constants cst; cst.u(0, M).u(1, ROWS).u(2, NE).u(3, HEADCHUNK).u(4, 64).u(5, DTK5).u(7, ROWS);  // leg201
             itp = cm2_pipes.emplace(key, ctx.pipeline(cm2_lib, "cm2_q5k", cst)).first;
         }
         if (!act16t.bytes) act16t = ctx.alloc((size_t)8 << 20);  // leg182: fixed-size, never realloc (see gemm_b)
-        if (!pf_headlog.bytes) pf_headlog = ctx.alloc_device((size_t)256 * ROWS * 4);  // leg204: fixed 256-row chunk buffer, never realloc (leg182 rule)
-        for (uint32_t c0 = 0; c0 < M; c0 += 256) {  // leg204: chunked lm_head (full-M logits freed 254MiB heap0 for arena); per-chunk act transpose into act16t base (B-offset into cm2 kernel measured wrong)
+        if (!pf_headlog.bytes) pf_headlog = ctx.alloc_device((size_t)HEADCHUNK * ROWS * 4);  // leg204: fixed chunk buffer, never realloc (leg182 rule)
+        for (uint32_t c0 = 0; c0 < M; c0 += HEADCHUNK) {  // leg204: chunked lm_head (full-M logits freed 254MiB heap0 for arena); per-chunk act transpose into act16t base (B-offset into cm2 kernel measured wrong)
             {   vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
                 dq.args = {vk::Arg::B(pf_mixed, (size_t)c0 * NE * 4), vk::Arg::B(act16t), vk::Arg::V(M), vk::Arg::V(NE), vk::Arg::V(NE)};  // leg204: act stride=full M (kernel spec M)
-                dq.grid[0] = (NE + 31) / 32; dq.grid[1] = (256 + 31) / 32; dq.tg[0] = 256; run1(dq); }
+                dq.grid[0] = (NE + 31) / 32; dq.grid[1] = (HEADCHUNK + 31) / 32; dq.tg[0] = 256; run1(dq); }
             vk::Dispatch d; d.p = &itp->second;
             d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(act16t), vk::Arg::B(pf_headlog)};
             d.grid[0] = (ROWS + 63) / 64; d.grid[1] = 1; d.tg[0] = 256; run1(d);
             vk::Dispatch da; da.p = &pipe["argmax_rows"];
             da.args = {vk::Arg::B(pf_headlog), vk::Arg::B(pf_outidx, (size_t)c0 * 4), vk::Arg::V(ROWS)};
-            da.grid[0] = 256; da.tg[0] = 256; run1(da);
+            da.grid[0] = HEADCHUNK; da.tg[0] = 256; run1(da);
         }
         flushsync();
         for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
