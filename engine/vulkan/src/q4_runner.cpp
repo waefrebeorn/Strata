@@ -578,6 +578,18 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         }
         if (!q8conv.empty()) std::fprintf(stderr, "runner: %zu gate_inp tensors converted to Q8_0\n", q8conv.size());
     }
+    if (std::getenv("Q4MTP_PROBE")) {   // leg215: is the blk.40 MTP block actually resident on the GPU?
+        const char* want[] = {"blk.40.nextn.eh_proj.weight", "blk.40.nextn.hc_head_down.weight",
+                              "blk.40.nextn.hc_head_up.weight", "blk.40.nextn.enorm.weight",
+                              "blk.40.nextn.hnorm.weight", "blk.40.nextn.hc_head_norm.weight",
+                              "blk.40.attn_q.weight", "blk.40.ffn_gate_exps.weight", "output.weight"};
+        for (const char* w : want) {
+            auto it = dev.find(w);
+            std::fprintf(stderr, "q4mtp: %-38s %s %zu B\n", w,
+                         it != dev.end() ? "RESIDENT" : "absent  ",
+                         it != dev.end() ? it->second.bytes : (size_t)0);
+        }
+    }
     std::fprintf(stderr, "runner: %zu dense tensors, %.2f GiB uploaded, max expert %.0f KiB\n",
                  dev.size(), up_bytes / 1073741824.0, maxexp / 1024.0);
     return true;
