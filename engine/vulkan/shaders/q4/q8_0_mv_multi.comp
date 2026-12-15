@@ -1,0 +1,73 @@
+// q8_0_mv_multi.comp - fused multi-matrix Q8_0 GEMV (leg284): one dispatch covers several matrices that
+// share the same x (per-layer dense group). Warp-per-row, 8 rows/WG as q8_0_mv.
+// MT (binding 3): per matrix 3 uints { woff_bytes, rows, yoff_f32 }. Push { n_in, total_rows, nmat, out_scale }.
+// q8_0_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row Q8_0 GEMV (8 rows/WG256); lane owns 1 elem/block - Q8_0 matvec (M=1) for Qwen4 small dense weights (ty8:
+// hc down_inject [8192,260], router gate_inp [2048,256], eq 232 tensors).
+// One thread per output row. Block = 34 bytes / 32 elems: d(fp16) + qs[32]
+// int8; value = d * qs[j]. Packed word loads (8 bytes per get64-ish pair).
+// Buffers: W, X f32, Y f32 * out_scale (push float; HC folds 1/hc here).
+// Push {n_in, rows, out_scale}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+
+uint byte_at(uint idx) {
+    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+float half_at(uint byte_idx) {
+    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
+    return unpackHalf2x16(word).x;
+}
+uint get32(uint byteoff) {
+    const uint wi = byteoff >> 2u;
+    const uint sh = (byteoff & 3u) * 8u;
+    if (sh == 0u) return w[wi];
+    return (w[wi] >> sh) | (w[wi + 1u] << (32u - sh));
+}
+float s8(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
+
+layout(set = 0, binding = 3) readonly buffer MT { uint mt[]; };
+layout(push_constant) uniform PC { uint n_in; uint total_rows; uint nmat; float out_scale; } pc;
+
+shared float red[256];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint warp = t >> 5u;
+    const uint lane = t & 31u;
+    const uint gr = gl_WorkGroupID.x * 8u + warp;
+    uint m = 0u, k = gr;
+    while (m + 1u < pc.nmat && k >= mt[m * 3u + 1u]) { k -= mt[m * 3u + 1u]; ++m; }
+    const uint woff = mt[m * 3u + 0u];
+    const uint mrows = mt[m * 3u + 1u];
+    const uint yoff = mt[m * 3u + 2u];
+    const bool live = gr < pc.total_rows && k < mrows;
+    const uint nb = pc.n_in / 32u;
+    const uint base = live ? woff + k * nb * 34u : 0u;
+    float acc = 0.0;
+    if (live) {
+        for (uint b = 0u; b < nb; ++b) {
+            const uint blk = base + b * 34u;
+            const float d = half_at(blk);
+            const uint qb = byte_at(blk + 2u + lane);
+            acc += d * s8(qb) * x[b * 32u + lane];
+        }
+    }
+    acc *= pc.out_scale;
+    red[t] = acc;
+    barrier();
+    if (lane < 16u) red[t] += red[t + 16u];
+    barrier();
+    if (lane < 8u) red[t] += red[t + 8u];
+    barrier();
+    if (lane < 4u) red[t] += red[t + 4u];
+    barrier();
+    if (lane < 2u) red[t] += red[t + 2u];
+    barrier();
+    if (lane == 0u && live) y[yoff + k] = red[t] + red[t + 1u];
+}
