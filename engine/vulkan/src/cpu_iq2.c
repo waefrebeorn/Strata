@@ -1,6 +1,9 @@
 /* cpu_iq2.c - host IQ2_XXS decode (scalar reference). See cpu_iq2.h. */
 #include "cpu_iq2.h"
 #include <string.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 static const uint64_t IQ2XXS_GRID[256] = {
 0x0808080808080808,0x080808080808082b,0x0808080808081919,0x0808080808082b08,
@@ -101,7 +104,7 @@ static float h2f(uint16_t h) {
     return f;
 }
 
-float cpu_iq2xxs_block(const uint8_t* block, const float* x) {
+float cpu_iq2xxs_block_scalar(const uint8_t* block, const float* x) {
     uint16_t db; memcpy(&db, block, 2);
     const float d = h2f(db);
     const uint16_t* qs16 = (const uint16_t*)(block + 2);
@@ -123,9 +126,50 @@ float cpu_iq2xxs_block(const uint8_t* block, const float* x) {
     return total;
 }
 
+#if defined(__AVX2__)
+// AVX2: per 8-weight chunk the grid entry expands to 8 floats (cvtepu8_epi32), the ksigns byte becomes a
+// per-lane sign mask via variable shift, the sign is an XOR of bit 31 (leg275).
+static float block_avx2(const uint8_t* block, const float* x) {
+    uint16_t db; memcpy(&db, block, 2);
+    const float d = h2f(db);
+    const uint16_t* qs16 = (const uint16_t*)(block + 2);
+    const __m256i cnt = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ++ib) {
+        uint32_t aux[2]; memcpy(aux, qs16 + 4 * ib, 8);
+        const uint8_t* aux8 = (const uint8_t*)aux;
+        const __m256 vdb = _mm256_set1_ps(d * (0.5f + (float)(aux[1] >> 28)) * 0.25f);
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t signs = KSIGNS[(aux[1] >> (7 * l)) & 127];
+            const uint8_t* g = (const uint8_t*)&IQ2XXS_GRID[aux8[l]];
+            __m128i g8 = _mm_loadl_epi64((const __m128i*)(const void*)g);
+            __m256 q = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(g8));
+            __m256i bit = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)signs), cnt), one);
+            __m256i mask = _mm256_slli_epi32(_mm256_sub_epi32(zero, bit), 31);
+            q = _mm256_xor_ps(q, _mm256_castsi256_ps(mask));
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(q, vdb), _mm256_loadu_ps(x + ib * 32 + l * 8), acc);
+        }
+    }
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    return _mm_cvtss_f32(s4);
+}
+#endif
+
 float cpu_iq2xxs_row(const uint8_t* wrow, const float* x, uint32_t n_in) {
     float acc = 0.0f;
     const uint32_t nb = n_in / 256u;
     for (uint32_t b = 0; b < nb; ++b) acc += cpu_iq2xxs_block(wrow + (size_t)b * 66u, x + b * 256u);
     return acc;
+}
+
+float cpu_iq2xxs_block(const uint8_t* block, const float* x) {
+#if defined(__AVX2__)
+    return block_avx2(block, x);
+#else
+    return cpu_iq2xxs_block_scalar(block, x);
+#endif
 }
