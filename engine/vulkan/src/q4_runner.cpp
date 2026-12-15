@@ -1565,6 +1565,28 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
         outval.as<float>()[0] = (float)trunk_nxt;
         streams = trunk_streams;
     }
+    // leg244: standalone k-token verify cost probe, independent of the MTP draft path (which does not execute in
+    // this runner). prefill() is the only batched forward we have; if M rows cost far less than M single decode
+    // steps, speculative decoding pays - and that is how Strata reaches 113 tok/s on this box (--spec 2).
+    if (const char* vk_env = std::getenv("Q4VERIFY_STANDALONE")) {
+        const int32_t seed = (int32_t)outidx.as<uint32_t>()[0];
+        for (const char* q = vk_env; *q; ) {
+            int k = std::atoi(q);
+            while (*q && *q != ',') ++q;
+            if (*q == ',') ++q;
+            if (k < 1) continue;
+            std::vector<int32_t> tv((size_t)k, seed);
+            for (int rep = 0; rep < 2; ++rep) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const int rc = prefill(tv.data(), k);
+                flushsync();
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double>(t1 - t0).count() * 1e3;
+                std::fprintf(stderr, "vstd: M=%d rep=%d rc=%d total=%.2fms (%.2f ms/token) argmax=%d\n",
+                             k, rep, rc, ms, ms / k, pf_argmax.empty() ? -1 : pf_argmax.back());
+            }
+        }
+    }
     return (int)outidx.as<uint32_t>()[0];
 }
 
