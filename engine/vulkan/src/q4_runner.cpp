@@ -344,8 +344,8 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_prepb.comp", "gdn_cm2.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",  // leg200
                            "qsa_split.comp", "qsa_attn.comp", "qsa_gate.comp", "fa_cm2.comp", "fa_up.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",  // leg203 fa_cm2+qsa_gate
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q4k_mvk4_bench.comp", "q8_0_mvk4_bench.comp", "iq2xs_mvk4_bench.comp", "q8_0_mv_ilp.comp", "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
-    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "q8_0_mv_ilp", "q8_0_mvk4_bench", "iq2xs_mvk4_bench", "q4k_mvk4_bench", "mk_gdn", "q4k_mv_ilp", "q4k_mv_q", "q4k_mv_x", "mtp_input", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
+                           "q4k_mvk4_bench.comp", "q4k_mvk4.comp", "q8_0_mvk4_bench.comp", "iq2xs_mvk4_bench.comp", "q8_0_mv_ilp.comp", "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
+    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "q8_0_mv_ilp", "q8_0_mvk4_bench", "iq2xs_mvk4_bench", "q4k_mvk4_bench", "q4k_mvk4", "mk_gdn", "q4k_mv_ilp", "q4k_mv_q", "q4k_mv_x", "mtp_input", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "iq4nl_embed_st", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2", "fa_up",  // leg203 + leg212
@@ -1619,6 +1619,19 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
             d.args = {vk::Arg::B((W16 && woff == 0) ? *W16 : W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
                       vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride), vk::Arg::V(scale)};  // leg174: scale push
             d.grid[0] = (N + 15) / 16; d.grid[1] = M; d.tg[0] = 256; run1(d);  // leg159
+            return;
+        }
+        if (type == 4 && M >= 4 && woff == 0 && xstride == K && ystride == N && std::getenv("Q4BATCH4")) {  // leg248: batched Q4_K matvec - 4 tokens/dispatch, weight block decoded once
+            const uint32_t fours = M / 4u;
+            for (uint32_t t = 0; t < fours * 4u; t += 4u) {
+                vk::Dispatch d; d.p = &pipe["q4k_mvk4"];
+                d.args = {vk::Arg::B(W), vk::Arg::B(X, xoff + (size_t)t * xstride * 4),
+                          vk::Arg::B(Y, yoff + (size_t)t * ystride * 4),
+                          vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(scale)};
+                d.grid[0] = (N + 15u) / 16u; d.tg[0] = 256; run1(d);
+            }
+            for (uint32_t t = fours * 4u; t < M; ++t)
+                gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
             return;
         }
         for (uint32_t t = 0; t < M; ++t)
