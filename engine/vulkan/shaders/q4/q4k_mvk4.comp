@@ -1,0 +1,123 @@
+// q4k_mvk4.comp - K=4 row Q4_K matvec: ONE weight unpack per block, applied to four activation rows.
+//
+// STATUS: written and compiled, NOT yet wired into the runner and NOT measured. Do not treat as a result.
+//
+// Contract (docs/research/MULTIROW-VERIFY-DESIGN.md): a verification pass must load each weight block once per
+// dispatch and apply it to K rows, instead of running K narrow passes. This kernel does exactly that: the
+// header + scale unpack is per BLOCK (shared by all four rows), and only the small per-row dot repeats.
+// K=4 is inside the ops:byte free regime (~31 for this GPU class); prefill already proves the regime pays
+// (2.4 ms/row at M=256 vs 28.0 ms/row at M=1, 11.7x).
+//
+// Layout: X holds 4 rows stacked, row r at vec4 offset r * (pc.n_in/4). Y is y[r * pc.rows + row].
+// Grid (ceil(rows/16),1,1), local 256 - same as q4k_mv. Push {n_in, rows, out_scale}.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint n_in; uint rows; float out_scale; } pc;
+
+shared float red[256];
+
+void scale_min(uint j, uint sc0, uint sc1, uint sc2, uint sc3, uint sc4, uint sc5,
+               uint sc6, uint sc7, uint sc8, uint sc9, uint sc10, uint sc11,
+               out uint d, out uint m) {
+    if (j < 4u) {
+        d = (j == 0u ? sc0 : j == 1u ? sc1 : j == 2u ? sc2 : sc3) & 63u;
+        m = (j == 0u ? sc4 : j == 1u ? sc5 : j == 2u ? sc6 : sc7) & 63u;
+    } else if (j == 4u) {
+        d = (sc8 & 0xFu) | ((sc0 >> 6u) << 4u);
+        m = (sc8 >> 4u) | ((sc4 >> 6u) << 4u);
+    } else if (j == 5u) {
+        d = (sc9 & 0xFu) | ((sc1 >> 6u) << 4u);
+        m = (sc9 >> 4u) | ((sc5 >> 6u) << 4u);
+    } else if (j == 6u) {
+        d = (sc10 & 0xFu) | ((sc2 >> 6u) << 4u);
+        m = (sc10 >> 4u) | ((sc6 >> 6u) << 4u);
+    } else {
+        d = (sc11 & 0xFu) | ((sc3 >> 6u) << 4u);
+        m = (sc11 >> 4u) | ((sc7 >> 6u) << 4u);
+    }
+}
+
+// One 256-weight block, four activation rows. The unpack below is executed ONCE per block for all four rows.
+void q4k_block4(uint blk, uint b, uint g, uint h, uint bh, uint is, uint itid, uint stride4,
+                inout float a0, inout float a1, inout float a2, inout float a3,
+                inout float b0, inout float b1, inout float b2, inout float b3) {
+    const uvec4 hv = w4[blk >> 4u];
+    const uint hw0 = hv.x, hw1 = hv.y, hw2 = hv.z, hw3 = hv.w;
+    const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
+    const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
+    uint u1, v1;
+    scale_min(is,
+              (hw1 >> 0u) & 0xFFu, (hw1 >> 8u) & 0xFFu, (hw1 >> 16u) & 0xFFu, (hw1 >> 24u) & 0xFFu,
+              (hw2 >> 0u) & 0xFFu, (hw2 >> 8u) & 0xFFu, (hw2 >> 16u) & 0xFFu, (hw2 >> 24u) & 0xFFu,
+              (hw3 >> 0u) & 0xFFu, (hw3 >> 8u) & 0xFFu, (hw3 >> 16u) & 0xFFu, (hw3 >> 24u) & 0xFFu,
+              u1, v1);
+    const float d1 = d * float(u1), m1v = dmin * float(v1);
+    const uint qwb = blk + 16u + g * 32u + bh * 16u;
+    const uint x4 = b * 64u + itid * 4u;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint qb = qwb + k * 4u;
+        const uint w = w4[qb >> 4u][(qb >> 2u) & 3u];
+        const vec4 qv = h == 0u
+            ? vec4(float(w & 0xFu), float((w >> 8u) & 0xFu), float((w >> 16u) & 0xFu), float((w >> 24u) & 0xFu))
+            : vec4(float((w >> 4u) & 0xFu), float((w >> 12u) & 0xFu), float((w >> 20u) & 0xFu), float(w >> 28u));
+        const vec4 xa0 = xv[0u * stride4 + x4 + k];
+        const vec4 xa1 = xv[1u * stride4 + x4 + k];
+        const vec4 xa2 = xv[2u * stride4 + x4 + k];
+        const vec4 xa3 = xv[3u * stride4 + x4 + k];
+        const float p0 = d1 * dot(qv, xa0) - m1v * (xa0.x + xa0.y + xa0.z + xa0.w);
+        const float p1 = d1 * dot(qv, xa1) - m1v * (xa1.x + xa1.y + xa1.z + xa1.w);
+        const float p2 = d1 * dot(qv, xa2) - m1v * (xa2.x + xa2.y + xa2.z + xa2.w);
+        const float p3 = d1 * dot(qv, xa3) - m1v * (xa3.x + xa3.y + xa3.z + xa3.w);
+        if ((k & 1u) == 0u) {
+            a0 += p0; a1 += p1; a2 += p2; a3 += p3;
+        } else {
+            b0 += p0; b1 += p1; b2 += p2; b3 += p3;
+        }
+    }
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint grp = t >> 4u;
+    const uint itid = t & 15u;
+    const uint row = gl_WorkGroupID.x * 16u + grp;
+    const bool live = row < pc.rows;
+    const uint nb = pc.n_in / 256u;
+    const uint base = live ? row * nb * 144u : 0u;
+    const uint stride4 = pc.n_in / 4u;
+    const uint g = itid >> 2u;
+    const uint h = (itid >> 1u) & 1u;
+    const uint bh = itid & 1u;
+    const uint is = 2u * g + h;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;
+    if (live) {
+        uint b = 0u;
+        for (; b + 1u < nb; b += 2u) {
+            q4k_block4(base + b * 144u, b, g, h, bh, is, itid, stride4, a0, a1, a2, a3, b0, b1, b2, b3);
+            q4k_block4(base + (b + 1u) * 144u, b + 1u, g, h, bh, is, itid, stride4, a0, a1, a2, a3, b0, b1, b2, b3);
+        }
+        if (b < nb) q4k_block4(base + b * 144u, b, g, h, bh, is, itid, stride4, a0, a1, a2, a3, b0, b1, b2, b3);
+    }
+    float s0 = a0 + b0, s1 = a1 + b1, s2 = a2 + b2, s3 = a3 + b3;
+    // four sequential 16-wide reductions, one per row, over the same shared array
+    for (uint r = 0u; r < 4u; ++r) {
+        float v = (r == 0u) ? s0 : (r == 1u) ? s1 : (r == 2u) ? s2 : s3;
+        red[t] = v;
+        barrier();
+        if (itid < 8u) red[t] += red[t + 8u];
+        barrier();
+        if (itid < 4u) red[t] += red[t + 4u];
+        barrier();
+        if (itid < 2u) red[t] += red[t + 2u];
+        barrier();
+        if (itid == 0u && live) y[r * pc.rows + row] = (red[t] + red[t + 1u]) * pc.out_scale;
+        barrier();
+    }
+}
