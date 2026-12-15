@@ -97,16 +97,16 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     switch (type) {
         // leg242: q4k_mv_ilp (two superblocks in flight) is now the DEFAULT - 3 interleaved rounds at N=64 gave
         // medians 34.7 base vs 36.0 ilp (+3.7%, parity exact per leg214). Q4NILP=1 restores the single-flight body.
-        case 12: nm = q4idot ? "q4k_mv_idot" : (std::getenv("Q4MVK") ? "q4k_mvk4_bench" : (std::getenv("Q4NILP") ? "q4k_mv" : "q4k_mv_ilp")); break;   // leg245: Q4MVK=4 -> K=4 rows of arithmetic, one output (bench)
+        case 12: nm = q4idot ? "q4k_mv_idot" : (std::getenv("Q4NILP") ? "q4k_mv" : "q4k_mv_ilp"); break;   // leg245: Q4MVK=4 -> K=4 rows of arithmetic, one output (bench)
         case 16: nm = "iq2xxs_mv"; break;
-        case 17: nm = std::getenv("IQ2MVK") ? "iq2xs_mvk4_bench" : "iq2xs_mv"; break;   // leg247
+        case 17: nm = "iq2xs_mv"; break;   // leg247
         case 22: nm = "iq2s_mv"; break;
         case 18: nm = "iq3xxs_mv"; break;
         case 14: nm = packed ? "q6k_mv_pk" : (mv3 ? "q6k_mv3" : "q6k_mv"); break;  // leg207: q6k_mv3 (16-thread groups) default; Q4MVLEGACY=1 -> q6k_mv
 
         // leg243: q8_0_mv_ilp (two blocks in flight) measured SLOWER - 35.2/35.1 vs 36.0/35.8 - so the original
         // stays the default and the ILP body is kept behind Q8ILP=1 for future experiments.
-        case 8: nm = std::getenv("Q8MVK") ? "q8_0_mvk4_bench" : (std::getenv("Q8ILP") ? "q8_0_mv_ilp" : "q8_0_mv"); break;   // leg246
+        case 8: nm = std::getenv("Q8ILP") ? "q8_0_mv_ilp" : "q8_0_mv"; break;   // leg246
         case 30: nm = "bf16_mv"; break;
         case 0: nm = "f32_mv"; break;
         default: std::fprintf(stderr, "runner: no GEMV for type %u\n", type); return;
@@ -344,8 +344,8 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "gdn_prep_l2.comp", "gdn_step.comp", "gdn_prepb.comp", "gdn_cm2.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",  // leg200
                            "qsa_split.comp", "qsa_attn.comp", "qsa_gate.comp", "fa_cm2.comp", "fa_up.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",  // leg203 fa_cm2+qsa_gate
                            "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-                           "q4k_mvk4_bench.comp", "q4k_mvk4.comp", "q8_0_mvk4_bench.comp", "iq2xs_mvk4_bench.comp", "q8_0_mv_ilp.comp", "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
-    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "q8_0_mv_ilp", "q8_0_mvk4_bench", "iq2xs_mvk4_bench", "q4k_mvk4_bench", "q4k_mvk4", "mk_gdn", "q4k_mv_ilp", "q4k_mv_q", "q4k_mv_x", "mtp_input", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
+                           "q4k_mvk4.comp", "q8_0_mv_ilp.comp", "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp", "sort32.comp", "stream_bcast.comp", "route_slots.comp", "gather_pickrows.comp", "qsa_rope_norm_g.comp", "qsa_attn_g.comp", "kv_store_g.comp", "ple_rows.comp", "ple_shift.comp", "ple_embed.comp", "iq2xxs_gu.comp", "cm2_gemm2.comp", "act_f16t.comp", "act_f16t2.comp", "silu_tpose.comp", "f16_mv.comp", "cm2_q5k.comp"});  // leg170+leg176+leg179 (cm2_q6k per-shape on demand, leg181)
+    const char* names[] = {"q4k_mv", "q6k_mv", "q6k_mv3", "q4k_mv_idot", "q8_act32", "q6k_mv_pk", "q8_0_mv", "q8_0_mv_ilp", "q4k_mvk4", "mk_gdn", "q4k_mv_ilp", "q4k_mv_q", "q4k_mv_x", "mtp_input", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
                            "bf16_mv", "iq4nl_embed", "iq4nl_embed_st", "q5k_logits", "q5k_logits_pk", "argmax_reduce", "hc_norm_gamma",
                            "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
                            "gdn_prep_l2", "gdn_step", "gdn_prepb", "gdn_cm2", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn", "qsa_gate", "fa_cm2", "fa_up",  // leg203 + leg212
