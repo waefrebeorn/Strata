@@ -16,6 +16,9 @@ int main(int argc, char** argv) {
     const uint32_t rows = argc > 2 ? (uint32_t)atoi(argv[2]) : 12288;
     const uint32_t n_in = argc > 3 ? (uint32_t)atoi(argv[3]) : 2048;
     const int iters = argc > 4 ? atoi(argv[4]) : 50;
+    // nmats > 1 streams COLD matrices: the single-matrix bench re-reads 14 MB that fits in this
+    // GPU's L2, so it reports L2 bandwidth, not the DRAM efficiency decode actually gets.
+    const uint32_t nmats = argc > 5 ? (uint32_t)atoi(argv[5]) : 1;
     const uint32_t wbytes = rows * (n_in / 256u) * 144u;
 
     vk::Context ctx;
@@ -23,13 +26,14 @@ int main(int argc, char** argv) {
     int lib = ctx.compile({std::string(kern) + ".comp"});
     vk::Pipeline p = ctx.pipeline(lib, kern);
 
-    vk::Buffer W = ctx.alloc(wbytes), X = ctx.alloc(n_in * 4), Y = ctx.alloc(rows * 4);
-    std::memset(W.ptr, 1, wbytes);
+    vk::Buffer W = ctx.alloc((size_t)wbytes * nmats), X = ctx.alloc(n_in * 4), Y = ctx.alloc(rows * 4);
+    std::memset(W.ptr, 1, (size_t)wbytes * nmats);
     std::memset(X.ptr, 0, n_in * 4);
 
     vk::Dispatch d; d.p = &p;
     d.args = {vk::Arg::B(W), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows)};
-    d.grid[0] = (rows + 15) / 16; d.tg[0] = 256;
+    const uint32_t rpw = std::string(kern).find("t32") != std::string::npos ? 8u : 16u;
+    d.grid[0] = (rows + rpw - 1) / rpw; d.tg[0] = 256;
 
     // parity: does the second kernel agree with the first within FP reordering?
     vk::Buffer Y2 = ctx.alloc(rows * 4);
@@ -47,10 +51,17 @@ int main(int argc, char** argv) {
     }
 
     ctx.run({d});                                    // warm
-    std::vector<vk::Dispatch> v(iters, d);
+    std::vector<vk::Dispatch> v;
+    v.reserve((size_t)iters);
+    for (int i = 0; i < iters; ++i) {
+        vk::Dispatch di = d;
+        di.args[0] = vk::Arg::B(W, (size_t)(i % nmats) * wbytes);
+        v.push_back(di);
+    }
     const double ms = ctx.run(v) * 1e3 / iters;
     const double gb = (double)wbytes / 1e9;
-    std::fprintf(stderr, "%s rows=%u n_in=%u  %.3f ms/gemv  %.1f GB/s  (%.1f%% of 384 GB/s)\n",
-                 kern, rows, n_in, ms, gb / (ms * 1e-3), 100.0 * gb / (ms * 1e-3) / 384.0);
+    std::fprintf(stderr, "%s rows=%u n_in=%u nmats=%u (%.0f MB streamed)  %.3f ms/gemv  %.1f GB/s  (%.1f%% of 384 GB/s)\n",
+                 kern, rows, n_in, nmats, (double)wbytes * nmats / 1e6, ms,
+                 gb / (ms * 1e-3), 100.0 * gb / (ms * 1e-3) / 384.0);
     return 0;
 }
