@@ -820,7 +820,7 @@ void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time;
 }
 int Runner::step_impl(int32_t tok) {
     ensure_pool();  // leg199
-    static const uint32_t hot_cal = env_Q4HOT_CAL ? (uint32_t)std::atoi(std::getenv("Q4HOT_CAL")) : 16u;
+    static const uint32_t hot_cal = (uint32_t)env_i_Q4HOT_CAL;
     if (hot_auto && hot_cal && pos >= hot_cal && pos % hot_cal == 0u) {   // leg235: recalibrate periodically - protection is just list moves
         std::unordered_map<uint32_t, uint32_t> cnt;
         for (size_t i = 0; i < hot_cnt.size(); ++i) if (hot_cnt[i]) cnt[(uint32_t)i] = hot_cnt[i];
@@ -1004,7 +1004,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
             // removes. Opt-in only (Q4MK_ON=1) as the fusion harness.
             const bool mk = env_Q4MK_ON;
             if (mk) {
-                static const uint32_t mkn = env_Q4MK_NWG ? (uint32_t)std::atoi(std::getenv("Q4MK_NWG")) : 80u;
+                static const uint32_t mkn = (uint32_t)env_i_Q4MK_NWG;
                 gemv_d(DWd(blk(il, "attn_qkv_gate.weight"), tq->type), mixed, qkvz, tq->type, NE, CONVD + VD);
                 gemv_d(DWd(blk(il, "ssm_beta_alpha.weight"), tb->type), mixed, ba, tb->type, NE, 2 * NVH);
                 vk::Dispatch d; d.p = &pipe["mk_gdn"];
@@ -1650,7 +1650,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
         dq.args = {vk::Arg::B(X, xoff), vk::Arg::B(act16t4), vk::Arg::V(M), vk::Arg::V(K), vk::Arg::V(xstride)};
         dq.grid[0] = (K + 31) / 32; dq.grid[1] = (M + 31) / 32; dq.tg[0] = 256; run1(dq);  // leg184: act_f16t2 tiled transpose grid
-        const uint32_t DTK = env_Q4DENSE_TK ? (uint32_t)atoi(std::getenv("Q4DENSE_TK")) : 64;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash) dense TK sweep (probe TK32 +42%)
+        const uint32_t DTK = (uint32_t)env_i_Q4DENSE_TK;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash) dense TK sweep (probe TK32 +42%)
         const std::array<uint32_t, 8> key{M, N, K, 128u, 64u, DTK, 12u, ystride};  // leg184: key[6]=type tag (was 0; q4/q6 keys collided on same shapes)
         auto pit = cm2_pipes.find(key);
         if (pit == cm2_pipes.end()) {
@@ -1669,7 +1669,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
         dq.args = {vk::Arg::B(X, xoff), vk::Arg::B(act16t), vk::Arg::V(M), vk::Arg::V(K), vk::Arg::V(xstride)};
         dq.grid[0] = (K + 31) / 32; dq.grid[1] = (M + 31) / 32; dq.tg[0] = 256; run1(dq);  // leg184: act_f16t2 tiled transpose grid
-        const uint32_t DTK = env_Q4DENSE_TK ? (uint32_t)atoi(std::getenv("Q4DENSE_TK")) : 64;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash) dense TK sweep (probe TK32 +42%)
+        const uint32_t DTK = (uint32_t)env_i_Q4DENSE_TK;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash) dense TK sweep (probe TK32 +42%)
         const std::array<uint32_t, 8> key{M, N, K, 128u, 64u, DTK, 14u, ystride};  // leg184: key[6]=type tag
         auto pit = cm2_pipes.find(key);
         if (pit == cm2_pipes.end()) {
@@ -1688,7 +1688,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
         dq.args = {vk::Arg::B(X, xoff), vk::Arg::B(act16t), vk::Arg::V(M), vk::Arg::V(K), vk::Arg::V(xstride)};
         dq.grid[0] = (K + 31) / 32; dq.grid[1] = (M + 31) / 32; dq.tg[0] = 256; run1(dq);  // leg184: act_f16t2 tiled transpose grid
-        const uint32_t DTK = env_Q4DENSE_TK ? (uint32_t)atoi(std::getenv("Q4DENSE_TK")) : 64;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash) dense TK sweep (probe TK32 +42%)
+        const uint32_t DTK = (uint32_t)env_i_Q4DENSE_TK;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash) dense TK sweep (probe TK32 +42%)
         const std::array<uint32_t, 8> key{M, N, K, 128u, 64u, DTK, 8u, ystride};  // leg184: key[6]=type tag
         auto pit = cm2_pipes.find(key);
         if (pit == cm2_pipes.end()) {
@@ -2379,12 +2379,12 @@ int Runner::prefill(const int32_t* toks, int M_) {
             const bool res_layer = layer_res(il);  // leg199 (false when arena empty)
             const int gu_slot = cm2gu16 ? 16 : cm2gu22 ? 22 : 17;  // leg191: 16=iq2xxs_b 17=iq2b 22=iq2s_b  // leg189: DN22 cm2 (il24-31)  // leg188: GU16 cm2 (24 layers) DEFAULT-OFF (TG saves 46ms/2pass GPU but wall wash: host-staging-bound regime; Q4CM2GU_ON=1 enables)  // leg187: cm2_iq2b DN-only grouped IQ2_XS (24 layers il0-23; GU/DN types always differ in this GGUF so all-17 never fires — measured). GU stays incumbent 16-layout; DN reads 16-layout X via xstart16, writes 32-layout via ystart32.
             const uint32_t NP32B = NP + 7936;  // leg187: 32-layout row bound (pad <=31/expert)
-            static const uint32_t CM2TN = env_Q4CM2TN ? (uint32_t)atoi(std::getenv("Q4CM2TN")) : 64;  // leg192 sweep
-            static const uint32_t CM2TK = env_Q4CM2TK ? (uint32_t)atoi(std::getenv("Q4CM2TK")) : 128;  // leg192 sweep; leg201 default 128 (interleaved 713.5 vs 699.3)
-            static const uint32_t CM2TN_GU = env_Q4CM2TN_GU ? (uint32_t)atoi(std::getenv("Q4CM2TN_GU")) : CM2TN;  // leg200 per-side sweep
-            static const uint32_t CM2TK_GU = env_Q4CM2TK_GU ? (uint32_t)atoi(std::getenv("Q4CM2TK_GU")) : CM2TK;
-            static const uint32_t CM2TN_DN = env_Q4CM2TN_DN ? (uint32_t)atoi(std::getenv("Q4CM2TN_DN")) : CM2TN;
-            static const uint32_t CM2TK_DN = env_Q4CM2TK_DN ? (uint32_t)atoi(std::getenv("Q4CM2TK_DN")) : CM2TK;
+            static const uint32_t CM2TN = (uint32_t)env_i_Q4CM2TN;  // leg192 sweep
+            static const uint32_t CM2TK = (uint32_t)env_i_Q4CM2TK;  // leg192 sweep; leg201 default 128 (interleaved 713.5 vs 699.3)
+            static const uint32_t CM2TN_GU = (uint32_t)env_i_Q4CM2TN_GU;  // leg200 per-side sweep
+            static const uint32_t CM2TK_GU = (uint32_t)env_i_Q4CM2TK_GU;
+            static const uint32_t CM2TN_DN = (uint32_t)env_i_Q4CM2TN_DN;
+            static const uint32_t CM2TK_DN = (uint32_t)env_i_Q4CM2TK_DN;
             auto bb_of = [](int s2) { return s2 == 16 ? 66u : s2 == 22 ? 82u : s2 == 18 ? 98u : 74u; };  // leg199 block bytes by slot
             auto cm2iq_gemm = [&](vk::Buffer& Ws, vk::Buffer& Yb, uint32_t N, uint32_t K, uint32_t MX, uint32_t tag, int lib_slot, uint32_t rb, uint32_t sb, uint32_t tn, uint32_t tk, int mr_kind = -1, int mr_il = -1, int mr_set = 0) {  // leg199 rb/sb + leg200 tiles; leg204 mr_kind>=0: arena split dispatch (mode1 resident half + mode2 stage)
                 const std::array<uint32_t, 8> key{NP32B, N, K, 32u, tn, MX, tag, N + tk * 1048576u};  // leg200: key[4]=tn, key[7]=N+tk<<20 (tk distinguishes pipelines)  // leg188: key[5]=MX, key[6]=type tag (16 GU-xxs, 17 DN-xs16, 117 DN-xs32)
@@ -2549,7 +2549,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
         }
     } else if (cm2_on && !env_Q4CM2Q5 && M % 128 == 0 && ROWS % 64 == 0 && NE % 256 == 0) {  // leg179: cm2 Q5_K lm_head (probe 12.35 TFLOPS vs q5_gemm 5.6)
-        const uint32_t DTK5 = env_Q4DENSE_TK ? (uint32_t)atoi(std::getenv("Q4DENSE_TK")) : 64;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash)
+        const uint32_t DTK5 = (uint32_t)env_i_Q4DENSE_TK;  // leg201 default (interleaved 703 vs TK256 677; 32/64/128 wash)
         const uint32_t HEADCHUNK = 128;  // leg205: 128-row lm_head chunks (TILE_M=128; frees 127MiB heap0 vs 256, RES3 +~5 tok/s interleaved, RES2 662->736)
         const std::array<uint32_t, 8> key = {M, ROWS, NE, HEADCHUNK, 64, DTK5, 0, ROWS};
         auto itp = cm2_pipes.find(key);

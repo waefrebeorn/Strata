@@ -63,4 +63,15 @@ static const bool env_Q4STAGE_DMA = std::getenv("Q4STAGE_DMA") != nullptr;
 static const bool env_Q5K_PACKED = std::getenv("Q5K_PACKED") != nullptr;
 static const bool env_Q6K_PACKED = std::getenv("Q6K_PACKED") != nullptr;
 static const bool env_Q8ILP = std::getenv("Q8ILP") != nullptr;
+
+static inline int env_i(const char* n, int d) { const char* v = std::getenv(n); return v ? std::atoi(v) : d; }
+static const int env_i_Q4DENSE_TK = env_i("Q4DENSE_TK", 64);
+static const int env_i_Q4CM2TN = env_i("Q4CM2TN", 64);
+static const int env_i_Q4CM2TK = env_i("Q4CM2TK", 128);
+static const int env_i_Q4CM2TN_GU = env_i("Q4CM2TN_GU", env_i_Q4CM2TN);
+static const int env_i_Q4CM2TK_GU = env_i("Q4CM2TK_GU", env_i_Q4CM2TK);
+static const int env_i_Q4CM2TN_DN = env_i("Q4CM2TN_DN", env_i_Q4CM2TN);
+static const int env_i_Q4CM2TK_DN = env_i("Q4CM2TK_DN", env_i_Q4CM2TK);
+static const int env_i_Q4HOT_CAL = env_i("Q4HOT_CAL", 16);
+static const int env_i_Q4MK_NWG = env_i("Q4MK_NWG", 80);
 #endif
