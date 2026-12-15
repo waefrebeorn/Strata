@@ -119,7 +119,7 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     // and every dispatch here carries a full memory barrier by default. This finds the pairs whose consumer does
     // not actually read the producer's output - those may overlap. seq: is the gate; a wrong token means keep it.
     {
-        static const char* nba = std::getenv("Q4NB_AFTER");
+        static const char* nba = env_s_Q4NB_AFTER;
         static const char* prev_nm = nullptr;
         if (nba && prev_nm && std::strcmp(prev_nm, nba) == 0) d.barrier = false;
         prev_nm = nm;
@@ -302,7 +302,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         if (m == MAP_FAILED) { *err = "mmap " + p; return false; }
         shard_base.push_back(m);
     }
-    if (const char* adv_env = std::getenv("Q4FADVISE")) {  // leg156: prefetch expert ranges (cold skeleton 13.6s fault-bound vs 3.1s warm)
+    if (const char* adv_env = env_s_Q4FADVISE) {  // leg156: prefetch expert ranges (cold skeleton 13.6s fault-bound vs 3.1s warm)
         auto adv_t0 = std::chrono::steady_clock::now();
         if (adv_env[0] == '2') {  // parallel prefetch threads (madvise WILLNEED + readahead(2) measured inert; mode3=explicit reads)
             const int NT = 4;
@@ -355,7 +355,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
                            "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad", "sort32", "stream_bcast", "route_slots", "gather_pickrows", "q6k_mv_pk", "qsa_rope_norm_g", "qsa_attn_g", "kv_store_g", "ple_rows", "ple_shift", "ple_embed", "iq2xxs_gu", "act_f16t", "act_f16t2", "silu_tpose", "f16_mv"};  // leg170+leg176+leg179 (cm2_gemm2/cm2_q5k built per-shape on demand)
     for (auto* n : names) { if (std::string(n) != "fa_cm2" && std::string(n) != "fa_up") pipe[n] = ctx.pipeline(lib, n); }  // leg203: fa_cm2 created below with spec constants (default Br=1 FPEs driver nvvm)
     {   vk::Constants fac;  // leg203 fa_cm2 specs {WGS,Br,Bc,HSK,HSV,Clamp,D_split}: ggml coopmat2 tuning (HD>=256 -> Bc=32)
-        const uint32_t fa_br = 64, fa_bc = env_FA_BC ? (uint32_t)atoi(std::getenv("FA_BC")) : (HD >= 256 ? 32 : 64);
+        const uint32_t fa_br = 64, fa_bc = env_FA_BC ? (uint32_t)atoi(env_s_FA_BC) : (HD >= 256 ? 32 : 64);
         fac.u(0, 128); fac.u(1, fa_br); fac.u(2, fa_bc); fac.u(3, HD); fac.u(4, HD); fac.u(5, getenv("FA_CLAMP") ? (uint32_t)atoi(getenv("FA_CLAMP")) : 0u); fac.u(6, 8);  // leg203: FA_BC env kept for sweep
         pipe["fa_cm2"] = ctx.pipeline(lib, "fa_cm2", fac); }
     if (env_Q4FA_UPSTREAM) {  // leg212: load the ported upstream shader so its
@@ -386,7 +386,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     ple_emb = A(NE); ple_key = A(HID); ple_val = A(NE); ple_kn = A(HID); ple_qn = A(HID);
     ple_gated = A(HID); ple_nrm = A(HID); ple_gate4 = A(HC); ple_hist = A(9 * HID);
     pval = A(1024); pidx = A(1024); outidx = A(1); outval = A(1);
-    if (std::getenv("Q4RESIDENT") && std::atoi(std::getenv("Q4RESIDENT")) == 2 && cap > 2048) cap = 2048;  // leg204: RES2 arena (4.96GiB) needs heap0; tradeoff: ctx <=2048 tokens
+    if (env_s_Q4RESIDENT && std::atoi(env_s_Q4RESIDENT) == 2 && cap > 2048) cap = 2048;  // leg204: RES2 arena (4.96GiB) needs heap0; tradeoff: ctx <=2048 tokens
     const int nl_state = nlay + (mtp_on ? 1 : 0);   // leg217: blk.<nlay> gets its own attn KV + states
     conv_state.assign(nl_state, {}); delta_state.assign(nl_state, {}); kcache.assign(nl_state, {}); vcache.assign(nl_state, {});
     size_t maxexp = 0;
@@ -411,7 +411,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     }
     for (auto& t : model.tensors) if (is_expert3d(t.name)) maxexp = std::max(maxexp, (size_t)t.nbytes);
     {   // resident expert pool (only expert path): default 2048 MiB, Q4RUN_POOL_MIB sizes it
-        const char* pm = std::getenv("Q4RUN_POOL_MIB");
+        const char* pm = env_s_Q4RUN_POOL_MIB;
         size_t budget = pm ? ((size_t)std::atoll(pm) << 20) : ((size_t)3584 << 20);   // leg236: 3584 measured best (30.2 vs 28.8 at 2048, 28.1 at 5120)
         if (!budget) budget = (size_t)3584 << 20;  // Q4RUN_POOL_MIB=0 means default: pool is the only expert path
         if (budget) {
@@ -451,10 +451,10 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
     q4idot = env_Q4IDOT;  // leg147
     gu_fused = env_Q4GU_FUSED;  // leg170
     q5k_pk = env_Q5K_PACKED;  // leg151
-    pfsets = env_Q4PFSETS ? std::max(2, std::min(3, std::atoi(std::getenv("Q4PFSETS")))) : 2;
-    resmod = env_Q4RESIDENT ? std::atoi(std::getenv("Q4RESIDENT")) : 3; if (resmod < 2 || resmod > 16) resmod = 0;  // leg199 default 4; leg202 default 3 (dead pf_pval/pf_edn2 reclaimed; interleaved 731 vs 719)  // leg155 (was 3); leg186: 2 measured +3.4% under DMA2 (577 vs 558), pack neutral; clamp [2,3]: pf_exp* arrays are [3] (SETS=4 segfaulted), SETS=1 wrong (last=0)
+    pfsets = env_Q4PFSETS ? std::max(2, std::min(3, std::atoi(env_s_Q4PFSETS))) : 2;
+    resmod = env_Q4RESIDENT ? std::atoi(env_s_Q4RESIDENT) : 3; if (resmod < 2 || resmod > 16) resmod = 0;  // leg199 default 4; leg202 default 3 (dead pf_pval/pf_edn2 reclaimed; interleaved 731 vs 719)  // leg155 (was 3); leg186: 2 measured +3.4% under DMA2 (577 vs 558), pack neutral; clamp [2,3]: pf_exp* arrays are [3] (SETS=4 segfaulted), SETS=1 wrong (last=0)
     if (q4idot) { xq_scratch = ctx.alloc(1 << 16); xs_scratch = ctx.alloc((1 << 16) / 32 * 4); }
-    const char* arena_env = std::getenv("Q4ARENA");  // leg135/136: 1=full arena, 2=hybrid pool+arena
+    const char* arena_env = env_s_Q4ARENA;  // leg135/136: 1=full arena, 2=hybrid pool+arena
             if (arena_env && arena_env[0] != '0') {
                 arena_g.assign(nlay, vk::Buffer{}); arena_u.assign(nlay, vk::Buffer{}); arena_dn.assign(nlay, vk::Buffer{});
                 yoff_const = ctx.alloc(64);
@@ -512,7 +512,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
         }
     }
 
-    if (const char* pd = std::getenv("Q4PACK")) {  // leg174: load what Strata loads (pack dense.bin BF16)
+    if (const char* pd = env_s_Q4PACK) {  // leg174: load what Strata loads (pack dense.bin BF16)
         pack_mode = true;
         std::string ipath = std::string(pd) + "/index.txt", dpath = std::string(pd) + "/dense.bin";
         struct Row { int kind; uint64_t dst_off, dst_bytes; };
@@ -806,7 +806,7 @@ void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time;
     // from an earlier run (Q4HOTLOAD), or counts gathered live (Q4HOT_AUTO, leg234 - removes the two-pass need).
     // sized by nlay+1: nl_state is a local in init, and +1 covers the MTP layer
     if (env_Q4HOT_AUTO) { hot_auto = true; hot_cnt.assign(((size_t)nlay + 1u) * NEXP, 0u); }
-    if (const char* hl = std::getenv("Q4HOTLOAD")) {
+    if (const char* hl = env_s_Q4HOTLOAD) {
         if (!pool_mapped) { std::fprintf(stderr, "hot: pool is device-local; preload needs the BAR path, skipped\n"); return; }
         std::FILE* hf = std::fopen(hl, "r");
         if (!hf) { std::fprintf(stderr, "hot: cannot open %s\n", hl); return; }
@@ -814,7 +814,7 @@ void Runner::ensure_pool() {  // leg199: lazy decode expert pool (was load-time;
         unsigned key;
         while (std::fscanf(hf, "%u", &key) == 1) ++cnt[key];
         std::fclose(hf);
-        const char* kp = std::getenv("Q4HOT_KEEP");
+        const char* kp = env_s_Q4HOT_KEEP;
         hot_preload(cnt, kp ? (uint32_t)std::atoi(kp) : 32u);
     }
 }
@@ -824,7 +824,7 @@ int Runner::step_impl(int32_t tok) {
     if (hot_auto && hot_cal && pos >= hot_cal && pos % hot_cal == 0u) {   // leg235: recalibrate periodically - protection is just list moves
         std::unordered_map<uint32_t, uint32_t> cnt;
         for (size_t i = 0; i < hot_cnt.size(); ++i) if (hot_cnt[i]) cnt[(uint32_t)i] = hot_cnt[i];
-        const char* kp = std::getenv("Q4HOT_KEEP");
+        const char* kp = env_s_Q4HOT_KEEP;
         hot_preload(cnt, kp ? (uint32_t)std::atoi(kp) : 32u);
     }
     cur_seg = "embed";
@@ -872,7 +872,7 @@ int Runner::step_impl(int32_t tok) {
         // on the GDN path and ask for attn_qkv_gate/ssm_* that the draft block does not have.
         if (mtp_on && il == nlay) {   // leg220: the draft block consumes eh_proj(trunk state), not the trunk streams
             if (!mtp_in_build(tok)) { std::fprintf(stderr, "mtp: input build failed\n"); return -1; }
-            if (const char* dp = std::getenv("Q4MTP_DUMP")) {   // oracle: the C lineage's IN2_Q4_IN consumes this
+            if (const char* dp = env_s_Q4MTP_DUMP) {   // oracle: the C lineage's IN2_Q4_IN consumes this
                 flushsync();
                 std::FILE* fo = std::fopen(dp, "wb");
                 if (fo) { std::fwrite(mtp_z.as<float>(), 4, (size_t)HC * NE, fo); std::fclose(fo); }
@@ -967,7 +967,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 std::fprintf(stderr, "trace ple out streams[0..3]=%g %g %g %g gate=%g %g %g %g key0=%g val0=%g\n",
                              st2[0], st2[1], st2[2], st2[3], g4[0], g4[1], g4[2], g4[3],
                              ple_key.as<float>()[0], ple_val.as<float>()[0]);
-                if (const char* dp = std::getenv("Q4RUN_DUMP_PLE")) {
+                if (const char* dp = env_s_Q4RUN_DUMP_PLE) {
                     FILE* f = std::fopen(dp, "wb");
                     if (f) { std::fwrite(st2, 4, HID, f); std::fclose(f); }
                     char buf2[640]; std::snprintf(buf2, sizeof buf2, "%s.key", dp);
@@ -1204,7 +1204,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 uint32_t keys[KUSE];
                 for (uint32_t s = 0; s < KUSE; ++s) keys[s] = (uint32_t)il * NEXP + eidx[s] % NEXP;
                 if (!hot_cnt.empty()) for (uint32_t s_ = 0; s_ < KUSE; ++s_) if (keys[s_] < hot_cnt.size()) ++hot_cnt[keys[s_]];   // leg234 self-calibration
-                if (const char* hd = std::getenv("Q4HOTDUMP")) {   // leg232: is expert usage skewed enough to preload?
+                if (const char* hd = env_s_Q4HOTDUMP) {   // leg232: is expert usage skewed enough to preload?
                     static std::FILE* hf = std::fopen(hd, "a");
                     if (hf) for (uint32_t s = 0; s < KUSE; ++s) std::fprintf(hf, "%u\n", keys[s]);
                 }
@@ -1538,7 +1538,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
         }
         std::fprintf(stderr, "mtp draft: trunk=%d draft=%d %s\n", trunk_nxt, draft_nxt,
                      draft_nxt == trunk_nxt ? "MATCH" : "miss");
-        if (const char* vk_env = std::getenv("Q4VERIFY")) {   // leg224/225: is prefill() a viable k-token verify?
+        if (const char* vk_env = env_s_Q4VERIFY) {   // leg224/225: is prefill() a viable k-token verify?
             // Q4VERIFY=1,4,8: run each M twice, report ms and the per-token cost, so fixed overhead vs
             // per-token scaling is a measurement instead of a guess.
             // prefill() has NO call site in this runner, so this is the first time it is exercised at M=1.
@@ -1570,7 +1570,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
     // leg244: standalone k-token verify cost probe, independent of the MTP draft path (which does not execute in
     // this runner). prefill() is the only batched forward we have; if M rows cost far less than M single decode
     // steps, speculative decoding pays - and that is how Strata reaches 113 tok/s on this box (--spec 2).
-    if (const char* vk_env = std::getenv("Q4VERIFY_STANDALONE")) {
+    if (const char* vk_env = env_s_Q4VERIFY_STANDALONE) {
         const int32_t seed = (int32_t)outidx.as<uint32_t>()[0];
         for (const char* q = vk_env; *q; ) {
             int k = std::atoi(q);
