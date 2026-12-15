@@ -1,6 +1,7 @@
 // q4k_cpu_parity.cpp - CPU Q4_K block decode (the block format the GPU kernel reads) vs the GPU q4k_mv_ilp output.
 // Correctness gate before any CPU expert share: the CPU path must reproduce the GPU's per-row results.
 #include "../src/vk_rt.h"
+#include "../src/cpu_q4k.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -77,9 +78,7 @@ int main() {
     const float* yg = Y.as<float>();
     double worst = 0; uint32_t bad = 0;
     for (uint32_t r = 0; r < rows; ++r) {
-        float acc = 0;
-        for (uint32_t b = 0; b < nb; ++b)
-            acc += cpu_block(Wv.data() + (r * nb + b) * 144u, xv.data() + b * 256u);
+        float acc = cpu_q4k_row(Wv.data() + (size_t)r * nb * 144u, xv.data(), n_in);
         const double e = std::fabs((double)acc - yg[r]) / (std::fabs((double)yg[r]) + 1e-6);
         if (e > worst) worst = e;
         if (e > 1e-4) ++bad;
