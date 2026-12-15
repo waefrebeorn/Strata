@@ -23,6 +23,7 @@
 
 namespace q4run {
 namespace {
+static const bool pf_gemv_env = std::getenv("PF_GEMV") != nullptr;  // leg265: read once (was 13 getenv calls per token)
 const uint32_t NE = 2048, HC = 4, LR = 256;
 const uint32_t HID = HC * NE;             // 8192
 const uint32_t CONVD = 8192, VD = 4096;   // value_dim = 32*128
@@ -1597,14 +1598,14 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
     if (xstride == 0) xstride = K;
     if (ystride == 0) ystride = N;
     if (type == 30 && scale == 1.0f && W16 && woff == 0 &&  // leg176: F16 weights have no BF16 copy; cm2-ineligible shapes take batched f16_mv (bf16_gemm would read F16 bits as BF16)
-        !(cm2_on && cm2_lib >= 0 && !std::getenv("PF_GEMV") && M % 128 == 0 && N % 128 == 0 && K % 32 == 0)) {
+        !(cm2_on && cm2_lib >= 0 && !pf_gemv_env && M % 128 == 0 && N % 128 == 0 && K % 32 == 0)) {
         vk::Dispatch d; d.p = &pipe["f16_mv"];
         d.args = {vk::Arg::B(*W16), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
                   vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride), vk::Arg::V(scale)};
         d.grid[0] = (N + 15) / 16; d.grid[1] = M; d.tg[0] = 256; run1(d);
         return;
     }
-    const bool use_gemm = !std::getenv("PF_GEMV") &&
+    const bool use_gemm = !pf_gemv_env &&
                           (type == 12 || type == 8 || type == 14 || type == 30) && (scale == 1.0f || type == 8 || type == 30 || type == 12);  // leg177: scaled BF16 (hc down 1/HC) via bf16_gemm oscale -- batched MV at M=512 was latency-bound (ggml switches GEMV->GEMM above batch 8)
     if (!use_gemm) {
         if (type == 0) {  // batched F32 matvec over tokens (leg49): one dispatch
@@ -1625,7 +1626,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
             gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
         return;
     }
-    if (type == 30 && scale == 1.0f && W16 && cm2_on && cm2_lib >= 0 && !std::getenv("PF_GEMV") && woff == 0 &&
+    if (type == 30 && scale == 1.0f && W16 && cm2_on && cm2_lib >= 0 && !pf_gemv_env && woff == 0 &&
         M % 128 == 0 && N % 128 == 0 && K % 32 == 0) {  // leg176: cm2 GEMM (20 TFLOPS) vs bf16_gemm (2.9T)
         if (!act16t.bytes) act16t = ctx.alloc((size_t)8 << 20);  // leg182: fixed-size, never realloc (_descriptor-cache stale-handle race, leg180 root cause_)
         vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
@@ -1642,7 +1643,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         d.grid[0] = N / 128; d.grid[1] = M / 128; d.tg[0] = 256; run1(d);
         return;
     }
-    if (type == 12 && scale == 1.0f && cm2_on && !pack_mode && !std::getenv("Q4CM2Q4") && !std::getenv("PF_GEMV") && woff == 0 &&  // leg182: pack_mode excluded (gemm2-interaction corruption, unresolved; GGUF clean x9)
+    if (type == 12 && scale == 1.0f && cm2_on && !pack_mode && !std::getenv("Q4CM2Q4") && !pf_gemv_env && woff == 0 &&  // leg182: pack_mode excluded (gemm2-interaction corruption, unresolved; GGUF clean x9)
         M % 128 == 0 && N % 64 == 0 && K % 256 == 0) {  // leg182 (=leg180 retry): cm2 Q4_K dense GEMM (probe 12.85 TFLOPS TM128/TN64)
         if (!act16t4.bytes) act16t4 = ctx.alloc((size_t)8 << 20);  // leg182: fixed-size dedicated buffer
         vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
@@ -1661,7 +1662,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         d.grid[0] = N / 64; d.grid[1] = M / 128; d.tg[0] = 256; run1(d);
         return;
     }
-    if (type == 14 && scale == 1.0f && cm2_on && !std::getenv("Q4CM2Q6") && !std::getenv("PF_GEMV") && woff == 0 &&
+    if (type == 14 && scale == 1.0f && cm2_on && !std::getenv("Q4CM2Q6") && !pf_gemv_env && woff == 0 &&
         M % 128 == 0 && N % 64 == 0 && K % 256 == 0) {  // leg181: cm2 Q6_K dense GEMM (probe 14.07 TFLOPS TM128/TN64 vs q6_gemm 4.48T)
         if (!act16t.bytes) act16t = ctx.alloc((size_t)8 << 20);  // leg182: fixed-size, never realloc (_descriptor-cache stale-handle race, leg180 root cause_)
         vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
@@ -1680,7 +1681,7 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
         d.grid[0] = N / 64; d.grid[1] = M / 128; d.tg[0] = 256; run1(d);
         return;
     }
-    if (type == 8 && scale == 1.0f && cm2_on && !std::getenv("Q4CM2Q8") && !std::getenv("PF_GEMV") && woff == 0 &&
+    if (type == 8 && scale == 1.0f && cm2_on && !std::getenv("Q4CM2Q8") && !pf_gemv_env && woff == 0 &&
         M % 128 == 0 && N % 64 == 0 && K % 256 == 0) {  // leg184: cm2 Q8_0 dense GEMM (probe 15.38 TFLOPS TM128/TN64 vs q8_gemm 7.42T); leg198 scaled-shape widening REVERTED (633 vs 642: scaled cm2 slower than q8_gemm in-situ + clamp tax)
         if (!act16t.bytes) act16t = ctx.alloc((size_t)8 << 20);  // leg182: fixed-size, never realloc (descriptor-cache stale-handle race)
         vk::Dispatch dq; dq.p = &pipe["act_f16t2"];
@@ -1836,7 +1837,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
             bool all_res = false;  // leg199: arena replaces pf sets when every layer is resident-eligible (frees ~0.55GB heap0)
             if (resmod > 0 && nlay <= 64 && !exp_arena_lo.bytes) {
                 const bool dma2eq = std::getenv("Q4PF_DMA2") != nullptr || (!pack_mode && !std::getenv("Q4PF_MEMCPY"));
-                all_res = dma2eq && cm2_on && !std::getenv("Q4CM2GU_OFF") && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV");
+                all_res = dma2eq && cm2_on && !std::getenv("Q4CM2GU_OFF") && !std::getenv("Q4CM2IQ") && !pf_gemv_env;
                 for (int l2 = 0; l2 < nlay && all_res; ++l2) {
                     const q4gguf::Tensor* tg2 = T(blk(l2, "ffn_gate_exps.weight"));
                     const q4gguf::Tensor* tu2 = T(blk(l2, "ffn_up_exps.weight"));
@@ -1960,7 +1961,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
     };
     auto layer_res = [&](int lay) {  // leg199: compact staging iff GU+DN cm2 both serve this layer (shared GTAB32)
         if (resmod <= 0 || !exp_arena_lo.bytes || !cm2_on || !pf_dma) return false;  // leg204 split arena
-        if (std::getenv("Q4CM2GU_OFF") || std::getenv("Q4CM2IQ") || std::getenv("PF_GEMV")) return false;
+        if (std::getenv("Q4CM2GU_OFF") || std::getenv("Q4CM2IQ") || pf_gemv_env) return false;
         const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
         const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
         const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
@@ -2367,11 +2368,11 @@ int Runner::prefill(const int32_t* toks, int M_) {
             {   vk::Dispatch d; d.p = &pipe["sort_pad"];
                 d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_tokof), vk::Arg::B(pf_osc), vk::Arg::B(pf_eorder), vk::Arg::B(pf_nmeta), vk::Arg::V(NPpad)};
                 d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-            const bool cm2dn = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 17;
+            const bool cm2dn = cm2_on && !std::getenv("Q4CM2IQ") && !pf_gemv_env && td_all->type == 17;
             const bool cm2gu16 = cm2dn && !std::getenv("Q4CM2GU_OFF") && tg_all->type == 16 && tu_all->type == 16;  // leg188/190: GU16 cm2 default-on (leg190 A/B); Q4CM2GU_OFF=1 disables GU cm2
-            const bool cm2dn2 = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 22;
+            const bool cm2dn2 = cm2_on && !std::getenv("Q4CM2IQ") && !pf_gemv_env && td_all->type == 22;
             const bool cm2gu17 = cm2dn2 && !std::getenv("Q4CM2GU_OFF") && tg_all->type == 17 && tu_all->type == 17;  // leg190: GU17 cm2 (il24-31) default-on
-            const bool cm2dn3 = cm2_on && !std::getenv("Q4CM2IQ") && !std::getenv("PF_GEMV") && td_all->type == 18;  // leg191: DN18 cm2 (il32-39)
+            const bool cm2dn3 = cm2_on && !std::getenv("Q4CM2IQ") && !pf_gemv_env && td_all->type == 18;  // leg191: DN18 cm2 (il32-39)
             const bool cm2gu22 = cm2dn3 && !std::getenv("Q4CM2GU_OFF") && tg_all->type == 22 && tu_all->type == 22;  // leg191: GU22 cm2 (il32-39)
             const bool cm2gu = cm2gu16 || cm2gu17 || cm2gu22;
             const bool res_layer = layer_res(il);  // leg199 (false when arena empty)
@@ -2417,7 +2418,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gx), vk::Arg::V(NE)};
                 d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NPpad; d.tg[0] = 256; run1(d); }
             if (std::getenv("PF_PHASE")) pf_mark2(3);
-            const bool pf_exact = std::getenv("PF_GEMV") != nullptr;
+            const bool pf_exact = pf_gemv_env;
             auto q8act_x = [&](vk::Buffer& Xb, uint32_t K, uint32_t xs) {
                 vk::Dispatch d; d.p = &pipe["q8_act"];
                 d.args = {vk::Arg::B(Xb), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(pf_SUM), vk::Arg::V(K), vk::Arg::V(xs)};
@@ -2534,7 +2535,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
     }
     const uint32_t ROWS = 248320;
     const uint32_t tiles = q5k_pk ? (ROWS + 15) / 16 : (ROWS + 7) / 8;  // leg151
-    if (std::getenv("PF_GEMV")) {  // exact head for the bit-exact gate pass (leg54)
+    if (pf_gemv_env) {  // exact head for the bit-exact gate pass (leg54)
         for (uint32_t t = 0; t < M; ++t) {
             {   vk::Dispatch d; d.p = &pipe[q5k_pk ? "q5k_logits_pk" : "q5k_logits"];
                 d.args = {vk::Arg::B(DWd("output.weight", 13)), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
