@@ -129,13 +129,17 @@ float cpu_iq2xxs_block_scalar(const uint8_t* block, const float* x) {
 #if defined(__AVX2__)
 // AVX2: per 8-weight chunk the grid entry expands to 8 floats (cvtepu8_epi32), the ksigns byte becomes a
 // per-lane sign mask via variable shift, the sign is an XOR of bit 31 (leg275).
+/* leg277: sign byte -> 8-lane sign-bit mask in one load (was srlv+and+sub+slli = 4 ops) */
+static uint32_t SIGNMASK[256][8];
+__attribute__((constructor)) static void iq2_init_signmask(void) {
+    for (int sb = 0; sb < 256; ++sb)
+        for (int j = 0; j < 8; ++j) SIGNMASK[sb][j] = ((sb >> j) & 1) ? 0x80000000u : 0u;
+}
+
 static float block_avx2(const uint8_t* block, const float* x) {
     uint16_t db; memcpy(&db, block, 2);
     const float d = h2f(db);
     const uint16_t* qs16 = (const uint16_t*)(block + 2);
-    const __m256i cnt = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    const __m256i one = _mm256_set1_epi32(1);
-    const __m256i zero = _mm256_setzero_si256();
     __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
     for (int ib = 0; ib < 8; ++ib) {
         uint32_t aux[2]; memcpy(aux, qs16 + 4 * ib, 8);
@@ -150,9 +154,7 @@ static float block_avx2(const uint8_t* block, const float* x) {
         const uint8_t s2 = KSIGNS[(aux[1] >> 14) & 127], s3 = KSIGNS[(aux[1] >> 21) & 127];
         #define IQ2_LANE(g8, sg, acc, l) do { \
             __m256 q = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(g8)); \
-            __m256i bit = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)(sg)), cnt), one); \
-            __m256i msk = _mm256_slli_epi32(_mm256_sub_epi32(zero, bit), 31); \
-            q = _mm256_xor_ps(q, _mm256_castsi256_ps(msk)); \
+            q = _mm256_xor_ps(q, _mm256_loadu_ps((const float*)(const void*)SIGNMASK[sg])); \
             acc = _mm256_fmadd_ps(_mm256_mul_ps(q, vdb), _mm256_loadu_ps(x + ib * 32 + (l) * 8), acc); \
         } while (0)
         IQ2_LANE(g0, s0, acc0, 0); IQ2_LANE(g1, s1, acc1, 1);
