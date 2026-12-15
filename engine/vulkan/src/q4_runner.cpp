@@ -1388,6 +1388,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
             }
             {   vk::Dispatch d; d.p = &pipe["silu_mul"];
                 d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
+                d.args[0].rw = 3; d.args[1].rw = 1;   // leg240: silu in-place into eg; eu is read-only
                 d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
             {   // batched down-experts (leg76): one gemv_x dispatch for all
                 // KUSE slots via GPU slot table (was 8 single gemv dispatches).
@@ -1417,6 +1418,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
             }
             {   vk::Dispatch d; d.p = &pipe["wacc"];
                 d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
+                d.args[0].rw = 3; d.args[1].rw = 1; d.args[2].rw = 1;   // leg240: accumulate into block
                 d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
         }
         {   // shared expert
@@ -1430,11 +1432,13 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
             gemv_d(DWd(blk(il, "ffn_up_shexp.weight"), tu->type), mixed, eu, tu->type, NE, FF);
             vk::Dispatch d2; d2.p = &pipe["silu_mul"];
             d2.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF)};
+            d2.args[0].rw = 3; d2.args[1].rw = 1;   // leg240
             d2.grid[0] = (FF + 255) / 256; d2.tg[0] = 256; run1(d2);
             const q4gguf::Tensor* td = T(blk(il, "ffn_down_shexp.weight"));
             gemv_d(DWd(blk(il, "ffn_down_shexp.weight"), td->type), eg, edn, td->type, FF, NE);
             vk::Dispatch d3; d3.p = &pipe["wacc"];
             d3.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(sgbuf), vk::Arg::V(NE), vk::Arg::V(1u)};
+            d3.args[0].rw = 3; d3.args[1].rw = 1; d3.args[2].rw = 1;   // leg240
             d3.grid[0] = (NE + 255) / 256; d3.tg[0] = 256; run1(d3);
         }
         {   vk::Dispatch d; d.p = &pipe["hc_combine"];
