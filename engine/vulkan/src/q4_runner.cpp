@@ -7,6 +7,7 @@
 // selected expert from the mmap (memcpy into host-visible staging).
 #include "q4_runner.h"
 #include "env_flags.h"
+#include "runner_config.h"
 
 #include <sys/mman.h>
 #include <sched.h>
