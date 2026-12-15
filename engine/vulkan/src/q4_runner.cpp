@@ -95,7 +95,9 @@ void Runner::gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
     const char* nm = nullptr;
     static const bool mv3 = std::getenv("Q4MVLEGACY") == nullptr;  // leg207: q6k_mv3 (16-thread groups) is the default; Q4MVLEGACY=1 restores q6k_mv
     switch (type) {
-        case 12: nm = q4idot ? "q4k_mv_idot" : (std::getenv("Q4ILP") ? "q4k_mv_ilp" : "q4k_mv"); break;  // leg214: Q4ILP=1 -> two superblocks in flight (+4.0% GB/s, parity exact)
+        // leg242: q4k_mv_ilp (two superblocks in flight) is now the DEFAULT - 3 interleaved rounds at N=64 gave
+        // medians 34.7 base vs 36.0 ilp (+3.7%, parity exact per leg214). Q4NILP=1 restores the single-flight body.
+        case 12: nm = q4idot ? "q4k_mv_idot" : (std::getenv("Q4NILP") ? "q4k_mv" : "q4k_mv_ilp"); break;
         case 16: nm = "iq2xxs_mv"; break;
         case 17: nm = "iq2xs_mv"; break;
         case 22: nm = "iq2s_mv"; break;
