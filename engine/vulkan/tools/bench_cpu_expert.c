@@ -8,6 +8,9 @@
 #include <stdint.h>
 #include <time.h>
 #include <omp.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 static inline uint8_t b(const uint8_t* p, size_t i) { return p[i]; }
 
@@ -49,6 +52,47 @@ int main(int argc, char** argv) {
         printf("  rep %d: %.3f s  %.1f GB/s  (%.2f GMAC/s)\n", r, dt, gbs, (double)nblk * 256 / 1e9 / dt);
     }
     printf("best %.1f GB/s (dequant+dot)\n", best);
+#if defined(__AVX2__)
+    {   // AVX2: nibble split + 8-wide int->float + FMA, pre-split x into lo/hi lanes
+        float xlo[128], xhi[128];
+        for (int j = 0; j < 128; ++j) { xlo[j] = x[2 * j]; xhi[j] = x[2 * j + 1]; }
+        double bestv = 0;
+        for (int r = 0; r < 3; ++r) {
+            double t0 = omp_get_wtime();
+            float acc = 0;
+            #pragma omp parallel for schedule(static) reduction(+:acc)
+            for (size_t k = 0; k < nblk; ++k) {
+                const uint8_t* p = w + k * 144;
+                const float d = (float)(p[0] | (p[1] << 8)) / 1024.0f;
+                const uint8_t* qs = p + 16;
+                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                const __m256i mask = _mm256_set1_epi8(0x0F);
+                for (int j = 0; j < 128; j += 32) {
+                    __m256i v = _mm256_loadu_si256((const __m256i*)(qs + j));
+                    __m256i lo = _mm256_and_si256(v, mask);
+                    __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+                    __m128i l0 = _mm256_castsi256_si128(lo), l1 = _mm256_extracti128_si256(lo, 1);
+                    __m128i h0 = _mm256_castsi256_si128(hi), h1 = _mm256_extracti128_si256(hi, 1);
+                    a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(l0)), _mm256_loadu_ps(xlo + j), a0);
+                    a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(l1)), _mm256_loadu_ps(xlo + j + 8), a0);
+                    a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(h0)), _mm256_loadu_ps(xhi + j), a1);
+                    a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(h1)), _mm256_loadu_ps(xhi + j + 8), a1);
+                }
+                __m256 s8 = _mm256_add_ps(a0, a1);
+                __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+                s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+                s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+                acc += d * _mm_cvtss_f32(s4);
+            }
+            const double dt = omp_get_wtime() - t0;
+            const double gbs = (double)nbytes / 1e9 / dt;
+            if (gbs > bestv) bestv = gbs;
+            sink += acc;
+            printf("  avx2 rep %d: %.3f s  %.1f GB/s  (%.2f GMAC/s)\n", r, dt, gbs, (double)nblk * 256 / 1e9 / dt);
+        }
+        printf("best %.1f GB/s (AVX2 dequant+dot)\n", bestv);
+    }
+#endif
     {   // raw read ceiling
         double bestr = 0;
         for (int r = 0; r < 3; ++r) {
