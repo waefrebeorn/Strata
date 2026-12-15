@@ -136,22 +136,30 @@ static float block_avx2(const uint8_t* block, const float* x) {
     const __m256i cnt = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256i one = _mm256_set1_epi32(1);
     const __m256i zero = _mm256_setzero_si256();
-    __m256 acc = _mm256_setzero_ps();
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
     for (int ib = 0; ib < 8; ++ib) {
         uint32_t aux[2]; memcpy(aux, qs16 + 4 * ib, 8);
         const uint8_t* aux8 = (const uint8_t*)aux;
         const __m256 vdb = _mm256_set1_ps(d * (0.5f + (float)(aux[1] >> 28)) * 0.25f);
-        for (int l = 0; l < 4; ++l) {
-            const uint8_t signs = KSIGNS[(aux[1] >> (7 * l)) & 127];
-            const uint8_t* g = (const uint8_t*)&IQ2XXS_GRID[aux8[l]];
-            __m128i g8 = _mm_loadl_epi64((const __m128i*)(const void*)g);
-            __m256 q = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(g8));
-            __m256i bit = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)signs), cnt), one);
-            __m256i mask = _mm256_slli_epi32(_mm256_sub_epi32(zero, bit), 31);
-            q = _mm256_xor_ps(q, _mm256_castsi256_ps(mask));
-            acc = _mm256_fmadd_ps(_mm256_mul_ps(q, vdb), _mm256_loadu_ps(x + ib * 32 + l * 8), acc);
-        }
+        // leg276: all four grid loads (independent) issued before any of the conversions - 4 chunks in flight
+        __m128i g0 = _mm_loadl_epi64((const __m128i*)(const void*)((const uint8_t*)&IQ2XXS_GRID[aux8[0]]));
+        __m128i g1 = _mm_loadl_epi64((const __m128i*)(const void*)((const uint8_t*)&IQ2XXS_GRID[aux8[1]]));
+        __m128i g2 = _mm_loadl_epi64((const __m128i*)(const void*)((const uint8_t*)&IQ2XXS_GRID[aux8[2]]));
+        __m128i g3 = _mm_loadl_epi64((const __m128i*)(const void*)((const uint8_t*)&IQ2XXS_GRID[aux8[3]]));
+        const uint8_t s0 = KSIGNS[(aux[1] >> 0) & 127], s1 = KSIGNS[(aux[1] >> 7) & 127];
+        const uint8_t s2 = KSIGNS[(aux[1] >> 14) & 127], s3 = KSIGNS[(aux[1] >> 21) & 127];
+        #define IQ2_LANE(g8, sg, acc, l) do { \
+            __m256 q = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(g8)); \
+            __m256i bit = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)(sg)), cnt), one); \
+            __m256i msk = _mm256_slli_epi32(_mm256_sub_epi32(zero, bit), 31); \
+            q = _mm256_xor_ps(q, _mm256_castsi256_ps(msk)); \
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(q, vdb), _mm256_loadu_ps(x + ib * 32 + (l) * 8), acc); \
+        } while (0)
+        IQ2_LANE(g0, s0, acc0, 0); IQ2_LANE(g1, s1, acc1, 1);
+        IQ2_LANE(g2, s2, acc2, 2); IQ2_LANE(g3, s3, acc3, 3);
+        #undef IQ2_LANE
     }
+    __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
     __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
     s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
     s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
