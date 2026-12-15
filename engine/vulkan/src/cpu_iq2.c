@@ -1,6 +1,7 @@
 /* cpu_iq2.c - host IQ2_XXS decode (scalar reference). See cpu_iq2.h. */
 #include "cpu_iq2.h"
 #include <string.h>
+#include <math.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
@@ -183,3 +184,69 @@ float cpu_iq2xxs_block(const uint8_t* block, const float* x) {
     return cpu_iq2xxs_block_scalar(block, x);
 #endif
 }
+
+#if defined(__AVX2__)
+static uint8_t SIGNB[256][8];
+__attribute__((constructor)) static void iq2_init_signb(void) {
+    for (int sb = 0; sb < 256; ++sb)
+        for (int j = 0; j < 8; ++j) SIGNB[sb][j] = ((sb >> j) & 1) ? 0xFF : 0x01;
+}
+
+/* quantise x to int8 per 256-block (one scale per block). Call ONCE per layer, not per expert. */
+void cpu_iq2_quant256(const float* x, uint32_t n_in, int8_t* qx, float* scales) {
+    const uint32_t nb = n_in / 256u;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * 256u;
+        float mx = 0.0f;
+        for (int i = 0; i < 256; ++i) { const float a = xb[i] < 0 ? -xb[i] : xb[i]; if (a > mx) mx = a; }
+        float sc = mx / 127.0f; if (sc <= 0.0f) sc = 1e-30f;
+        const float inv = 1.0f / sc;
+        int8_t* qb = qx + b * 256u;
+        for (int i = 0; i < 256; ++i) {
+            long v = lrintf(xb[i] * inv);
+            if (v > 127) v = 127; if (v < -127) v = -127;
+            qb[i] = (int8_t)v;
+        }
+        scales[b] = sc;
+    }
+}
+
+float cpu_iq2xxs_row_i8q(const uint8_t* wrow, const int8_t* qx, const float* scales, uint32_t n_in) {
+    const uint32_t nb = n_in / 256u;
+    const __m256i ones = _mm256_set1_epi16(1);
+    float total = 0.0f;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const uint8_t* block = wrow + (size_t)b * 66u;
+        const int8_t* qb = qx + b * 256u;
+        uint16_t db; memcpy(&db, block, 2);
+        const float d = h2f(db);
+        const uint16_t* qs16 = (const uint16_t*)(block + 2);
+        __m256 acc = _mm256_setzero_ps();
+        for (int ib = 0; ib < 8; ++ib) {
+            uint32_t aux[2]; memcpy(aux, qs16 + 4 * ib, 8);
+            const uint8_t* aux8 = (const uint8_t*)aux;
+            const float dbv = d * (0.5f + (float)(aux[1] >> 28)) * 0.25f;
+            __m128i g0 = _mm_loadl_epi64((const __m128i*)(const void*)((const uint8_t*)&IQ2XXS_GRID[aux8[0]]));
+            __m128i g1 = _mm_loadl_epi64((const __m128i*)(const void*)((const uint8_t*)&IQ2XXS_GRID[aux8[1]]));
+            __m128i g2 = _mm_loadl_epi64((const __m128i*)(const void*)((const uint8_t*)&IQ2XXS_GRID[aux8[2]]));
+            __m128i g3 = _mm_loadl_epi64((const __m128i*)(const void*)((const uint8_t*)&IQ2XXS_GRID[aux8[3]]));
+            __m128i sv0 = _mm_loadl_epi64((const __m128i*)(const void*)SIGNB[KSIGNS[(aux[1] >> 0) & 127]]);
+            __m128i sv1 = _mm_loadl_epi64((const __m128i*)(const void*)SIGNB[KSIGNS[(aux[1] >> 7) & 127]]);
+            __m128i sv2 = _mm_loadl_epi64((const __m128i*)(const void*)SIGNB[KSIGNS[(aux[1] >> 14) & 127]]);
+            __m128i sv3 = _mm_loadl_epi64((const __m128i*)(const void*)SIGNB[KSIGNS[(aux[1] >> 21) & 127]]);
+            const __m256i g32 = _mm256_set_m128i(_mm_unpacklo_epi64(g2, g3), _mm_unpacklo_epi64(g0, g1));
+            const __m256i sv = _mm256_set_m128i(_mm_unpacklo_epi64(sv2, sv3), _mm_unpacklo_epi64(sv0, sv1));
+            const __m256i xq = _mm256_loadu_si256((const __m256i*)(const void*)(qb + ib * 32));
+            const __m256i xsgn = _mm256_sign_epi8(xq, sv);
+            const __m256i p16 = _mm256_maddubs_epi16(g32, xsgn);
+            const __m256i p32 = _mm256_madd_epi16(p16, ones);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(dbv), acc);
+        }
+        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+        total += _mm_cvtss_f32(s4) * scales[b];
+    }
+    return total;
+}
+#endif
