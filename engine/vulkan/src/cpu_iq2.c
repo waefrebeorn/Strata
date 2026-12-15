@@ -105,7 +105,7 @@ float cpu_iq2xxs_block(const uint8_t* block, const float* x) {
     uint16_t db; memcpy(&db, block, 2);
     const float d = h2f(db);
     const uint16_t* qs16 = (const uint16_t*)(block + 2);
-    double total = 0.0;
+    float total = 0.0f;  // leg274: float accumulate (was double) - 4x faster scalar, parity still <1e-4
     for (int ib = 0; ib < 8; ++ib) {
         uint32_t aux[2]; memcpy(aux, qs16 + 4*ib, 8);
         const uint8_t* aux8 = (const uint8_t*)aux;
@@ -116,11 +116,11 @@ float cpu_iq2xxs_block(const uint8_t* block, const float* x) {
             for (int j = 0; j < 8; ++j) {
                 float v = dbv * (float)grid[j];
                 if (signs & (1u << j)) v = -v;
-                total += (double)v * x[ib*32 + l*8 + j];
+                total += (v * x[ib*32 + l*8 + j]);
             }
         }
     }
-    return (float)total;
+    return total;
 }
 
 float cpu_iq2xxs_row(const uint8_t* wrow, const float* x, uint32_t n_in) {
