@@ -1621,19 +1621,6 @@ void Runner::gemm_b(const vk::Buffer& W, uint32_t type, const vk::Buffer& X, con
             d.grid[0] = (N + 15) / 16; d.grid[1] = M; d.tg[0] = 256; run1(d);  // leg159
             return;
         }
-        if (type == 4 && M >= 4 && woff == 0 && xstride == K && ystride == N && std::getenv("Q4BATCH4")) {  // leg248: batched Q4_K matvec - 4 tokens/dispatch, weight block decoded once
-            const uint32_t fours = M / 4u;
-            for (uint32_t t = 0; t < fours * 4u; t += 4u) {
-                vk::Dispatch d; d.p = &pipe["q4k_mvk4"];
-                d.args = {vk::Arg::B(W), vk::Arg::B(X, xoff + (size_t)t * xstride * 4),
-                          vk::Arg::B(Y, yoff + (size_t)t * ystride * 4),
-                          vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(scale)};
-                d.grid[0] = (N + 15u) / 16u; d.tg[0] = 256; run1(d);
-            }
-            for (uint32_t t = fours * 4u; t < M; ++t)
-                gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
-            return;
-        }
         for (uint32_t t = 0; t < M; ++t)
             gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
         return;
