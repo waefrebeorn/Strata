@@ -74,4 +74,6 @@ static const int env_i_Q4CM2TN_DN = env_i("Q4CM2TN_DN", env_i_Q4CM2TN);
 static const int env_i_Q4CM2TK_DN = env_i("Q4CM2TK_DN", env_i_Q4CM2TK);
 static const int env_i_Q4HOT_CAL = env_i("Q4HOT_CAL", 16);
 static const int env_i_Q4MK_NWG = env_i("Q4MK_NWG", 80);
+static const bool env_Q4QFUSE = std::getenv("Q4QFUSE") != nullptr;
+static const bool env_Q4DW_LOG = std::getenv("Q4DW_LOG") != nullptr;
 #endif

@@ -581,7 +581,7 @@ bool Runner::init(const std::vector<std::string>& shards, int nlay_, std::string
             (t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, "hc_attn_up.weight") == 0 ||
              t.name.size() > 16 && t.name.compare(t.name.size() - 16, 16, "hc_ffn_up.weight") == 0 ||
              t.name.size() > 17 && t.name.compare(t.name.size() - 17, 17, "output_hc_up.weight") == 0);
-        if (std::getenv("Q4DW_LOG") && t.nbytes >= (16ull << 20)) std::fprintf(stderr, "dw %s type=%u %.1fMiB\n", t.name.c_str(), t.type, t.nbytes / 1048576.0);  // leg202 inventory
+        if (env_Q4DW_LOG && t.nbytes >= (16ull << 20)) std::fprintf(stderr, "dw %s type=%u %.1fMiB\n", t.name.c_str(), t.type, t.nbytes / 1048576.0);  // leg202 inventory
         vk::Buffer b = cm2up ? vk::Buffer{} : ctx.alloc((size_t)t.nbytes);  // leg176
         const uint8_t* src = (const uint8_t*)shard_base[t.shard] + t.file_off;
         if (t.name == "blk.1.ple_conv1d.weight") {
@@ -1032,7 +1032,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
                 if (!q_dbg) { std::fprintf(stderr, "q4fuse dbg: layer %u qkv_gate type=%u beta_alpha type=%u ssm_out type=%u\n", il, tq->type, tb->type, to->type); q_dbg = true; }
             }
             const bool qt_ok = (tq->type == 12u || tq->type == 8u) && (tb->type == 12u || tb->type == 8u);  // q4k or q8_0 units
-            if (std::getenv("Q4QFUSE") && qt_ok) {
+            if (env_Q4QFUSE && qt_ok) {
                 static vk::Buffer qU, qD, qC, qCtl;
                 if (!qU.handle) { qU = ctx.alloc(8192); qD = ctx.alloc(512); qC = ctx.alloc(64); qCtl = ctx.alloc(16); }
                 const uint32_t nbq = NE / 256u;
@@ -1461,7 +1461,7 @@ static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 805291132
     streams = trunk_streams;   // leg220: the trunk's own head must read the TRUNK state (draft ran on mtp_z)
     flushsync();  // caller reads streams / argmax after step()
     ++pos;
-    if (std::getenv("Q4RUN_PROFILE") && pos % 8 == 0) {
+    if (env_Q4RUN_PROFILE && pos % 8 == 0) {
         subs_ptok = (subs_ctr - subs_prev) / 8u; subs_prev = subs_ctr;
         std::fprintf(stderr, "profile @pos %u: %llu submits/token (%llu total)\n", pos,
                      (unsigned long long)subs_ptok, (unsigned long long)subs_ctr);
@@ -1849,7 +1849,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                 if (all_res) std::fprintf(stderr, "leg199: all layers resident-eligible, pf sets skipped\n");
             }
             for (int i = 0; i < pfsets && !all_res; ++i) {  // rotating expert staging sets (leg51; leg155: 3 default)
-                if (std::getenv("Q4PF_DMA2") || (!pack_mode && !env_Q4PF_MEMCPY)) {  // leg142: DMA staging needs unmapped device-local dst; leg157 DMA2; leg185 DMA2 default GGUF (keep predicate in sync with pf_dma2 below)
+                if (env_Q4PF_DMA2 || (!pack_mode && !env_Q4PF_MEMCPY)) {  // leg142: DMA staging needs unmapped device-local dst; leg157 DMA2; leg185 DMA2 default GGUF (keep predicate in sync with pf_dma2 below)
                     pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd));
                 } else if (env_Q4PF_STAGING) {  // leg149 REJECTED (102 vs 458 tok/s): staging-heap memcpy 2x faster (22 vs 11 GB/s) but GEMM reads over PCIe collapse; aperture stays
                     pf_expg[i] = ctx.alloc_staging(rnd(mxg)); pf_expu[i] = ctx.alloc_staging(rnd(mxu)); pf_expd[i] = ctx.alloc_staging(rnd(mxd));
@@ -1889,7 +1889,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
                         std::fprintf(stderr, "leg202 arena mirrored -> fallback pf sets (resident off)\n");
                         ctx.free(exp_arena_lo); exp_arena_lo = {}; ctx.free(exp_arena_hi); exp_arena_hi = {}; ctx.free(exp_arena_stage); exp_arena_stage = {}; resmod = 0; all_res = false;
                         for (int i = 0; i < pfsets; ++i) {
-                            if (std::getenv("Q4PF_DMA2") || (!pack_mode && !env_Q4PF_MEMCPY)) { pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd)); }
+                            if (env_Q4PF_DMA2 || (!pack_mode && !env_Q4PF_MEMCPY)) { pf_expg[i] = ctx.alloc_device(rnd(mxg)); pf_expu[i] = ctx.alloc_device(rnd(mxu)); pf_expd[i] = ctx.alloc_device(rnd(mxd)); }
                             else if (env_Q4PF_STAGING) { pf_expg[i] = ctx.alloc_staging(rnd(mxg)); pf_expu[i] = ctx.alloc_staging(rnd(mxu)); pf_expd[i] = ctx.alloc_staging(rnd(mxd)); }
                             else { pf_expg[i] = ctx.alloc(rnd(mxg)); pf_expu[i] = ctx.alloc(rnd(mxu)); pf_expd[i] = ctx.alloc(rnd(mxd)); }
                         }
@@ -1962,7 +1962,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
     };
     auto layer_res = [&](int lay) {  // leg199: compact staging iff GU+DN cm2 both serve this layer (shared GTAB32)
         if (resmod <= 0 || !exp_arena_lo.bytes || !cm2_on || !pf_dma) return false;  // leg204 split arena
-        if (std::getenv("Q4CM2GU_OFF") || env_Q4CM2IQ || pf_gemv_env) return false;
+        if (env_Q4CM2GU_OFF || env_Q4CM2IQ || pf_gemv_env) return false;
         const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
         const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
         const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
@@ -2045,7 +2045,7 @@ int Runner::prefill(const int32_t* toks, int M_) {
     const bool pf_nodrain = env_Q4PF_NODRAIN;  // leg155 probe (races by design)
     if (nlay > 0) { stage_gu(0, 0); stage_dn(0, 0); }
     for (int il = 0; il < nlay; ++il) {
-        if (std::getenv("PF_PHASE") && il % 10 == 0) {
+        if (env_PF_PHASE && il % 10 == 0) {
             double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count();
             std::fprintf(stderr, "pfphase il=%d wall=%.2f stage=%.2f rec=%.2f sub=%.2f wait=%.2f attn=%.2f exp=%.2f\n",
                          il, el, prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s, pf_attn_s, pf_exp_s);
